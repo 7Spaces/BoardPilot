@@ -17,6 +17,7 @@ BoardPilot runs as a shared live visual terminal (`http://127.0.0.1:3456`) along
   - Use your **native workspace file/search/edit tools** to inspect and modify firmware code (you already have full access to the codebase!).
   - Discover the board type, SDK, build command, and flash command directly from the project files (`CMakeLists.txt`, `Makefile`, `platformio.ini`, `sdkconfig`, `west.yml`, `Cargo.toml`, `README.md`, `scripts/`). Never assume a single hardcoded build/flash command.
   - Use **BoardPilot MCP** for all live hardware I/O:
+    - Call `boardpilot_open_workbench` when running in Antigravity App to pop open the live interactive BoardPilot Terminal right in the side panel beside the conversation!
     - Inspect sessions (`boardpilot_list_sessions`) or scan/open ports (`boardpilot_list_ports`, `boardpilot_open_serial`, `boardpilot_open_telnet`).
     - Read & diagnose device logs (`boardpilot_read`, `boardpilot_analyze_logs`).
     - Send commands (`boardpilot_send` — automatically tagged `[AI]` in the user's live terminal) and wait for boot/test markers (`boardpilot_wait_for`).

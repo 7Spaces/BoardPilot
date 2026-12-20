@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BoardPilot Embedded Terminal</title>
+  <style>
+    :root {
+      --bg-0: #0c0f14;
+      --bg-1: #12161d;
+      --bg-2: #171c25;
+      --bg-3: #1f2633;
+      --bg-term: #090c11;
+      --border: #252c39;
+      --border-strong: #343f52;
+      --text: #e6ebf2;
+      --muted: #8b95a7;
+      --dim: #5e687a;
+      --accent: #2ea8a0;
+      --accent-soft: rgba(46, 168, 160, 0.16);
+      --ai: #4aa3f0;
+      --ai-soft: rgba(74, 163, 240, 0.14);
+      --ok: #34d399;
+      --warn: #f5b942;
+      --err: #f26d6d;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif;
+      --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; width: 100%;
+      background: var(--bg-0); color: var(--text);
+      font-family: var(--font-sans); font-size: 12px;
+      overflow: hidden;
+    }
+    .hidden { display: none !important; }
+    .mono { font-family: var(--font-mono); }
+    .app { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+
+    /* Top Header */
+    .bar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 6px; padding: 6px 8px;
+      background: var(--bg-1); border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .bar-grp { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+    .brand { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
+    .badge-bp {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 20px; height: 20px; border-radius: 5px;
+      background: var(--accent-soft); border: 1px solid var(--accent);
+      color: var(--accent); font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 7px; border-radius: 999px;
+      background: var(--bg-0); border: 1px solid var(--border);
+      font-size: 10px; color: var(--muted); font-family: var(--font-mono);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); display: inline-block; }
+    .dot.connected { background: var(--ok); }
+    .dot.disconnected, .dot.error { background: var(--err); }
+    .dot.paused, .dot.connecting { background: var(--warn); }
+
+    select, input {
+      background: var(--bg-0); color: var(--text);
+      border: 1px solid var(--border-strong); border-radius: 5px;
+      padding: 3px 6px; font-size: 11px; font-family: inherit; outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent); }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      padding: 3px 8px; border-radius: 5px; border: 1px solid transparent;
+      font-size: 11px; font-weight: 500; cursor: pointer; font-family: inherit;
+      white-space: nowrap; background: var(--bg-3); color: var(--text); border-color: var(--border-strong);
+    }
+    .btn:hover { background: #293242; }
+    .btn-primary { background: var(--accent); color: #041f1d; border-color: var(--accent); font-weight: 600; }
+    .btn-primary:hover { background: #38c0b7; }
+    .btn-warn { background: var(--warn); color: #1f1400; border-color: var(--warn); font-weight: 600; }
+    .btn-danger { background: var(--err); color: #1f0505; border-color: var(--err); font-weight: 600; }
+    .btn-ghost { background: transparent; color: var(--muted); border-color: var(--border); }
+    .btn-ghost:hover { background: var(--bg-3); color: var(--text); }
+
+    /* Alerts */
+    .alert {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; border-bottom: 1px solid var(--warn);
+      background: #2b210e; flex-wrap: wrap;
+    }
+    .alert.guard { background: #2c1216; border-bottom-color: var(--err); }
+    .alert-title { font-weight: 600; font-size: 11px; color: var(--warn); }
+    .alert.guard .alert-title { color: var(--err); }
+    .alert-cmd {
+      font-family: var(--font-mono); font-size: 11px;
+      background: rgba(0, 0, 0, 0.45); padding: 1px 5px; border-radius: 4px; color: #ffd7d7;
+    }
+
+    /* Session Tabs */
+    .tabs {
+      display: flex; align-items: center; gap: 3px;
+      padding: 4px 8px 0; background: var(--bg-1); border-bottom: 1px solid var(--border);
+      overflow-x: auto; min-height: 28px;
+    }
+    .tab {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 8px; border-radius: 5px 5px 0 0;
+      border: 1px solid transparent; border-bottom: none;
+      background: transparent; color: var(--muted); cursor: pointer;
+      font-size: 11px; white-space: nowrap;
+    }
+    .tab.active { background: var(--bg-term); color: var(--text); border-color: var(--border); }
+    .tab-x { border: none; background: transparent; color: var(--dim); cursor: pointer; font-size: 12px; padding: 0 2px; }
+    .tab-x:hover { color: var(--err); }
+
+    /* Quick Connect Popover */
+    .connect-bar {
+      display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+      padding: 6px 8px; background: var(--bg-2); border-bottom: 1px solid var(--border);
+    }
+
+    /* Terminal Viewport */
+    .term-wrap {
+      flex: 1; min-height: 0; position: relative;
+      display: flex; flex-direction: column; background: var(--bg-term);
+    }
+    .term-log {
+      flex: 1; min-height: 0; overflow-y: auto;
+      padding: 8px 10px; font-family: var(--font-mono); font-size: 12px; line-height: 1.48;
+      white-space: pre-wrap; word-break: break-word; outline: none; cursor: text;
+    }
+    .term-log:focus { box-shadow: inset 0 0 0 1px rgba(46, 168, 160, 0.4); }
+    .line { display: block; padding: 0 3px; border-left: 2px solid transparent; }
+    .line.ai { background: var(--ai-soft); border-left-color: var(--ai); color: #cde7ff; }
+    .line.user { color: #b5f7db; border-left-color: rgba(52, 211, 153, 0.55); }
+    .line.system { color: #8c97aa; }
+    .line.err { color: var(--err); }
+    .line.warn { color: var(--warn); }
+    .ts { color: var(--dim); margin-right: 6px; font-size: 10px; }
+    .tag { display: inline-block; padding: 0 4px; border-radius: 3px; font-size: 10px; margin-right: 5px; }
+    .tag.ai { background: rgba(74, 163, 240, 0.22); color: var(--ai); }
+    .tag.user { background: rgba(52, 211, 153, 0.16); color: var(--ok); }
+    .draft-line { display: inline; color: #b5f7db; }
+    .cursor {
+      display: inline-block; width: 7px; height: 1.1em; vertical-align: text-bottom;
+      margin-left: 1px; background: var(--accent); animation: blink 1.05s steps(1, end) infinite;
+    }
+    @keyframes blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0.15; } }
+
+    .float-quote {
+      position: absolute; top: 8px; right: 14px; z-index: 10;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+    }
+
+    /* Diagnostics drawer */
+    .diag-strip {
+      max-height: 150px; overflow-y: auto;
+      padding: 6px 10px; background: var(--bg-2); border-top: 1px solid var(--border);
+      font-size: 11px;
+    }
+    .diag-row {
+      padding: 4px 6px; margin-top: 4px; border-radius: 4px;
+      background: var(--bg-0); border-left: 3px solid var(--err);
+    }
+    .diag-row.warning { border-left-color: var(--warn); }
+
+    /* Bottom Input Bar */
+    .input-bar {
+      display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+      padding: 6px 8px; background: var(--bg-1); border-top: 1px solid var(--border);
+    }
+    .input-cmd { flex: 1 1 130px; min-width: 0; font-family: var(--font-mono); }
+
+    .toast {
+      position: fixed; bottom: 44px; right: 12px; z-index: 50;
+      padding: 5px 10px; border-radius: 5px; background: var(--bg-3);
+      border: 1px solid var(--accent); font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="bar">
+      <div class="bar-grp">
+        <span class="brand"><span class="badge-bp">BP</span> BoardPilot</span>
+        <span id="conn-pill" class="pill"><span class="dot" id="bridge-dot"></span><span id="bridge-status">Connecting…</span></span>
+      </div>
+      <div class="bar-grp">
+        <select id="baud-select" class="mono hidden" title="Switch baud rate on the fly">
+          <option value="9600">9600</option>
+          <option value="57600">57600</option>
+          <option value="115200">115200</option>
+          <option value="230400">230400</option>
+          <option value="460800">460800</option>
+          <option value="921600">921600</option>
+          <option value="1500000">1500000</option>
+          <option value="2000000">2000000</option>
+          <option value="3000000">3000000</option>
+        </select>
+        <button id="btn-reconnect" class="btn btn-warn hidden" type="button">Reconnect</button>
+        <button id="btn-toggle-connect" class="btn" type="button">+ Connect</button>
+        <button id="btn-raw" class="btn btn-ghost" type="button" title="Raw immediate keystroke mode">Raw</button>
+        <button id="btn-ts" class="btn" type="button" title="Toggle ms timestamps">Time</button>
+        <button id="btn-diag" class="btn btn-ghost" type="button" title="Analyze logs & decode crash">Diag</button>
+        <button id="btn-ask-chat" class="btn btn-primary" type="button" title="Send selected or recent logs straight to Antigravity conversation">Ask Antigravity</button>
+      </div>
+    </header>
+
+    <div id="guard-banner" class="alert guard hidden"></div>
+    <div id="prompt-banner" class="alert hidden"></div>
+
+    <div id="connect-bar" class="connect-bar hidden">
+      <select id="conn-type">
+        <option value="serial">Serial</option>
+        <option value="telnet">Telnet</option>
+        <option value="virtual-telnet">Virtual Telnet</option>
+      </select>
+      <select id="port-list" class="mono" style="max-width:210px;"></select>
+      <input id="conn-custom" class="mono" type="text" placeholder="Custom port or host:port" style="width:155px;" />
+      <select id="conn-baud" class="mono">
+        <option value="115200">115200</option>
+        <option value="921600">921600</option>
+        <option value="1500000">1500000</option>
+        <option value="2000000">2000000</option>
+        <option value="9600">9600</option>
+      </select>
+      <button id="btn-scan" class="btn btn-ghost" type="button">Scan</button>
+      <button id="btn-do-connect" class="btn btn-primary" type="button">Open</button>
+    </div>
+
+    <div id="tabs" class="tabs"></div>
+
+    <div class="term-wrap">
+      <button id="btn-float-quote" class="btn btn-primary float-quote hidden" type="button">Quote to Antigravity</button>
+      <div id="term-log" class="term-log" tabindex="0">
+        <div id="term-content"></div><span id="draft-wrap" class="draft-line"><span id="draft-text"></span><span class="cursor"></span></span>
+      </div>
+      <div id="diag-strip" class="diag-strip hidden"></div>
+    </div>
+
+    <form id="input-form" class="input-bar">
+      <select id="eol" class="mono">
+        <option value="\r\n">CRLF</option>
+        <option value="\n">LF</option>
+        <option value="\r">CR</option>
+        <option value="">None</option>
+      </select>
+      <button id="btn-ctrlc" class="btn" type="button" title="Send Ctrl+C">^C</button>
+      <input id="cmd-input" class="input-cmd" type="text" placeholder="Type command directly in terminal above or here (Enter to reconnect if disconnected)…" autocomplete="off" />
+      <button class="btn btn-primary" type="submit">Send</button>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    (() => {
+      const $ = (s) => document.querySelector(s);
+      const state = {
+        sessions: [],
+        activeSessionId: null,
+        entriesBySession: new Map(),
+        lastSeqBySession: new Map(),
+        guards: [],
+        prompts: [],
+        showTs: true,
+        rawMode: false,
+        draft: '',
+        history: [],
+        histIdx: 0,
+        hostCapabilities: {},
+        inFlightPoll: false,
+      };
+
+      function toast(msg, isErr) {
+        const el = $('#toast');
+        el.textContent = msg;
+        el.style.borderColor = isErr ? 'var(--err)' : 'var(--accent)';
+        el.classList.remove('hidden');
+        clearTimeout(toast._t);
+        toast._t = setTimeout(() => el.classList.add('hidden'), 2400);
+      }
+
+      function esc(str) {
+        return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      }
+
+      function stripAnsi(str) {
+        return String(str || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      }
+
+      // ===== Minimal SEP-1865 MCP Apps JSON-RPC over postMessage Bridge =====
+      let nextRpcId = 1;
+      const pendingRpc = new Map();
+
+      function sendRpc(method, params) {
+        const id = nextRpcId++;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pendingRpc.delete(id);
+            reject(new Error('Host RPC timeout: ' + method));
+          }, 25000);
+          pendingRpc.set(id, { resolve, reject, timer });
+          window.parent.postMessage({ jsonrpc: '2.0', id, method, params: params || {} }, '*');
+        });
+      }
+
+      function sendNotification(method, params) {
+        window.parent.postMessage({ jsonrpc: '2.0', method, params: params || {} }, '*');
+      }
+
+      window.addEventListener('message', (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
+        if (msg.id !== undefined && pendingRpc.has(msg.id)) {
+          const entry = pendingRpc.get(msg.id);
+          pendingRpc.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'RPC error'));
+          else entry.resolve(msg.result);
+          return;
+        }
+        if (msg.method === 'ui/notifications/tool-result' && msg.params) {
+          const data = parseToolResult(msg.params);
+          if (data && data.activeSessionId) {
+            state.activeSessionId = data.activeSessionId;
+          }
+          pollNow();
+        }
+      });
+
+      function parseToolResult(res) {
+        if (!res) return null;
+        if (res.structuredContent) return res.structuredContent;
+        const txt = res.content?.[0]?.text;
+        if (typeof txt === 'string') {
+          try { return JSON.parse(txt); } catch { return { text: txt }; }
+        }
+        return res;
+      }
+
+      async function callTool(name, args) {
+        const res = await sendRpc('tools/call', { name, arguments: args || {} });
+        if (res && res.isError) {
+          throw new Error(res.content?.[0]?.text || ('Tool error: ' + name));
+        }
+        return parseToolResult(res);
+      }
+
+      async function sendToAntigravityChat(text) {
+        try {
+          await sendRpc('ui/message', {
+            role: 'user',
+            content: [{ type: 'text', text }],
+          });
+          toast('Sent context to Antigravity chat');
+        } catch (err) {
+          // Fallback: copy to clipboard if in global view where ui/message isn't bound to a conversation
+          try {
+            await navigator.clipboard.writeText(text);
+            toast('Copied context to clipboard (paste into Antigravity chat)');
+          } catch {
+            toast('Could not post to chat: ' + err.message, true);
+          }
+        }
+      }
+
+      // ===== Rendering =====
+      function getActiveSession() {
+        return state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0] || null;
+      }
+
+      function renderHeaderAndTabs() {
+        const tabs = $('#tabs');
+        if (state.sessions.length === 0) {
+          tabs.innerHTML = '<span style="color:var(--muted);font-size:11px;padding:4px;">No active sessions — click + Connect</span>';
+        } else {
+          tabs.innerHTML = state.sessions.map((s) => `
+            <button class="tab ${s.id === state.activeSessionId ? 'active' : ''}" data-sid="${esc(s.id)}">
+              <span class="dot ${esc(s.status)}"></span>
+              <span>${esc(s.name)}</span>
+              <span class="tab-x" data-close-sid="${esc(s.id)}">&times;</span>
+            </button>
+          `).join('');
+          tabs.querySelectorAll('.tab').forEach((el) => {
+            el.addEventListener('click', (e) => {
+              if (e.target.dataset.closeSid) return;
+              state.activeSessionId = el.dataset.sid;
+              renderHeaderAndTabs();
+              renderTerminalFull();
+              pollNow();
+            });
+          });
+          tabs.querySelectorAll('[data-close-sid]').forEach((btn) => {
+            btn.addEventListener('click', async (e) => {
+              e.stopPropagation();
+              await callTool('boardpilot_close_session', { sessionId: btn.dataset.closeSid });
+              pollNow();
+            });
+          });
+        }
+
+        const active = getActiveSession();
+        const baudSel = $('#baud-select');
+        const recBtn = $('#btn-reconnect');
+        if (active) {
+          const isSerial = String(active.type).includes('serial');
+          baudSel.classList.toggle('hidden', !isSerial);
+          if (isSerial && active.config?.baudRate) {
+            baudSel.value = String(active.config.baudRate);
+          }
+          const isDown = active.status === 'disconnected' || active.status === 'error';
+          recBtn.classList.toggle('hidden', !isDown);
+        } else {
+          baudSel.classList.add('hidden');
+          recBtn.classList.add('hidden');
+        }
+      }
+
+      function formatEntryHtml(e) {
+        const clean = stripAnsi(e.text);
+        const cls = ['line', e.source];
+        if (e.source === 'device' || e.source === 'system') {
+          if (/(ERROR|CRITICAL|Guru Meditation|HardFault|Kernel panic|FAIL|NACK|TIMEOUT|BLOCKED)/i.test(clean)) cls.push('err');
+          else if (/(\[WARN\]|WARNING)/i.test(clean)) cls.push('warn');
+        }
+        const tsHtml = state.showTs && e.tsStr ? `<span class="ts">${esc(e.tsStr)}</span>` : '';
+        const tag = e.source === 'ai' ? '<span class="tag ai">AI</span>' : e.source === 'user' ? '<span class="tag user">USER</span>' : '';
+        return `<span class="${cls.join(' ')}">${tsHtml}${tag}${esc(clean)}</span>`;
+      }
+
+      function renderTerminalFull() {
+        const active = getActiveSession();
+        const box = $('#term-content');
+        const logEl = $('#term-log');
+        if (!active) {
+          box.innerHTML = '<span class="line system">Click "+ Connect" above to open a Serial port, Telnet host, or Virtual MCU.</span>';
+          return;
+        }
+        const entries = state.entriesBySession.get(active.id) || [];
+        box.innerHTML = entries.map(formatEntryHtml).join('');
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function appendEntries(sessionId, newEntries) {
+        if (!newEntries || newEntries.length === 0) return;
+        const list = state.entriesBySession.get(sessionId) || [];
+        for (const e of newEntries) list.push(e);
+        if (list.length > 2000) list.splice(0, list.length - 2000);
+        state.entriesBySession.set(sessionId, list);
+
+        if (sessionId === state.activeSessionId) {
+          const logEl = $('#term-log');
+          const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 80;
+          $('#term-content').insertAdjacentHTML('beforeend', newEntries.map(formatEntryHtml).join(''));
+          if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
+        }
+      }
+
+      function renderBanners() {
+        const gBanner = $('#guard-banner');
+        const pendingGuard = state.guards.find((g) => g.status === 'pending');
+        if (pendingGuard) {
+          gBanner.classList.remove('hidden');
+          gBanner.innerHTML = `
+            <div>
+              <div class="alert-title">HIGH-RISK COMMAND BLOCKED</div>
+              <div><span class="alert-cmd">${esc(pendingGuard.command)}</span> <span style="color:var(--muted);">${esc(pendingGuard.reason)}</span></div>
+            </div>
+            <div class="bar-grp">
+              <button class="btn btn-danger" id="g-allow">Allow</button>
+              <button class="btn" id="g-reject">Reject</button>
+            </div>
+          `;
+          $('#g-allow').onclick = async () => {
+            await callTool('boardpilot_ui_resolve_guard', { id: pendingGuard.id, approved: true });
+            toast('Approved dangerous command');
+            pollNow();
+          };
+          $('#g-reject').onclick = async () => {
+            await callTool('boardpilot_ui_resolve_guard', { id: pendingGuard.id, approved: false });
+            toast('Rejected dangerous command');
+            pollNow();
+          };
+        } else {
+          gBanner.classList.add('hidden');
+          gBanner.innerHTML = '';
+        }
+
+        const pBanner = $('#prompt-banner');
+        const pendingPrompt = state.prompts.find((p) => p.status === 'pending');
+        if (pendingPrompt) {
+          pBanner.classList.remove('hidden');
+          pBanner.innerHTML = `
+            <div>
+              <div class="alert-title">AI Needs Action: ${esc(pendingPrompt.title)}</div>
+              <div>${esc(pendingPrompt.instruction)}</div>
+            </div>
+            <div class="bar-grp">
+              <input id="p-note" type="text" placeholder="Note…" style="width:120px;" />
+              <button class="btn btn-warn" id="p-done">Done / Continue</button>
+            </div>
+          `;
+          $('#p-done').onclick = async () => {
+            await callTool('boardpilot_ui_resolve_prompt', {
+              id: pendingPrompt.id,
+              status: 'completed',
+              note: $('#p-note').value,
+            });
+            toast('Continued AI debugging');
+            pollNow();
+          };
+        } else {
+          pBanner.classList.add('hidden');
+          pBanner.innerHTML = '';
+        }
+      }
+
+      // ===== Live Polling via MCP tools/call (Zero CSP issues!) =====
+      async function pollNow() {
+        if (state.inFlightPoll) return;
+        state.inFlightPoll = true;
+        try {
+          const sid = state.activeSessionId || '';
+          const sinceSeq = sid ? (state.lastSeqBySession.get(sid) || 0) : 0;
+          const data = await callTool('boardpilot_ui_poll', { sessionId: sid || undefined, sinceSeq });
+          if (!data) return;
+
+          $('#bridge-dot').className = 'dot connected';
+          $('#bridge-status').textContent = data.projectName || 'Connected';
+
+          const prevActive = state.activeSessionId;
+          state.sessions = data.sessions || [];
+          state.guards = data.pendingGuards || [];
+          state.prompts = data.pendingPrompts || [];
+
+          if (!state.activeSessionId && state.sessions.length > 0) {
+            state.activeSessionId = data.activeSessionId || state.sessions[0].id;
+          } else if (state.activeSessionId && !state.sessions.some((s) => s.id === state.activeSessionId)) {
+            state.activeSessionId = state.sessions[0]?.id || null;
+          }
+
+          renderHeaderAndTabs();
+          renderBanners();
+
+          if (data.activeSessionId && Array.isArray(data.entries)) {
+            const targetId = data.activeSessionId;
+            if (prevActive !== state.activeSessionId && sinceSeq === 0) {
+              state.entriesBySession.set(targetId, data.entries);
+              state.lastSeqBySession.set(targetId, data.lastSeq || 0);
+              renderTerminalFull();
+            } else if (data.entries.length > 0) {
+              state.lastSeqBySession.set(targetId, data.lastSeq || sinceSeq);
+              appendEntries(targetId, data.entries);
+            }
+          }
+        } catch (err) {
+          $('#bridge-dot').className = 'dot error';
+          $('#bridge-status').textContent = 'Offline';
+        } finally {
+          state.inFlightPoll = false;
+        }
+      }
+
+      // ===== User Interaction =====
+      async function sendCommand(text, opts = {}) {
+        const active = getActiveSession();
+        if (!active) return toast('No active session', true);
+        if (active.status === 'disconnected' || active.status === 'error') {
+          await callTool('boardpilot_reconnect_session', { sessionId: active.id });
+          toast('Reconnecting…');
+          pollNow();
+          return;
+        }
+        try {
+          await callTool('boardpilot_ui_send', {
+            sessionId: active.id,
+            data: text,
+            lineEnding: opts.lineEnding !== undefined ? opts.lineEnding : $('#eol').value,
+            control: opts.control,
+          });
+          setTimeout(pollNow, 80);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      }
+
+      function setDraft(str) {
+        state.draft = str;
+        $('#draft-text').textContent = str;
+        const logEl = $('#term-log');
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      function getQuotedContextText() {
+        const active = getActiveSession();
+        const sel = window.getSelection()?.toString()?.trim();
+        if (sel) {
+          return `[Quoted from BoardPilot (${active?.name || 'terminal'})]\n\`\`\`\n${sel}\n\`\`\`\nPlease analyze this output and help debug.`;
+        }
+        if (!active) return '';
+        const entries = (state.entriesBySession.get(active.id) || []).slice(-40);
+        const text = entries.map((e) => `${e.tsStr ? '[' + e.tsStr + '] ' : ''}${stripAnsi(e.text)}`).join('').trim();
+        return `[Recent logs from BoardPilot session "${active.id}" (${active.name})]\n\`\`\`\n${text}\n\`\`\`\nPlease inspect these logs and continue debugging.`;
+      }
+
+      function bindUi() {
+        const logEl = $('#term-log');
+
+        document.addEventListener('selectionchange', () => {
+          const sel = window.getSelection()?.toString()?.trim() || '';
+          $('#btn-float-quote').classList.toggle('hidden', sel.length === 0);
+        });
+
+        $('#btn-float-quote').addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          const msg = getQuotedContextText();
+          if (msg) sendToAntigravityChat(msg);
+          window.getSelection()?.removeAllRanges();
+          $('#btn-float-quote').classList.add('hidden');
+        });
+
+        $('#btn-ask-chat').addEventListener('click', () => {
+          const msg = getQuotedContextText();
+          if (!msg) return toast('No terminal output yet', true);
+          sendToAntigravityChat(msg);
+        });
+
+        logEl.addEventListener('click', () => {
+          if (window.getSelection()?.toString()) return;
+          logEl.focus();
+        });
+
+        logEl.addEventListener('keydown', (e) => {
+          if (e.isComposing || e.metaKey) return;
+          if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+            if (window.getSelection()?.toString()) return;
+            e.preventDefault();
+            setDraft('');
+            sendCommand('', { control: 'ctrl-c' });
+            return;
+          }
+          if (state.rawMode) {
+            if (e.key === 'Enter') { e.preventDefault(); sendCommand('', { lineEnding: $('#eol').value || '\r' }); }
+            else if (e.key === 'Backspace') { e.preventDefault(); sendCommand('\x7f', { lineEnding: '' }); }
+            else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) { e.preventDefault(); sendCommand(e.key, { lineEnding: '' }); }
+            return;
+          }
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const cmd = state.draft;
+            if (cmd) {
+              state.history.push(cmd);
+              state.histIdx = state.history.length;
+            }
+            setDraft('');
+            sendCommand(cmd);
+          } else if (e.key === 'Backspace') {
+            e.preventDefault();
+            setDraft(state.draft.slice(0, -1));
+          } else if (e.key === 'ArrowUp' && state.history.length > 0) {
+            e.preventDefault();
+            state.histIdx = Math.max(0, state.histIdx - 1);
+            setDraft(state.history[state.histIdx] || '');
+          } else if (e.key === 'ArrowDown' && state.history.length > 0) {
+            e.preventDefault();
+            state.histIdx = Math.min(state.history.length, state.histIdx + 1);
+            setDraft(state.history[state.histIdx] || '');
+          } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
+            e.preventDefault();
+            setDraft(state.draft + e.key);
+          }
+        });
+
+        $('#input-form').addEventListener('submit', (e) => {
+          e.preventDefault();
+          const v = $('#cmd-input').value;
+          $('#cmd-input').value = '';
+          sendCommand(v);
+        });
+
+        $('#btn-ctrlc').addEventListener('click', () => sendCommand('', { control: 'ctrl-c' }));
+        $('#btn-raw').addEventListener('click', (e) => {
+          state.rawMode = !state.rawMode;
+          e.currentTarget.className = state.rawMode ? 'btn btn-primary' : 'btn btn-ghost';
+          toast(state.rawMode ? 'Raw mode ON' : 'Line mode ON');
+        });
+        $('#btn-ts').addEventListener('click', (e) => {
+          state.showTs = !state.showTs;
+          e.currentTarget.className = state.showTs ? 'btn' : 'btn btn-ghost';
+          renderTerminalFull();
+        });
+        $('#btn-reconnect').addEventListener('click', async () => {
+          const a = getActiveSession();
+          if (!a) return;
+          await callTool('boardpilot_reconnect_session', { sessionId: a.id });
+          pollNow();
+        });
+        $('#baud-select').addEventListener('change', async (e) => {
+          const a = getActiveSession();
+          if (!a) return;
+          await callTool('boardpilot_set_baudrate', { sessionId: a.id, baudRate: Number(e.target.value) });
+          toast('Baud rate switched to ' + e.target.value);
+          pollNow();
+        });
+
+        $('#btn-toggle-connect').addEventListener('click', async () => {
+          const bar = $('#connect-bar');
+          bar.classList.toggle('hidden');
+          if (!bar.classList.contains('hidden')) await scanPorts();
+        });
+        $('#btn-scan').addEventListener('click', scanPorts);
+        $('#btn-do-connect').addEventListener('click', async () => {
+          const t = $('#conn-type').value;
+          try {
+            if (t === 'serial') {
+              const port = $('#conn-custom').value.trim() || $('#port-list').value;
+              const s = await callTool('boardpilot_open_serial', { port, baudRate: Number($('#conn-baud').value) });
+              if (s?.id) state.activeSessionId = s.id;
+            } else {
+              const raw = $('#conn-custom').value.trim() || '127.0.0.1:2323';
+              const [host, pStr] = raw.split(':');
+              const s = await callTool('boardpilot_open_telnet', {
+                host: host || '127.0.0.1',
+                port: Number(pStr || (t === 'virtual-telnet' ? 2323 : 23)),
+                virtual: t === 'virtual-telnet',
+              });
+              if (s?.id) state.activeSessionId = s.id;
+            }
+            $('#connect-bar').classList.add('hidden');
+            pollNow();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+
+        $('#btn-diag').addEventListener('click', async () => {
+          const a = getActiveSession();
+          const strip = $('#diag-strip');
+          if (!a) return toast('No active session', true);
+          if (!strip.classList.contains('hidden')) {
+            strip.classList.add('hidden');
+            return;
+          }
+          strip.classList.remove('hidden');
+          strip.innerHTML = '<span style="color:var(--muted);">Analyzing logs…</span>';
+          try {
+            const diag = await callTool('boardpilot_analyze_logs', { sessionId: a.id });
+            const items = (diag.findings || []).map((f) =>
+              `<div class="diag-row ${esc(f.severity)}"><strong>${esc(f.title)}</strong><div class="mono" style="color:var(--err);">${esc(f.line)}</div><div style="color:var(--muted);">${esc(f.hint)}</div></div>`
+            ).join('');
+            strip.innerHTML = `<div><strong>${esc(diag.health?.toUpperCase() || 'OK')}</strong> — ${esc(diag.summary)}</div>${items || '<div style="color:var(--muted);margin-top:4px;">No issues detected.</div>'}`;
+          } catch (err) {
+            strip.innerHTML = `<div style="color:var(--err);">${esc(err.message)}</div>`;
+          }
+        });
+      }
+
+      async function scanPorts() {
+        try {
+          const res = await callTool('boardpilot_list_ports', {});
+          const sel = $('#port-list');
+          sel.innerHTML = (res.ports || []).map((p) =>
+            `<option value="${esc(p.path)}">${esc(p.path)} (${esc(p.description || '')})</option>`
+          ).join('');
+        } catch {
+          // ignore
+        }
+      }
+
+      async function boot() {
+        bindUi();
+        try {
+          const initRes = await sendRpc('ui/initialize', {
+            appInfo: { name: 'BoardPilot MCP App', version: '0.4.0' },
+            appCapabilities: {},
+            protocolVersion: '2026-01-26',
+          });
+          state.hostCapabilities = initRes?.hostCapabilities || {};
+          sendNotification('ui/notifications/initialized', {});
+        } catch {
+          // Allow standalone preview testing outside host
+        }
+        await pollNow();
+        setInterval(pollNow, 650);
+      }
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

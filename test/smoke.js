@@ -211,6 +211,27 @@ async function main() {
     await req(`/api/chat/threads/${createdThread.id}`, { method: 'DELETE' });
     console.log('[PASS] Built-in AI Chat multi-thread, provider & model switching OK');
 
+    // Test v0.4: Antigravity MCP Apps (resources/list, resources/read, aux_pane + global entrypoints, ui_poll)
+    const wbTool = toolsResp.result.tools.find((t) => t.name === 'boardpilot_open_workbench');
+    assert.ok(wbTool && wbTool._meta?.ui?.resourceUri === 'ui://boardpilot/workbench.html', 'Expected boardpilot_open_workbench resourceUri');
+    const eps = wbTool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+    assert.ok(eps.some((e) => e.type === 'aux_pane') && eps.some((e) => e.type === 'global'), 'Expected aux_pane & global entrypoints');
+    const resList = await req('/mcp', {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'resources/list', params: {} }),
+    });
+    assert.strictEqual(resList.result.resources[0].uri, 'ui://boardpilot/workbench.html');
+    assert.strictEqual(resList.result.resources[0].mimeType, 'text/html;profile=mcp-app');
+    const resRead = await req('/mcp', {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 21, method: 'resources/read', params: { uri: 'ui://boardpilot/workbench.html' } }),
+    });
+    assert.strictEqual(resRead.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(resRead.result.contents[0].text.includes('ui/initialize'), 'Expected MCP Apps bridge in workbench HTML');
+    const uiPoll = await mcpCall('boardpilot_ui_poll', { sessionId: 'demo-uart0', sinceSeq: 0 });
+    assert.ok(Array.isArray(uiPoll.sessions) && uiPoll.entries.length > 0);
+    console.log('[PASS] Antigravity MCP App (aux_pane + global + ui:// resource + ui_poll) OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

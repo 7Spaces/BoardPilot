@@ -1,6 +1,6 @@
 {
   "name": "boardpilot",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Open-source collaborative embedded debugging workbench with multi-serial, multi-Telnet, xterm.js visual terminal, built-in Antigravity/Codex AI Chat, and Electron desktop app.",
   "main": "electron/main.js",
   "bin": {

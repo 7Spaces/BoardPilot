@@ -76,7 +76,7 @@ function createBoardPilotServer(options = {}) {
     res.json({
       ok: true,
       name: 'BoardPilot',
-      version: '0.3.0',
+      version: '0.4.0',
       activeProject: projectManager.getActive(),
       settings: settingsManager.get(),
       providers: chatManager.providers,
@@ -339,12 +339,13 @@ function createBoardPilotServer(options = {}) {
           const addr = server.address();
           const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
           const url = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${actualPort}`;
-          console.log(`\n  BoardPilot v0.3.0 is running!`);
-          console.log(`  Web Terminal UI : ${url}`);
-          console.log(`  MCP HTTP URL    : ${url}/mcp`);
-          console.log(`  MCP Stdio Entry : node ${path.join(ROOT_DIR, 'mcp', 'server.js')}`);
+          const log = options.quiet ? console.error : console.log;
+          log(`\n  BoardPilot v0.4.0 is running!`);
+          log(`  Web Terminal UI : ${url}`);
+          log(`  MCP HTTP URL    : ${url}/mcp`);
+          log(`  MCP Stdio Entry : node ${path.join(ROOT_DIR, 'mcp', 'server.js')}`);
           const p = chatManager.providers;
-          console.log(`  Local AI CLIs   : agy=${p.agy.available ? 'ready' : 'not found'} | codex=${p.codex.available ? 'ready' : 'not found'}\n`);
+          log(`  Local AI CLIs   : agy=${p.agy.available ? 'ready' : 'not found'} | codex=${p.codex.available ? 'ready' : 'not found'}\n`);
           resolve({ url, port: actualPort, server });
         });
       }),

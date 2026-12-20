@@ -3,29 +3,88 @@
 
 /**
  * BoardPilot Standalone Stdio MCP Server
- * Designed for direct integration with Codex CLI (~/.codex/config.toml)
- * and Antigravity (mcp_config.json).
+ * Integrates natively with Antigravity App (including embedded MCP Apps UI in
+ * aux_pane & global sidebar), Antigravity CLI/IDE, and Codex CLI.
  *
- * All tool calls are forwarded to the running BoardPilot HTTP backend so
- * every AI action is simultaneously visible in the user's visual terminal.
+ * Zero-config auto-start:
+ * If BOARDPILOT_URL points to localhost (default http://127.0.0.1:3456) and no
+ * backend is running yet, this bridge automatically starts BoardPilot silently
+ * (logging to stderr only so stdout stays 100% clean JSON-RPC 2.0).
  */
 
 const readline = require('readline');
 
 const BASE_URL = (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+const AUTO_START = process.env.BOARDPILOT_NO_AUTOSTART !== '1';
 
-async function forwardJsonRpc(msg) {
+let embeddedServer = null;
+let autoStartPromise = null;
+
+function parseLocalTarget(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+      return { host: '127.0.0.1', port: Number(u.port || 3456) };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function ensureBackendRunning() {
+  if (!AUTO_START) return false;
+  const local = parseLocalTarget(BASE_URL);
+  if (!local) return false;
+
+  if (!autoStartPromise) {
+    autoStartPromise = (async () => {
+      try {
+        const { createBoardPilotServer } = require('../server/index');
+        const bp = createBoardPilotServer({
+          port: local.port,
+          host: local.host,
+          quiet: true,
+        });
+        await bp.start();
+        embeddedServer = bp;
+        return true;
+      } catch (err) {
+        if (err && err.code === 'EADDRINUSE') {
+          // Another BoardPilot instance started concurrently — great!
+          return true;
+        }
+        console.error('[boardpilot-mcp] Auto-start failed:', err.message);
+        return false;
+      }
+    })();
+  }
+  return autoStartPromise;
+}
+
+async function postRpc(msg) {
   const res = await fetch(`${BASE_URL}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(msg),
   });
-
   if (res.status === 204) return null;
   if (!res.ok) {
     throw new Error(`BoardPilot HTTP ${res.status}: ${await res.text()}`);
   }
   return res.json();
+}
+
+async function forwardJsonRpc(msg) {
+  try {
+    return await postRpc(msg);
+  } catch (err) {
+    const started = await ensureBackendRunning();
+    if (started) {
+      return await postRpc(msg);
+    }
+    throw err;
+  }
 }
 
 const rl = readline.createInterface({
@@ -38,6 +97,7 @@ let stdinClosed = false;
 
 function maybeExit() {
   if (stdinClosed && inFlight === 0) {
+    if (embeddedServer) embeddedServer.stop();
     process.exit(0);
   }
 }
@@ -55,7 +115,6 @@ rl.on('line', async (line) => {
     return;
   }
 
-  // Notifications require no response
   if (msg.method && msg.method.startsWith('notifications/')) {
     return;
   }
@@ -73,7 +132,7 @@ rl.on('line', async (line) => {
         id: msg.id,
         error: {
           code: -32000,
-          message: `Cannot reach BoardPilot backend at ${BASE_URL}. Start it with "npm start". Details: ${err.message}`,
+          message: `Cannot reach BoardPilot backend at ${BASE_URL}. Details: ${err.message}`,
         },
       };
       process.stdout.write(JSON.stringify(errorResp) + '\n');
@@ -87,4 +146,13 @@ rl.on('line', async (line) => {
 rl.on('close', () => {
   stdinClosed = true;
   maybeExit();
+});
+
+process.on('SIGINT', () => {
+  if (embeddedServer) embeddedServer.stop();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  if (embeddedServer) embeddedServer.stop();
+  process.exit(0);
 });

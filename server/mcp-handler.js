@@ -1,12 +1,100 @@
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 const { analyzeLogs } = require('./analyzer');
 const { symbolizeCrash } = require('./symbolizer');
 
 const PROTOCOL_VERSION = '2024-11-05';
+const WORKBENCH_URI = 'ui://boardpilot/workbench.html';
+const WORKBENCH_HTML_PATH = path.resolve(__dirname, '..', 'mcp', 'ui-workbench.html');
+
+const MCP_RESOURCES = [
+  {
+    uri: WORKBENCH_URI,
+    name: 'BoardPilot Embedded Terminal Workbench',
+    description: 'Interactive multi-serial & multi-Telnet workbench embedded natively inside Antigravity App (side panel & full-page).',
+    mimeType: 'text/html;profile=mcp-app',
+  },
+];
 
 const MCP_TOOLS = [
+  {
+    name: 'boardpilot_open_workbench',
+    description: 'Open the interactive BoardPilot Multi-Serial & Telnet Terminal Workbench right inside Antigravity App (side panel beside the conversation, or full-page from Plugins in the left sidebar). Allows live terminal I/O, baud switching, Enter-to-reconnect, log diagnostics, high-risk guard approval, and quoting terminal output directly into the Antigravity conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Optional session ID to focus when opening the workbench' },
+      },
+    },
+    _meta: {
+      ui: {
+        resourceUri: WORKBENCH_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'BoardPilot Terminal' },
+          { type: 'global', title: 'BoardPilot Workbench' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'boardpilot_ui_poll',
+    description: 'App-only UI helper: fetch active sessions, incremental log entries, and pending guard/prompt alerts for the embedded Antigravity MCP App view.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        sinceSeq: { type: 'number' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'boardpilot_ui_send',
+    description: 'App-only UI helper: send user-typed terminal input from the embedded Antigravity MCP App view.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        data: { type: 'string' },
+        lineEnding: { type: 'string' },
+        control: { type: 'string', enum: ['ctrl-c', 'ctrl-d', 'break'] },
+      },
+      required: ['sessionId'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'boardpilot_ui_resolve_guard',
+    description: 'App-only UI helper: approve or reject a blocked dangerous command from the embedded Antigravity MCP App view.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        approved: { type: 'boolean' },
+        note: { type: 'string' },
+      },
+      required: ['id', 'approved'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'boardpilot_ui_resolve_prompt',
+    description: 'App-only UI helper: confirm or cancel an AI-to-User action prompt from the embedded Antigravity MCP App view.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        status: { type: 'string', enum: ['completed', 'cancelled'] },
+        note: { type: 'string' },
+      },
+      required: ['id'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
   {
     name: 'boardpilot_list_projects',
     description: 'List all configured embedded projects in BoardPilot and show which one is currently active.',
@@ -576,6 +664,66 @@ class McpDispatcher {
         case 'boardpilot_build_flash_verify':
           result = await this.builder.buildFlashVerify(args);
           break;
+        case 'boardpilot_open_workbench': {
+          const sessions = this.sessionManager.list();
+          const activeId = args.sessionId || sessions[0]?.id || null;
+          const proj = this.projectManager.getActive();
+          result = {
+            ok: true,
+            activeSessionId: activeId,
+            projectName: proj?.name || 'BoardPilot',
+            sessions,
+            summary: `BoardPilot Workbench ready (${sessions.length} open session(s), project: ${proj?.name || 'none'}).`,
+          };
+          break;
+        }
+        case 'boardpilot_ui_poll': {
+          const sessions = this.sessionManager.list();
+          const activeId =
+            args.sessionId && sessions.some((s) => s.id === args.sessionId)
+              ? args.sessionId
+              : sessions[0]?.id || null;
+          let entries = [];
+          let lastSeq = 0;
+          if (activeId) {
+            const rd = this.sessionManager.read(activeId, {
+              sinceSeq: Number(args.sinceSeq || 0),
+              maxEntries: 300,
+            });
+            entries = rd.entries || [];
+            lastSeq = rd.lastSeq || 0;
+          }
+          const proj = this.projectManager.getActive();
+          result = {
+            projectName: proj?.name || 'BoardPilot',
+            sessions,
+            activeSessionId: activeId,
+            entries,
+            lastSeq,
+            pendingGuards: this.guard ? this.guard.getPending() : [],
+            pendingPrompts: this.prompts ? this.prompts.getPending() : [],
+          };
+          break;
+        }
+        case 'boardpilot_ui_send':
+          result = this.sessionManager.send(args.sessionId, args.data || '', {
+            source: 'user',
+            lineEnding: args.lineEnding !== undefined ? args.lineEnding : '\r\n',
+            control: args.control,
+          });
+          break;
+        case 'boardpilot_ui_resolve_guard':
+          result = this.guard.resolveApproval(args.id, {
+            approved: Boolean(args.approved),
+            note: args.note || '',
+          });
+          break;
+        case 'boardpilot_ui_resolve_prompt':
+          result = this.prompts.resolveAction(args.id, {
+            status: args.status || 'completed',
+            note: args.note || '',
+          });
+          break;
         case 'boardpilot_request_user_action':
           result = await this.prompts.requestAction({
             sessionId: args.sessionId || null,
@@ -588,7 +736,9 @@ class McpDispatcher {
         default:
           throw new Error(`Unknown MCP tool: ${name}`);
       }
-      this._recordActivity(name, args, 'ok', Date.now() - t0, JSON.stringify(result).slice(0, 120));
+      if (name !== 'boardpilot_ui_poll') {
+        this._recordActivity(name, args, 'ok', Date.now() - t0, JSON.stringify(result).slice(0, 120));
+      }
       return result;
     } catch (err) {
       this._recordActivity(name, args, 'error', Date.now() - t0, err.message);
@@ -617,10 +767,11 @@ class McpDispatcher {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: {
               tools: { listChanged: false },
+              resources: { listChanged: false },
             },
             serverInfo: {
               name: 'BoardPilot MCP',
-              version: '0.1.0',
+              version: '0.4.0',
             },
           },
         };
@@ -638,6 +789,44 @@ class McpDispatcher {
         };
       }
 
+      if (method === 'resources/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { resources: MCP_RESOURCES },
+        };
+      }
+
+      if (method === 'resources/read') {
+        const uri = params?.uri;
+        if (uri === WORKBENCH_URI) {
+          const html = fs.readFileSync(WORKBENCH_HTML_PATH, 'utf8');
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              contents: [
+                {
+                  uri: WORKBENCH_URI,
+                  mimeType: 'text/html;profile=mcp-app',
+                  text: html,
+                  _meta: {
+                    ui: {
+                      prefersBorder: false,
+                    },
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+        };
+      }
+
       if (method === 'tools/call') {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
@@ -648,6 +837,7 @@ class McpDispatcher {
             id,
             result: {
               content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+              structuredContent: result && typeof result === 'object' ? result : { value: result },
               isError: false,
             },
           };
@@ -678,4 +868,4 @@ class McpDispatcher {
   }
 }
 
-module.exports = { MCP_TOOLS, McpDispatcher, buildMcpConfigs, PROTOCOL_VERSION };
+module.exports = { MCP_TOOLS, MCP_RESOURCES, WORKBENCH_URI, McpDispatcher, buildMcpConfigs, PROTOCOL_VERSION };
