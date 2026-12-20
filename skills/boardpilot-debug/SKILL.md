@@ -24,9 +24,22 @@ BoardPilot runs as a shared live visual terminal (`http://127.0.0.1:3456`) along
 - **When operating directly on a project registered in BoardPilot**:
   - You can also use `boardpilot_list_files`, `boardpilot_read_file`, `boardpilot_write_file`, and `boardpilot_run_command` (set `releaseSerial: true` when flashing).
 
+## Two Flashing Patterns (Choose Based on Project Codebase)
+
+1. **Host-side Flasher** (`idf.py flash`, `esptool.py`, `st-flash`, `openocd`, `west flash`, `pio run -t upload`):
+   - Before flashing from your workspace terminal, call `boardpilot_pause_serial` so BoardPilot releases the serial port without closing the user's terminal tab.
+   - Run the flash command, then immediately call `boardpilot_resume_serial` and `boardpilot_wait_for` to verify boot logs.
+2. **In-Console Bootloader / U-Boot + TFTP Flashing** (embedded Linux / routers / SoCs):
+   - **Keep the serial session connected** (do NOT call `boardpilot_pause_serial`).
+   - Read the project codebase/docs to locate the exact TFTP directory, image filenames, memory load addresses, and flash erase/write commands (`tftpboot`, `sf probe/erase/write`, `nand erase/write`, `mmc write`, etc.).
+   - Build the firmware and copy output image(s) to the TFTP directory.
+   - Call `boardpilot_enter_uboot` (e.g. with `rebootCmd: "reboot"`, or arm it and ask the user to power-cycle/press reset) to deterministically intercept `Hit any key to stop autoboot` in <10ms and land at `=>` / `U-Boot>`.
+   - Send each U-Boot command with `boardpilot_send` and wait for completion / next prompt with `boardpilot_wait_for` (use larger `timeoutMs`, up to `600000`ms, for big flash writes). Check output for TFTP timeouts (`T T T`) or write errors before proceeding.
+   - Send `reset` (or `boot`), wait for OS/firmware ready logs, and run `boardpilot_analyze_logs` to verify.
+
 ## Human-in-the-Loop Hardware Handoff
 
-Whenever a physical or interactive user step is needed — such as holding `BOOT` + tapping `RST`, toggling a jumper, plugging/replugging USB, confirming an LED state, or entering a secret password:
+Whenever a physical or interactive user step is needed — such as holding `BOOT` + tapping `RST`, power-cycling the board, toggling a jumper, plugging/replugging USB, confirming an LED state, or entering a secret password:
 
 1. Call `boardpilot_request_user_action` with a clear `title`, concrete `instruction`, and `sessionId`.
 2. Wait for the user's confirmation (the tool returns the user's note plus all serial/Telnet output captured while waiting).
@@ -35,7 +48,7 @@ Whenever a physical or interactive user step is needed — such as holding `BOOT
 ## Closed-Loop Checklist
 
 1. **Observe**: Read recent logs (`boardpilot_read`) and run `boardpilot_analyze_logs` to catch HardFaults, Guru Meditation panics, watchdogs, I2C/SPI/CRC errors, or baud mismatches.
-2. **Understand**: Inspect the project's actual source and build system to find root cause and the exact board-specific build/flash commands.
+2. **Understand**: Inspect the project's actual source and build system to find root cause and the exact board-specific build/flash/TFTP commands.
 3. **Patch**: Edit the firmware source cleanly.
-4. **Build & Flash safely**: Build, release serial (`boardpilot_pause_serial` or `boardpilot_run_command` with `releaseSerial: true`), flash, and re-open serial (`boardpilot_resume_serial`).
+4. **Build & Flash safely**: Build, then use either Host-side Flasher (`boardpilot_pause_serial` -> flash -> `boardpilot_resume_serial`) or U-Boot + TFTP (`boardpilot_enter_uboot` -> `tftp` + flash commands -> `reset`).
 5. **Verify**: Wait for expected startup/test output (`boardpilot_wait_for`) and re-run `boardpilot_analyze_logs` to confirm zero regressions.

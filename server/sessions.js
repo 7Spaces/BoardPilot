@@ -160,6 +160,13 @@ class VirtualBoardRuntime {
 
   write(data) {
     if (this.closed) return;
+    if (this._ubootWaiting) {
+      this._ubootWaiting = false;
+      if (this._ubootTimer) clearTimeout(this._ubootTimer);
+      this.lineBuf = '';
+      this._send('\r\n=> ');
+      return;
+    }
     const str = String(data);
     for (let i = 0; i < str.length; i++) {
       const ch = str[i];
@@ -268,6 +275,22 @@ class VirtualBoardRuntime {
       this._send('[CRITICAL] Guru Meditation Error: Core 0 panic (LoadProhibited) at PC=0x400d2a1c\r\n');
       this._send('Backtrace: 0x400d2a1c:0x3ffb1f00 0x400d1884:0x3ffb1f20\r\n');
       this._later(350, () => this.boot());
+      return;
+    }
+
+    if (low === 'reboot-uboot') {
+      this._send('\r\nU-Boot 2024.04 (BoardPilot Virtual Target)\r\n');
+      this._send('DRAM:  512 MiB\r\nSF: Detected w25q128 with page size 256 Bytes\r\n');
+      this._send('Hit any key to stop autoboot:  2 ');
+      this._ubootWaiting = true;
+      this._ubootTimer = setTimeout(() => {
+        if (this._ubootWaiting && !this.closed) {
+          this._ubootWaiting = false;
+          this._send('\r\nBooting default image...\r\n');
+          this.boot();
+        }
+      }, 1500);
+      this.timers.push(this._ubootTimer);
       return;
     }
 
@@ -772,9 +795,125 @@ class SessionManager {
           startSeq,
           timedOut: true,
         });
-      }, Math.max(200, Math.min(timeoutMs, 120000)));
+      }, Math.max(200, Math.min(timeoutMs, 600000)));
 
       this.waiters.add(waiter);
+    });
+  }
+
+  /**
+   * Deterministically intercept U-Boot / bootloader autoboot countdown in <10ms
+   * without waiting for an LLM round-trip.
+   */
+  enterUboot(id, options = {}) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+
+    const triggerStr = options.triggerPattern || 'Hit any key|stop autoboot|Press.*abort|interrupt autoboot';
+    const promptStr = options.promptPattern || '(^|\\r|\\n)\\s*(=>|U-Boot>|uboot>|boot>)';
+    const interruptKey = options.interruptKey !== undefined ? String(options.interruptKey) : '\r';
+    const rebootCmd = options.rebootCmd ? String(options.rebootCmd) : '';
+    const timeoutMs = Math.max(1000, Math.min(Number(options.timeoutMs || 30000), 300000));
+
+    const makeRegex = (pat) => {
+      try {
+        return new RegExp(pat, 'im');
+      } catch {
+        return new RegExp(String(pat).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'im');
+      }
+    };
+
+    const triggerRegex = makeRegex(triggerStr);
+    const promptRegex = makeRegex(promptStr);
+    const startSeq = s.seq;
+
+    return new Promise((resolve) => {
+      let acc = '';
+      let triggered = false;
+      let pulsesSent = 0;
+      let pulseTimer = null;
+      let finished = false;
+
+      const sendInterrupt = () => {
+        if (finished || s.status !== 'connected') return;
+        try {
+          if (interruptKey.toLowerCase() === 'ctrl-c') {
+            this.send(id, '', { source: 'ai', control: 'ctrl-c' });
+          } else {
+            this.send(id, interruptKey, { source: 'ai', lineEnding: '' });
+          }
+          pulsesSent += 1;
+        } catch {
+          // ignore transient send errors
+        }
+      };
+
+      const cleanup = () => {
+        finished = true;
+        clearTimeout(timer);
+        if (pulseTimer) clearInterval(pulseTimer);
+        this.waiters.delete(waiter);
+      };
+
+      const waiter = {
+        sessionId: id,
+        onEntry: (entry) => {
+          if (finished || entry.source === 'user' || entry.source === 'ai') return;
+          acc += stripAnsi(entry.text);
+
+          if (!triggered && triggerRegex.test(acc)) {
+            triggered = true;
+            // Fire interrupt key immediately (<10ms) and pulse up to 3 times until prompt appears
+            sendInterrupt();
+            pulseTimer = setInterval(() => {
+              if (pulsesSent >= 3 || finished) {
+                clearInterval(pulseTimer);
+                pulseTimer = null;
+                return;
+              }
+              sendInterrupt();
+            }, 150);
+          }
+
+          const promptMatch = acc.match(promptRegex);
+          if (promptMatch) {
+            cleanup();
+            resolve({
+              entered: true,
+              triggered,
+              pulsesSent,
+              promptMatch: promptMatch[0].trim(),
+              output: acc,
+              lastSeq: entry.seq,
+              startSeq,
+            });
+          }
+        },
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve({
+          entered: false,
+          triggered,
+          pulsesSent,
+          output: acc,
+          lastSeq: s.seq,
+          startSeq,
+          timedOut: true,
+        });
+      }, timeoutMs);
+
+      // Arm listener BEFORE sending rebootCmd so there is zero race condition
+      this.waiters.add(waiter);
+      if (rebootCmd) {
+        try {
+          this.send(id, rebootCmd, { source: 'ai', lineEnding: '\r\n' });
+        } catch (err) {
+          cleanup();
+          resolve({ entered: false, error: err.message, output: acc, lastSeq: s.seq, startSeq });
+        }
+      }
     });
   }
 

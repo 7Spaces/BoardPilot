@@ -126,6 +126,17 @@ async function main() {
     assert.ok(resumed.resumedSessions.includes('demo-uart0'));
     console.log('[PASS] Folder browser, boardpilot_run_command & pause/resume serial OK');
 
+    // Test deterministic <10ms U-Boot autoboot interception
+    await new Promise((r) => setTimeout(r, 350));
+    const ubootRes = await mcpCall('boardpilot_enter_uboot', {
+      sessionId: 'demo-uart0',
+      rebootCmd: 'reboot-uboot',
+      timeoutMs: 5000,
+    });
+    assert.strictEqual(ubootRes.entered, true, `Expected entered=true, got ${JSON.stringify(ubootRes)}`);
+    assert.strictEqual(ubootRes.triggered, true);
+    console.log(`[PASS] boardpilot_enter_uboot intercepted autoboot -> "${ubootRes.promptMatch}"`);
+
     // Test AI -> User action prompt roundtrip
     const promptRecord = await mcpCall('boardpilot_request_user_action', {
       sessionId: 'demo-uart0',

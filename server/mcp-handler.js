@@ -122,15 +122,31 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_wait_for',
-    description: 'Wait until a regex or substring pattern appears in a session stream (useful after sending reboot or flashing).',
+    description: 'Wait until a regex or substring pattern appears in a session stream (useful after sending reboot, U-Boot tftp/sf/nand flash commands, or flashing). Supports up to 10 minutes (600000ms) for large flash writes.',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string' },
         pattern: { type: 'string', description: 'Regex or plain text pattern to wait for' },
-        timeoutMs: { type: 'number', description: 'Timeout in milliseconds (default 10000)' },
+        timeoutMs: { type: 'number', description: 'Timeout in milliseconds (default 10000, max 600000)' },
       },
       required: ['sessionId', 'pattern'],
+    },
+  },
+  {
+    name: 'boardpilot_enter_uboot',
+    description: 'Deterministically intercept U-Boot / bootloader autoboot countdown in <10ms (zero LLM latency) and wait until the U-Boot prompt (=> or U-Boot>) appears. Optionally send a reboot command first, or arm before asking the user to power-cycle/reset the board.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target serial session ID' },
+        rebootCmd: { type: 'string', description: 'Optional command to send after arming listener (e.g. "reboot")' },
+        triggerPattern: { type: 'string', description: 'Countdown trigger regex (default: "Hit any key|stop autoboot|Press.*abort|interrupt autoboot")' },
+        promptPattern: { type: 'string', description: 'U-Boot prompt regex (default matches "=>", "U-Boot>", "uboot>", "boot>")' },
+        interruptKey: { type: 'string', description: 'Key to send on trigger (default "\\r", or " ", "ctrl-c", etc.)' },
+        timeoutMs: { type: 'number', description: 'Timeout in milliseconds (default 30000, max 300000)' },
+      },
+      required: ['sessionId'],
     },
   },
   {
@@ -375,6 +391,15 @@ class McpDispatcher {
           break;
         case 'boardpilot_wait_for':
           result = await this.sessionManager.waitFor(args.sessionId, args.pattern, args.timeoutMs);
+          break;
+        case 'boardpilot_enter_uboot':
+          result = await this.sessionManager.enterUboot(args.sessionId, {
+            rebootCmd: args.rebootCmd,
+            triggerPattern: args.triggerPattern,
+            promptPattern: args.promptPattern,
+            interruptKey: args.interruptKey,
+            timeoutMs: args.timeoutMs,
+          });
           break;
         case 'boardpilot_analyze_logs': {
           const read = this.sessionManager.read(args.sessionId, { maxEntries: args.maxLines || 500 });
