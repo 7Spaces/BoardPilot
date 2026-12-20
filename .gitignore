@@ -1,0 +1,8 @@
+node_modules/
+data/
+logs/
+.env
+.DS_Store
+*.log
+*.bak
+samples/demo-mcu/build/

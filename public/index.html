@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BoardPilot — Collaborative Embedded Debugging &amp; MCP Workbench</title>
+  <meta name="description" content="Open-source multi-serial, multi-Telnet visual terminal and Codex/Antigravity MCP workbench for collaborative AI embedded debugging." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230c0f14' stroke='%232ea8a0' stroke-width='2'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='700' font-size='14' fill='%232ea8a0'%3EBP%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">BP</span>
+          <span class="brand-name">BoardPilot</span>
+          <span class="brand-ver">v0.1</span>
+        </div>
+        <div class="divider-v"></div>
+        <label class="sr-only" for="project-select">Project</label>
+        <select id="project-select" class="select-compact" title="Active Embedded Project"></select>
+        <button id="btn-new-project" class="btn btn-ghost" title="Create or configure project">+ Project</button>
+      </div>
+
+      <div class="topbar-center">
+        <div class="segmented" role="group" aria-label="Terminal Layout">
+          <button id="layout-tabs" class="seg-btn active" data-layout="tabs">Tabs</button>
+          <button id="layout-split" class="seg-btn" data-layout="split">Split 2</button>
+          <button id="layout-grid" class="seg-btn" data-layout="grid">Grid 2×2</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-quick-build" class="btn btn-secondary">Build</button>
+        <button id="btn-quick-flash" class="btn btn-secondary">Flash</button>
+        <button id="btn-quick-verify" class="btn btn-primary">Build + Flash + Verify</button>
+        <div id="ws-indicator" class="conn-pill" title="WebSocket status">
+          <span class="dot"></span>
+          <span id="ws-label">Connecting</span>
+        </div>
+        <button id="btn-toggle-drawer" class="btn btn-ghost" title="Toggle Inspector Panel">Inspector</button>
+      </div>
+    </header>
+
+    <!-- Global Pending AI Prompt Alert Bar -->
+    <div id="global-prompt-banner" class="global-alert hidden" role="alert"></div>
+
+    <!-- Main 3-Column Workbench -->
+    <div class="workbench">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <section class="side-section">
+          <div class="side-header">
+            <h2>Connections</h2>
+            <div class="side-actions">
+              <button id="btn-add-serial" class="btn btn-xs btn-secondary">+ Serial</button>
+              <button id="btn-add-telnet" class="btn btn-xs btn-secondary">+ Telnet</button>
+            </div>
+          </div>
+          <div id="session-list" class="session-list"></div>
+          <button id="btn-add-virtual-pair" class="btn btn-xs btn-ghost full-width" style="margin-top:6px;">
+            + Open Virtual Demo Telnet
+          </button>
+        </section>
+
+        <section class="side-section">
+          <div class="side-header">
+            <h2>Quick Macros</h2>
+          </div>
+          <div id="macro-list" class="macro-grid"></div>
+        </section>
+
+        <section class="side-section side-footer">
+          <div class="project-meta">
+            <div class="meta-label">Target Board</div>
+            <div id="meta-board" class="meta-value">—</div>
+            <div class="meta-label" style="margin-top:8px;">Workspace Path</div>
+            <div id="meta-path" class="meta-value mono">—</div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Multi-Terminal Canvas -->
+      <main class="terminal-area">
+        <div id="terminal-tabbar" class="terminal-tabbar"></div>
+        <div id="terminal-workspace" class="terminal-workspace layout-tabs"></div>
+      </main>
+
+      <!-- Right Inspector Drawer -->
+      <aside id="inspector-drawer" class="inspector">
+        <div class="inspector-tabs" role="tablist">
+          <button class="itab active" data-tab="mcp">AI / MCP</button>
+          <button class="itab" data-tab="build">Build</button>
+          <button class="itab" data-tab="diag">Diag</button>
+          <button class="itab" data-tab="files">Files</button>
+          <button class="itab" data-tab="prompts">Prompts</button>
+        </div>
+
+        <!-- Tab: AI / MCP -->
+        <div id="panel-mcp" class="ipanel active">
+          <div class="panel-block">
+            <div class="block-title">MCP Integration (Codex &amp; Antigravity)</div>
+            <p class="muted">
+              Connect Codex CLI or Antigravity to BoardPilot so AI can read/send serial &amp; Telnet logs, flash firmware, edit source files, and alert you when manual hardware steps are required. Every AI action streams live in your terminal.
+            </p>
+            <div class="kv-row">
+              <span class="kv-key">HTTP MCP</span>
+              <code id="mcp-http-url" class="kv-val">—</code>
+            </div>
+            <div class="kv-row">
+              <span class="kv-key">Stdio Entry</span>
+              <code id="mcp-stdio-entry" class="kv-val">—</code>
+            </div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Codex CLI (~/.codex/config.toml)</span>
+              <button id="btn-copy-codex" class="btn btn-xs btn-secondary">Copy</button>
+            </div>
+            <pre id="codex-config-pre" class="code-box"></pre>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Antigravity (mcp_config.json)</span>
+              <button id="btn-copy-antigravity" class="btn btn-xs btn-secondary">Copy</button>
+            </div>
+            <pre id="antigravity-config-pre" class="code-box"></pre>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Live MCP Activity</span>
+              <button id="btn-test-prompt" class="btn btn-xs btn-ghost">Test User Alert</button>
+            </div>
+            <div id="mcp-activity-list" class="activity-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab: Build & Flash -->
+        <div id="panel-build" class="ipanel">
+          <div class="panel-block">
+            <div class="block-title">Firmware Pipeline</div>
+            <div class="btn-row">
+              <button id="btn-panel-build" class="btn btn-sm btn-secondary">Build</button>
+              <button id="btn-panel-flash" class="btn btn-sm btn-secondary">Flash</button>
+              <button id="btn-panel-verify" class="btn btn-sm btn-primary">Build + Flash + Verify</button>
+            </div>
+            <p id="build-cmd-hint" class="muted mono" style="margin-top:8px;"></p>
+          </div>
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Output Console</span>
+              <span id="job-status-badge" class="badge">Idle</span>
+            </div>
+            <pre id="job-output" class="console-box"></pre>
+          </div>
+        </div>
+
+        <!-- Tab: Diagnostics -->
+        <div id="panel-diag" class="ipanel">
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Automated Log Analysis</span>
+              <button id="btn-run-diag" class="btn btn-xs btn-primary">Analyze Active</button>
+            </div>
+            <div id="diag-summary" class="diag-summary muted">
+              Click "Analyze Active" to scan the active terminal for HardFaults, panics, watchdogs, I2C/SPI errors, and baud rate mismatches.
+            </div>
+          </div>
+          <div id="diag-findings" class="findings-list"></div>
+        </div>
+
+        <!-- Tab: Project Files / Code Editor -->
+        <div id="panel-files" class="ipanel">
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Project Files</span>
+              <button id="btn-refresh-files" class="btn btn-xs btn-ghost">Refresh</button>
+            </div>
+            <div id="file-list" class="file-list"></div>
+          </div>
+          <div class="panel-block editor-block">
+            <div class="block-head">
+              <span id="editor-file-label" class="block-title mono">No file selected</span>
+              <button id="btn-save-file" class="btn btn-xs btn-primary" disabled>Save</button>
+            </div>
+            <textarea id="file-editor" class="code-editor" spellcheck="false" placeholder="Select a file above to inspect or patch firmware code..."></textarea>
+          </div>
+        </div>
+
+        <!-- Tab: User Prompts History -->
+        <div id="panel-prompts" class="ipanel">
+          <div class="panel-block">
+            <div class="block-title">AI ↔ User Handoff History</div>
+            <p class="muted">When AI needs physical hardware intervention (e.g. hold BOOT + RST, toggle jumper, enter password), alerts appear here and in the terminal header.</p>
+          </div>
+          <div id="prompts-history-list" class="activity-list"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Modal: Open Serial Connection -->
+  <div id="modal-serial" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-serial-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-serial-title">Open Serial Port</h3>
+        <button class="btn-close" data-close="modal-serial">&times;</button>
+      </div>
+      <form id="form-serial" class="modal-body">
+        <label class="field">
+          <span>Session Name</span>
+          <input id="serial-name" type="text" placeholder="e.g. MCU UART0" />
+        </label>
+        <label class="field">
+          <span>Serial Port</span>
+          <div class="input-with-btn">
+            <select id="serial-port-select"></select>
+            <button id="btn-rescan-ports" type="button" class="btn btn-sm btn-secondary">Scan</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>Custom Path (optional override)</span>
+          <input id="serial-port-custom" type="text" placeholder="/dev/ttyUSB0 or COM3 or VIRTUAL://UART1" />
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Baud Rate</span>
+            <select id="serial-baud">
+              <option value="9600">9600</option>
+              <option value="19200">19200</option>
+              <option value="38400">38400</option>
+              <option value="57600">57600</option>
+              <option value="115200" selected>115200</option>
+              <option value="230400">230400</option>
+              <option value="460800">460800</option>
+              <option value="921600">921600</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Data Bits</span>
+            <select id="serial-databits">
+              <option value="8" selected>8</option>
+              <option value="7">7</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Parity</span>
+            <select id="serial-parity">
+              <option value="N" selected>None</option>
+              <option value="E">Even</option>
+              <option value="O">Odd</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Stop</span>
+            <select id="serial-stopbits">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-serial">Cancel</button>
+          <button type="submit" class="btn btn-primary">Connect Serial</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Open Telnet Connection -->
+  <div id="modal-telnet" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-telnet-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-telnet-title">Open Telnet Session</h3>
+        <button class="btn-close" data-close="modal-telnet">&times;</button>
+      </div>
+      <form id="form-telnet" class="modal-body">
+        <label class="field">
+          <span>Session Name</span>
+          <input id="telnet-name" type="text" placeholder="e.g. Router / Edge Linux" />
+        </label>
+        <div class="field-row">
+          <label class="field" style="flex:2;">
+            <span>Host / IP</span>
+            <input id="telnet-host" type="text" value="127.0.0.1" required />
+          </label>
+          <label class="field" style="flex:1;">
+            <span>Port</span>
+            <input id="telnet-port" type="number" value="23" required />
+          </label>
+        </div>
+        <label class="checkbox-field">
+          <input id="telnet-virtual" type="checkbox" />
+          <span>Use built-in virtual Edge Linux target (no hardware needed)</span>
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-telnet">Cancel</button>
+          <button type="submit" class="btn btn-primary">Connect Telnet</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create Project -->
+  <div id="modal-project" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-project-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-project-title">New Embedded Project</h3>
+        <button class="btn-close" data-close="modal-project">&times;</button>
+      </div>
+      <form id="form-project" class="modal-body">
+        <label class="field">
+          <span>Project Name</span>
+          <input id="proj-name" type="text" placeholder="e.g. STM32 Motor Controller" required />
+        </label>
+        <label class="field">
+          <span>Target Board / Chip</span>
+          <input id="proj-board" type="text" placeholder="e.g. ESP32-S3 / STM32F407 / OpenWrt" />
+        </label>
+        <label class="field">
+          <span>Root Directory Path</span>
+          <input id="proj-root" type="text" placeholder="/path/to/firmware/project" required />
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Build Command</span>
+            <input id="proj-build" type="text" value="make" />
+          </label>
+          <label class="field">
+            <span>Flash Command</span>
+            <input id="proj-flash" type="text" placeholder="esptool.py write_flash ..." />
+          </label>
+        </div>
+        <label class="field">
+          <span>Verify Boot Pattern (optional regex)</span>
+          <input id="proj-verify" type="text" placeholder="e.g. SYSTEM_READY" />
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-project">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Project</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

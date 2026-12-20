@@ -1,0 +1,36 @@
+{
+  "name": "boardpilot",
+  "version": "0.1.0",
+  "description": "Open-source collaborative embedded debugging workbench with multi-serial, multi-Telnet, visual terminal, and Codex/Antigravity MCP integration.",
+  "main": "server/index.js",
+  "bin": {
+    "boardpilot": "./server/index.js",
+    "boardpilot-mcp": "./mcp/server.js"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "mcp": "node mcp/server.js",
+    "test": "node test/smoke.js"
+  },
+  "keywords": [
+    "embedded",
+    "serial",
+    "telnet",
+    "mcp",
+    "codex",
+    "antigravity",
+    "debugging",
+    "firmware",
+    "uart",
+    "terminal"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  }
+}
