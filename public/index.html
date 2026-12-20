@@ -20,7 +20,7 @@
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">BP</span>
           <span class="brand-name">BoardPilot</span>
-          <span class="brand-ver">v0.4</span>
+          <span class="brand-ver">v0.5</span>
         </div>
         <div class="divider-v"></div>
         <label class="sr-only" for="project-select">Project</label>
@@ -33,10 +33,12 @@
           <button id="layout-tabs" class="seg-btn active" data-layout="tabs">Tabs</button>
           <button id="layout-split" class="seg-btn" data-layout="split">Split 2</button>
           <button id="layout-grid" class="seg-btn" data-layout="grid">Grid 2×2</button>
+          <button id="layout-timeline" class="seg-btn" data-layout="timeline" title="Unified millisecond-aligned multi-core log timeline">Timeline</button>
         </div>
       </div>
 
       <div class="topbar-right">
+        <button id="btn-sec-mode-pill" class="sec-pill mode-supervised" title="Hardware Security Mode — click to manage permissions">SUPERVISED</button>
         <button id="btn-quick-build" class="btn btn-secondary">Build</button>
         <button id="btn-quick-flash" class="btn btn-secondary">Flash</button>
         <button id="btn-quick-verify" class="btn btn-primary">Build + Flash + Verify</button>
@@ -102,10 +104,13 @@
       <aside id="inspector-drawer" class="inspector">
         <div class="inspector-tabs" role="tablist">
           <button class="itab active" data-tab="chat">AI Chat</button>
-          <button class="itab" data-tab="mcp">MCP</button>
-          <button class="itab" data-tab="build">Build</button>
+          <button class="itab" data-tab="loop">Loop</button>
+          <button class="itab" data-tab="tests">Tests</button>
+          <button class="itab" data-tab="security">Security</button>
           <button class="itab" data-tab="diag">Diag</button>
+          <button class="itab" data-tab="build">Build</button>
           <button class="itab" data-tab="files">Files</button>
+          <button class="itab" data-tab="mcp">MCP</button>
           <button class="itab" data-tab="prompts">Alerts</button>
         </div>
 
@@ -155,6 +160,144 @@
                 <button id="btn-chat-stop" type="button" class="btn btn-sm btn-danger hidden">Stop</button>
               </div>
             </form>
+          </div>
+        </div>
+
+        <!-- Tab: AI Closed-Loop Debugging State Machine -->
+        <div id="panel-loop" class="ipanel">
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">AI Closed-Loop State Machine</span>
+              <span id="wf-state-badge" class="badge">IDLE</span>
+            </div>
+            <div id="wf-stepper" class="wf-stepper"></div>
+            <div id="wf-meta" class="muted" style="margin-top:6px;">No active workflow. Start a tracked loop or run an automated Build→Flash→Verify cycle.</div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-title">Launch / Control Loop</div>
+            <input id="wf-goal-input" type="text" placeholder="Goal: e.g. Fix BME280 I2C NACK and verify SYSTEM_READY" />
+            <div class="field-row">
+              <input id="wf-verify-input" type="text" placeholder="Verify regex (e.g. SYSTEM_READY)" />
+              <select id="wf-max-iter" style="width:96px;" title="Max iterations">
+                <option value="2">Max 2</option>
+                <option value="3" selected>Max 3</option>
+                <option value="5">Max 5</option>
+                <option value="8">Max 8</option>
+              </select>
+            </div>
+            <div class="btn-row">
+              <button id="btn-wf-start" class="btn btn-xs btn-secondary">Start Loop</button>
+              <button id="btn-wf-auto" class="btn btn-xs btn-primary">Auto Cycle</button>
+              <button id="btn-wf-stop" class="btn btn-xs btn-danger">Abort</button>
+            </div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">State Transition Log</span>
+              <button id="btn-wf-quote" class="btn btn-xs btn-ghost">Quote to AI</button>
+            </div>
+            <div id="wf-transitions" class="activity-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab: Board Profiles & Automated HIL Tests -->
+        <div id="panel-tests" class="ipanel">
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Board Profile Presets</span>
+              <button id="btn-apply-profile" class="btn btn-xs btn-primary">Apply to Project</button>
+            </div>
+            <select id="profile-select"></select>
+            <div id="profile-meta" class="profile-meta muted"></div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Automated HIL Test Suites</span>
+              <button id="btn-run-test-suite" class="btn btn-xs btn-primary">Run Suite</button>
+            </div>
+            <div class="field-row">
+              <select id="test-suite-select" style="flex:2;"></select>
+              <select id="test-session-select" style="flex:1;" title="Target Session"></select>
+            </div>
+            <div id="test-suite-desc" class="muted"></div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Latest Test Run Report</span>
+              <button id="btn-test-quote-ai" class="btn btn-xs btn-ghost">Quote to AI</button>
+            </div>
+            <div id="test-run-report" class="findings-list">
+              <div class="muted">Select a suite and click "Run Suite" to verify live hardware.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Hardware Security Governance & Audit -->
+        <div id="panel-security" class="ipanel">
+          <div class="panel-block">
+            <div class="block-title">Hardware Execution Mode</div>
+            <div class="segmented full-width" role="group" aria-label="Security Mode">
+              <button type="button" class="sec-mode-btn" data-sec-mode="read_only">Read-Only</button>
+              <button type="button" class="sec-mode-btn active" data-sec-mode="supervised">Supervised</button>
+              <button type="button" class="sec-mode-btn" data-sec-mode="autonomous">Autonomous</button>
+            </div>
+            <p class="muted" style="margin-top:4px;">
+              Read-Only blocks all AI writes/flashes. Supervised enforces the permission matrix below. Protected flash regions ALWAYS require approval.
+            </p>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-title">Capability Permission Matrix</div>
+            <div class="perm-grid">
+              <div class="perm-row">
+                <span>Serial / Telnet TX</span>
+                <select id="perm-serialWrite" class="term-select-sm"><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option></select>
+              </div>
+              <div class="perm-row">
+                <span>Project File Write</span>
+                <select id="perm-fileWrite" class="term-select-sm"><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option></select>
+              </div>
+              <div class="perm-row">
+                <span>Build / Shell Exec</span>
+                <select id="perm-shellExec" class="term-select-sm"><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option></select>
+              </div>
+              <div class="perm-row">
+                <span>Flash Firmware</span>
+                <select id="perm-flashFirmware" class="term-select-sm"><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option></select>
+              </div>
+              <div class="perm-row">
+                <span>Destructive (Erase/dd)</span>
+                <select id="perm-destructiveCmd" class="term-select-sm"><option value="allow">Allow</option><option value="ask">Ask</option><option value="deny">Deny</option></select>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Protected Flash Regions (Lock)</span>
+              <button id="btn-add-region" type="button" class="btn btn-xs btn-ghost">+ Region</button>
+            </div>
+            <div id="sec-regions-list" class="regions-list"></div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-title">LAN / Remote Lab API Token (Optional)</div>
+            <input id="sec-api-token" type="password" placeholder="Leave blank for local open access; set to require Bearer token" />
+            <div class="btn-row" style="margin-top:6px;">
+              <button id="btn-save-security" type="button" class="btn btn-xs btn-primary">Save Security Policy</button>
+            </div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Security Audit Log</span>
+              <button id="btn-refresh-audit" type="button" class="btn btn-xs btn-ghost">Refresh</button>
+            </div>
+            <div id="sec-audit-list" class="activity-list"></div>
           </div>
         </div>
 

@@ -39,6 +39,25 @@
     },
     lastDiag: null,
     lastSym: null,
+    apiToken: localStorage.getItem('boardpilot_api_token') || '',
+    timeline: {
+      events: [],
+      cores: [],
+      offsets: {},
+      level: 'all',
+      q: '',
+      correlation: null,
+    },
+    workflow: {
+      current: null,
+      history: [],
+    },
+    profiles: [],
+    selectedProfileId: 'demo-mcu',
+    testRuns: [],
+    audit: [],
+    securityDraftMode: 'supervised',
+    securityDraftRegions: [],
     ws: null,
   };
 
@@ -74,9 +93,11 @@
   }
 
   async function api(path, options = {}) {
+    const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+    if (state.apiToken) headers.Authorization = `Bearer ${state.apiToken}`;
     const res = await fetch(path, {
-      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
       ...options,
+      headers,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -130,7 +151,8 @@
   // ===== WebSocket =====
   function connectWs() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const tokenQuery = state.apiToken ? `?token=${encodeURIComponent(state.apiToken)}` : '';
+    const ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery}`);
     state.ws = ws;
 
     ws.onopen = () => {
@@ -169,6 +191,10 @@
         state.chat.activeThreadId = payload.chat.activeThreadId;
         state.chat.threads = payload.chat.threads || [];
       }
+      if (payload.workflow) state.workflow = payload.workflow;
+      if (payload.profiles) state.profiles = payload.profiles;
+      if (payload.testRuns) state.testRuns = payload.testRuns;
+      if (payload.audit) state.audit = payload.audit;
 
       state.sessions.clear();
       for (const s of payload.sessions || []) {
@@ -187,6 +213,11 @@
       renderMcpActivity();
       renderJobHistory();
       renderChatAll();
+      renderWorkflow();
+      renderProfiles();
+      renderTestRuns();
+      renderSecurity();
+      renderAuditLog();
       renderWorkspace();
 
       // Hydrate existing buffers
@@ -207,6 +238,7 @@
     if (type === 'settings_updated') {
       state.settings = { ...state.settings, ...payload };
       renderSettingsMeta();
+      renderSecurity();
       for (const id of state.xtermMap.keys()) {
         renderPaneLog(id);
       }
@@ -340,6 +372,62 @@
       state.mcpActivity.unshift(payload);
       if (state.mcpActivity.length > 40) state.mcpActivity.pop();
       renderMcpActivity();
+      return;
+    }
+
+    if (type === 'timeline_event') {
+      state.timeline.events.push(payload);
+      if (state.timeline.events.length > 2000) {
+        state.timeline.events.splice(0, state.timeline.events.length - 2000);
+      }
+      if (state.layout === 'timeline') {
+        appendTimelineEventRow(payload);
+      }
+      return;
+    }
+
+    if (type === 'workflow_updated') {
+      state.workflow.current = payload;
+      renderWorkflow();
+      return;
+    }
+
+    if (type === 'audit_entry') {
+      state.audit.unshift(payload);
+      if (state.audit.length > 100) state.audit.pop();
+      renderAuditLog();
+      return;
+    }
+
+    if (type === 'test_run_started') {
+      state.testRuns.unshift(payload);
+      renderTestRuns();
+      return;
+    }
+
+    if (type === 'test_step_done') {
+      const run = state.testRuns.find((r) => r.id === payload.runId);
+      if (run) {
+        run.steps = run.steps || [];
+        run.steps.push(payload.step);
+        if (payload.step.passed) run.passed = (run.passed || 0) + 1;
+        else run.failed = (run.failed || 0) + 1;
+        renderTestRuns();
+      }
+      return;
+    }
+
+    if (type === 'test_run_finished') {
+      const idx = state.testRuns.findIndex((r) => r.id === payload.id);
+      if (idx >= 0) state.testRuns[idx] = payload;
+      else state.testRuns.unshift(payload);
+      renderTestRuns();
+      toast(
+        payload.ok
+          ? `HIL Tests PASSED (${payload.passed}/${payload.total})`
+          : `HIL Tests FAILED (${payload.failed}/${payload.total} failed)`,
+        !payload.ok
+      );
       return;
     }
 
@@ -522,6 +610,20 @@
         renderWorkspace();
       });
     });
+
+    const testSessSel = $('#test-session-select');
+    if (testSessSel) {
+      const prevVal = testSessSel.value;
+      testSessSel.innerHTML =
+        sessions.length > 0
+          ? sessions
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.id)}" ${s.id === (prevVal || state.activeSessionId) ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
+              )
+              .join('')
+          : '<option value="">No open session</option>';
+    }
   }
 
   // ===== xterm.js Lifecycle =====
@@ -848,6 +950,10 @@
     disposeAllXterms();
     const ws = $('#terminal-workspace');
     ws.className = `terminal-workspace layout-${state.layout}`;
+    if (state.layout === 'timeline') {
+      renderTimelineView();
+      return;
+    }
     const visible = getVisibleSessions();
 
     if (visible.length === 0) {
@@ -2151,6 +2257,623 @@
         });
         closeModal('modal-settings');
         toast('Settings saved');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    initV05Events();
+  }
+
+  // ===== v0.5.0: Multi-Core Unified Timeline =====
+  function matchesTimelineFilter(ev) {
+    const lvl = state.timeline.level || 'all';
+    if (lvl !== 'all') {
+      if (lvl === 'error' && ev.level !== 'error' && ev.level !== 'critical') return false;
+      if (lvl === 'warn' && ev.level !== 'warn' && ev.level !== 'error' && ev.level !== 'critical') return false;
+      if (lvl !== 'error' && lvl !== 'warn' && ev.level !== lvl) return false;
+    }
+    const q = (state.timeline.q || '').trim();
+    if (q) {
+      try {
+        const re = new RegExp(q, 'i');
+        if (!re.test(ev.text || '') && !re.test(ev.coreName || '')) return false;
+      } catch {
+        if (!String(ev.text || '').toLowerCase().includes(q.toLowerCase())) return false;
+      }
+    }
+    return true;
+  }
+
+  function buildTimelineRowHtml(ev) {
+    const lvlCls = ev.level ? `lvl-${ev.level}` : '';
+    const color = ev.color || '#2ea8a0';
+    return `<div class="tl-row ${lvlCls}">
+      <span class="tl-ts">${escapeHtml(ev.tsStr || formatTimeMs(ev.ts))}</span>
+      <span class="tl-core" style="color:${escapeHtml(color)}">${escapeHtml(ev.coreName || ev.sessionId)}</span>
+      <span class="tl-text">${escapeHtml(ev.text || '')}</span>
+    </div>`;
+  }
+
+  function appendTimelineEventRow(ev) {
+    const stream = $('#timeline-stream');
+    if (!stream || !matchesTimelineFilter(ev)) return;
+    const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
+    stream.insertAdjacentHTML('beforeend', buildTimelineRowHtml(ev));
+    while (stream.childElementCount > 1500) {
+      stream.removeChild(stream.firstElementChild);
+    }
+    if (atBottom) stream.scrollTop = stream.scrollHeight;
+  }
+
+  function renderTimelineEvents() {
+    const stream = $('#timeline-stream');
+    if (!stream) return;
+    const list = state.timeline.events.filter(matchesTimelineFilter).slice(-800);
+    if (list.length === 0) {
+      stream.innerHTML = '<div class="muted" style="padding:12px;">No merged timeline events match current filter yet.</div>';
+      return;
+    }
+    stream.innerHTML = list.map(buildTimelineRowHtml).join('');
+    stream.scrollTop = stream.scrollHeight;
+  }
+
+  function renderTimelineCoresBar() {
+    const bar = $('#timeline-cores-bar');
+    if (!bar) return;
+    const cores = state.timeline.cores || [];
+    if (cores.length === 0) {
+      bar.innerHTML = '<span class="muted">Open 2+ Serial/Telnet sessions to align multi-core logs with millisecond clock offsets.</span>';
+      return;
+    }
+    bar.innerHTML =
+      '<span class="muted" style="margin-right:4px;">Clock Offsets (ms):</span>' +
+      cores
+        .map(
+          (c) => `
+          <span class="core-offset-chip">
+            <span class="core-dot" style="background:${escapeHtml(c.color || '#2ea8a0')}"></span>
+            <span>${escapeHtml(c.name)}</span>
+            <input type="number" class="core-offset-input" data-core-offset="${escapeHtml(c.sessionId)}" value="${Number(c.offsetMs || 0)}" step="10" title="Clock offset in ms for ${escapeHtml(c.name)}" />
+            <span>ms</span>
+          </span>`
+        )
+        .join('');
+    bar.querySelectorAll('[data-core-offset]').forEach((inp) => {
+      inp.addEventListener('change', async () => {
+        try {
+          await api('/api/timeline/offset', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId: inp.dataset.coreOffset, offsetMs: Number(inp.value || 0) }),
+          });
+          await hydrateTimeline();
+          toast('Timeline clock offset updated');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  }
+
+  function renderTimelineCorrelation() {
+    const box = $('#timeline-correlate-box');
+    if (!box) return;
+    const corr = state.timeline.correlation;
+    if (!corr) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    if (!corr.clusters || corr.clusters.length === 0) {
+      box.innerHTML = `<div class="block-head"><strong>Cross-Core Correlation (±${corr.windowMs}ms)</strong><button id="btn-tl-close-corr" class="btn btn-xs btn-ghost">×</button></div><div class="muted">Zero error/critical clusters found on the timeline.</div>`;
+    } else {
+      box.innerHTML =
+        `<div class="block-head" style="margin-bottom:4px;"><strong>Cross-Core Error Correlation (${corr.clusters.length} cluster(s), ±${corr.windowMs}ms)</strong><button id="btn-tl-close-corr" class="btn btn-xs btn-ghost">×</button></div>` +
+        corr.clusters
+          .map(
+            (cl, idx) => `
+            <div style="margin-bottom:6px;padding:4px 6px;background:rgba(0,0,0,0.25);border-radius:4px;">
+              <div><strong>#${idx + 1} [${escapeHtml(cl.anchor.coreName)}] ${escapeHtml(cl.anchor.tsStr)}</strong> — ${escapeHtml(cl.anchor.text)}</div>
+              <div class="muted" style="font-size:10px;">Involved cores: ${escapeHtml((cl.involvedCores || []).join(', '))}</div>
+              ${(cl.events || [])
+                .slice(0, 8)
+                .map(
+                  (e) =>
+                    `<div class="mono" style="font-size:10.5px;">${e.deltaMs >= 0 ? '+' : ''}${e.deltaMs}ms [${escapeHtml(e.coreName)}] ${escapeHtml(e.text)}</div>`
+                )
+                .join('')}
+            </div>`
+          )
+          .join('');
+    }
+    $('#btn-tl-close-corr')?.addEventListener('click', () => {
+      state.timeline.correlation = null;
+      renderTimelineCorrelation();
+    });
+  }
+
+  async function hydrateTimeline() {
+    try {
+      const res = await api('/api/timeline?limit=600');
+      state.timeline.events = res.events || [];
+      state.timeline.cores = res.cores || [];
+      state.timeline.offsets = res.offsets || {};
+      renderTimelineCoresBar();
+      renderTimelineEvents();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function renderTimelineView() {
+    const ws = $('#terminal-workspace');
+    ws.innerHTML = `
+      <div class="timeline-shell">
+        <div class="timeline-toolbar">
+          <strong style="font-size:12px;">Unified Multi-Core Timeline</strong>
+          <select id="tl-level-select" class="term-select-sm">
+            <option value="all" ${state.timeline.level === 'all' ? 'selected' : ''}>All Levels</option>
+            <option value="error" ${state.timeline.level === 'error' ? 'selected' : ''}>Errors / Critical</option>
+            <option value="warn" ${state.timeline.level === 'warn' ? 'selected' : ''}>Warn+</option>
+            <option value="ai" ${state.timeline.level === 'ai' ? 'selected' : ''}>AI Commands</option>
+            <option value="user" ${state.timeline.level === 'user' ? 'selected' : ''}>User Input</option>
+          </select>
+          <input id="tl-search-input" type="text" class="term-input" style="max-width:260px;" placeholder="Filter across all cores (regex)…" value="${escapeHtml(state.timeline.q || '')}" />
+          <button id="btn-tl-correlate" class="btn btn-xs btn-primary">Correlate Errors</button>
+          <button id="btn-tl-quote" class="btn btn-xs btn-secondary">Quote to AI</button>
+          <button id="btn-tl-refresh" class="btn btn-xs btn-ghost">↻ Refresh</button>
+          <button id="btn-tl-clear" class="btn btn-xs btn-ghost">Clear</button>
+        </div>
+        <div id="timeline-cores-bar" class="timeline-cores-bar"></div>
+        <div id="timeline-correlate-box" class="timeline-correlate-box hidden"></div>
+        <div id="timeline-stream" class="timeline-stream"></div>
+      </div>
+    `;
+
+    $('#tl-level-select')?.addEventListener('change', (e) => {
+      state.timeline.level = e.target.value;
+      renderTimelineEvents();
+    });
+    $('#tl-search-input')?.addEventListener('input', (e) => {
+      state.timeline.q = e.target.value;
+      renderTimelineEvents();
+    });
+    $('#btn-tl-refresh')?.addEventListener('click', hydrateTimeline);
+    $('#btn-tl-clear')?.addEventListener('click', async () => {
+      await api('/api/timeline/clear', { method: 'POST' }).catch(() => {});
+      state.timeline.events = [];
+      state.timeline.correlation = null;
+      renderTimelineCorrelation();
+      renderTimelineEvents();
+    });
+    $('#btn-tl-correlate')?.addEventListener('click', async () => {
+      try {
+        state.timeline.correlation = await api('/api/timeline/correlate?windowMs=800');
+        renderTimelineCorrelation();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    $('#btn-tl-quote')?.addEventListener('click', () => {
+      const lines = state.timeline.events
+        .filter(matchesTimelineFilter)
+        .slice(-50)
+        .map((e) => `[${e.tsStr}] [${e.coreName}] ${e.text}`)
+        .join('\n');
+      if (!lines) return toast('No timeline events to quote', true);
+      addQuoteToChat({ label: 'Multi-Core Timeline', content: lines });
+    });
+
+    hydrateTimeline();
+    renderTimelineCorrelation();
+  }
+
+  // ===== v0.5.0: AI Closed-Loop Debugging State Machine =====
+  const LOOP_PHASES = ['OBSERVE', 'DIAGNOSE', 'PATCH', 'BUILD', 'FLASH', 'VERIFY'];
+
+  function renderWorkflow() {
+    const stepper = $('#wf-stepper');
+    const badge = $('#wf-state-badge');
+    const meta = $('#wf-meta');
+    const list = $('#wf-transitions');
+    if (!stepper || !badge || !meta || !list) return;
+
+    const wf = state.workflow?.current;
+    const curState = wf?.state || 'IDLE';
+    badge.textContent = curState;
+    badge.className = `badge ${
+      curState === 'PASSED' ? 'ok' : curState === 'FAILED' || curState === 'ABORTED' ? 'err' : curState === 'IDLE' ? '' : 'warn'
+    }`;
+
+    const activeIdx = LOOP_PHASES.indexOf(curState);
+    stepper.innerHTML = LOOP_PHASES.map((phase, idx) => {
+      let cls = '';
+      if (curState === 'PASSED') cls = 'done';
+      else if (idx === activeIdx) cls = 'active';
+      else if (activeIdx > idx) cls = 'done';
+      return `<div class="wf-step ${cls}">${phase}</div>`;
+    }).join('');
+
+    if (!wf) {
+      meta.textContent = 'No active workflow. Start a tracked loop or run an automated Build→Flash→Verify cycle.';
+      list.innerHTML = '<div class="muted">No state transitions yet.</div>';
+      return;
+    }
+
+    meta.innerHTML = `
+      <div><strong>Goal:</strong> ${escapeHtml(wf.goal)}</div>
+      <div class="mono" style="font-size:10.5px;margin-top:2px;">Iter ${wf.iteration}/${wf.maxIterations} · Verify: ${escapeHtml(wf.verifyPattern || '(none)')}</div>
+      <div style="margin-top:2px;">${escapeHtml(wf.lastNote || '')}</div>
+    `;
+
+    const trs = (wf.transitions || []).slice().reverse();
+    list.innerHTML = trs
+      .map(
+        (t) => `
+        <div class="activity-item">
+          <div class="activity-head">
+            <span class="mono">${escapeHtml(t.from)} → <strong>${escapeHtml(t.to)}</strong> (iter ${t.iteration})</span>
+            <span class="muted">${formatTimeMs(t.ts)}</span>
+          </div>
+          <div class="muted">${escapeHtml(t.note || '')}</div>
+        </div>`
+      )
+      .join('');
+  }
+
+  // ===== v0.5.0: Board Profiles & Automated HIL Tests =====
+  function renderProfiles() {
+    const pSel = $('#profile-select');
+    const meta = $('#profile-meta');
+    const sSel = $('#test-suite-select');
+    const sDesc = $('#test-suite-desc');
+    const sessSel = $('#test-session-select');
+    if (!pSel) return;
+
+    const list = state.profiles || [];
+    if (list.length > 0 && !list.some((p) => p.id === state.selectedProfileId)) {
+      state.selectedProfileId = list[0].id;
+    }
+
+    pSel.innerHTML = list
+      .map(
+        (p) =>
+          `<option value="${escapeHtml(p.id)}" ${p.id === state.selectedProfileId ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
+      )
+      .join('');
+
+    const cur = list.find((p) => p.id === state.selectedProfileId);
+    if (cur && meta) {
+      const regions = (cur.protectedRegions || []).map((r) => `${r.name} (${r.start}-${r.end})`).join(', ') || 'None';
+      meta.innerHTML = `
+        <div><strong>Chip:</strong> ${escapeHtml(cur.chip)} · <strong>Baud:</strong> ${cur.defaultBaud}</div>
+        <div>${escapeHtml(cur.description || '')}</div>
+        <div class="mono" style="font-size:10px;margin-top:3px;">Build: ${escapeHtml(cur.buildCmd || '(AI auto)')} | Verify: ${escapeHtml(cur.verifyPattern || '—')}</div>
+        <div class="mono" style="font-size:10px;">Locked Flash: ${escapeHtml(regions)}</div>
+      `;
+    }
+
+    const suites = cur?.testSuites || [];
+    if (sSel) {
+      sSel.innerHTML =
+        suites.length > 0
+          ? suites.map((su) => `<option value="${escapeHtml(su.id)}">${escapeHtml(su.name)} (${su.steps.length} steps)</option>`).join('')
+          : '<option value="">No suites in profile</option>';
+      const activeSuite = suites[0];
+      if (sDesc) sDesc.textContent = activeSuite ? activeSuite.description || '' : '';
+    }
+
+    if (sessSel) {
+      const sessions = Array.from(state.sessions.values());
+      sessSel.innerHTML =
+        sessions.length > 0
+          ? sessions
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.id)}" ${s.id === state.activeSessionId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
+              )
+              .join('')
+          : '<option value="">No open session</option>';
+    }
+  }
+
+  function renderTestRuns() {
+    const el = $('#test-run-report');
+    if (!el) return;
+    const latest = (state.testRuns || [])[0];
+    if (!latest) {
+      el.innerHTML = '<div class="muted">Select a suite and click "Run Suite" to verify live hardware.</div>';
+      return;
+    }
+    const badgeCls = latest.status === 'running' ? 'warn' : latest.ok ? 'ok' : 'err';
+    const head = `
+      <div class="finding-item ${latest.ok ? 'info' : 'error'}" style="margin-bottom:6px;">
+        <div class="block-head">
+          <strong>${escapeHtml(latest.suiteName)}</strong>
+          <span class="badge ${badgeCls}">${escapeHtml(latest.status.toUpperCase())} ${latest.passed}/${latest.total}</span>
+        </div>
+        <div class="muted mono" style="font-size:10px;">Session: ${escapeHtml(latest.sessionName || latest.sessionId)} · ${latest.durationMs || 0}ms</div>
+      </div>
+    `;
+    const stepsHtml = (latest.steps || [])
+      .map(
+        (st) => `
+        <div class="test-step-item ${st.passed ? 'pass' : 'fail'}">
+          <div class="block-head">
+            <span class="mono" style="font-size:11px;">${st.passed ? '✓' : '✗'} #${st.index} ${escapeHtml(st.name)}</span>
+            <span class="muted mono" style="font-size:10px;">${st.durationMs}ms</span>
+          </div>
+          <div class="muted" style="font-size:10.5px;">${escapeHtml(st.detail || '')}</div>
+          ${st.outputSnippet ? `<pre class="code-box" style="margin-top:4px;max-height:70px;">${escapeHtml(st.outputSnippet)}</pre>` : ''}
+        </div>`
+      )
+      .join('');
+    el.innerHTML = head + stepsHtml;
+  }
+
+  // ===== v0.5.0: Hardware Security Governance & Audit =====
+  function renderSecurityRegions() {
+    const box = $('#sec-regions-list');
+    if (!box) return;
+    if (state.securityDraftRegions.length === 0) {
+      box.innerHTML = '<div class="muted">No protected flash regions configured.</div>';
+      return;
+    }
+    box.innerHTML = state.securityDraftRegions
+      .map(
+        (r, i) => `
+        <div class="region-row" data-region-idx="${i}">
+          <input type="text" data-rf="name" value="${escapeHtml(r.name || '')}" placeholder="Name" style="flex:1.2;" />
+          <input type="text" data-rf="start" value="${escapeHtml(r.start || '')}" placeholder="0x00000000" style="flex:1;" />
+          <input type="text" data-rf="end" value="${escapeHtml(r.end || '')}" placeholder="0x00080000" style="flex:1;" />
+          <button type="button" class="btn btn-xs btn-ghost" data-rm-region="${i}" title="Remove">&times;</button>
+        </div>`
+      )
+      .join('');
+    box.querySelectorAll('[data-rf]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const idx = Number(inp.closest('.region-row').dataset.regionIdx);
+        if (state.securityDraftRegions[idx]) {
+          state.securityDraftRegions[idx][inp.dataset.rf] = inp.value;
+        }
+      });
+    });
+    box.querySelectorAll('[data-rm-region]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.securityDraftRegions.splice(Number(btn.dataset.rmRegion), 1);
+        renderSecurityRegions();
+      });
+    });
+  }
+
+  function renderSecurity() {
+    const sec = state.settings.security || {};
+    const mode = sec.mode || 'supervised';
+    state.securityDraftMode = mode;
+    const pill = $('#btn-sec-mode-pill');
+    if (pill) {
+      pill.textContent = mode === 'read_only' ? 'READ-ONLY' : mode === 'autonomous' ? 'AUTO' : 'SUPERVISED';
+      pill.className = `sec-pill mode-${mode}`;
+    }
+
+    $$('.sec-mode-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.secMode === mode);
+    });
+
+    const perms = sec.permissions || {};
+    ['serialWrite', 'fileWrite', 'shellExec', 'flashFirmware', 'destructiveCmd'].forEach((k) => {
+      const el = $(`#perm-${k}`);
+      if (el && perms[k]) el.value = perms[k];
+    });
+
+    state.securityDraftRegions = (sec.protectedRegions || []).map((r) => ({ ...r }));
+    renderSecurityRegions();
+
+    const tokEl = $('#sec-api-token');
+    if (tokEl && state.apiToken && !tokEl.value) {
+      tokEl.value = state.apiToken;
+    }
+  }
+
+  function renderAuditLog() {
+    const el = $('#sec-audit-list');
+    if (!el) return;
+    const list = state.audit || [];
+    if (list.length === 0) {
+      el.innerHTML = '<div class="muted">No security audit events recorded yet.</div>';
+      return;
+    }
+    el.innerHTML = list
+      .slice(0, 40)
+      .map((a) => {
+        const ok = a.decision === 'allowed' || a.decision === 'approved';
+        return `
+          <div class="activity-item">
+            <div class="activity-head">
+              <span class="mono">${escapeHtml(a.tool || a.category)}</span>
+              <span class="badge ${ok ? 'ok' : 'err'}">${escapeHtml(String(a.decision || '').toUpperCase())}</span>
+            </div>
+            <div class="mono" style="font-size:10.5px;color:var(--text);">${escapeHtml(a.command || '')}</div>
+            <div class="muted" style="font-size:10px;">${formatTimeMs(a.ts)} · ${escapeHtml(a.reason || '')}</div>
+          </div>`;
+      })
+      .join('');
+  }
+
+  function initV05Events() {
+    $('#btn-sec-mode-pill')?.addEventListener('click', () => {
+      $('#inspector-drawer')?.classList.remove('collapsed');
+      switchInspectorTab('security');
+    });
+
+    // Workflow controls
+    $('#btn-wf-start')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/workflow/start', {
+          method: 'POST',
+          body: JSON.stringify({
+            goal: $('#wf-goal-input').value.trim() || 'Debug active target and verify boot',
+            verifyPattern: $('#wf-verify-input').value.trim(),
+            maxIterations: Number($('#wf-max-iter').value || 3),
+            sessionId: state.activeSessionId,
+          }),
+        });
+        state.workflow.current = res;
+        renderWorkflow();
+        toast('Closed-loop workflow started');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-wf-auto')?.addEventListener('click', async () => {
+      try {
+        toast('Running automated Observe→Build→Flash→Verify cycle…');
+        const res = await api('/api/workflow/auto', {
+          method: 'POST',
+          body: JSON.stringify({
+            verifyPattern: $('#wf-verify-input').value.trim(),
+            maxIterations: Number($('#wf-max-iter').value || 3),
+            sessionId: state.activeSessionId,
+          }),
+        });
+        state.workflow.current = res;
+        renderWorkflow();
+        toast(`Auto cycle finished: ${res.state}`, res.state !== 'PASSED');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-wf-stop')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/workflow/stop', { method: 'POST', body: JSON.stringify({ reason: 'Aborted from UI' }) });
+        state.workflow.current = res;
+        renderWorkflow();
+        toast('Workflow aborted');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-wf-quote')?.addEventListener('click', () => {
+      const wf = state.workflow?.current;
+      if (!wf) return toast('No workflow to quote', true);
+      const text =
+        `Workflow Goal: ${wf.goal}\nState: ${wf.state} (iter ${wf.iteration}/${wf.maxIterations})\n` +
+        (wf.transitions || []).map((t) => `[${formatTimeMs(t.ts)}] ${t.from} -> ${t.to}: ${t.note}`).join('\n');
+      addQuoteToChat({ label: `Loop (${wf.state})`, content: text });
+    });
+
+    // Board Profiles & Automated HIL Tests
+    $('#profile-select')?.addEventListener('change', (e) => {
+      state.selectedProfileId = e.target.value;
+      renderProfiles();
+    });
+
+    $('#test-suite-select')?.addEventListener('change', (e) => {
+      const prof = (state.profiles || []).find((p) => p.id === state.selectedProfileId);
+      const su = (prof?.testSuites || []).find((s) => s.id === e.target.value);
+      const sDesc = $('#test-suite-desc');
+      if (sDesc) sDesc.textContent = su ? su.description || '' : '';
+    });
+
+    $('#btn-apply-profile')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/profiles/apply', {
+          method: 'POST',
+          body: JSON.stringify({ profileId: state.selectedProfileId }),
+        });
+        toast(`Applied profile: ${res.profile.name}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-run-test-suite')?.addEventListener('click', async () => {
+      try {
+        const suiteId = $('#test-suite-select')?.value;
+        const sessionId = $('#test-session-select')?.value || state.activeSessionId;
+        toast('Running automated HIL test suite…');
+        await api('/api/tests/run', {
+          method: 'POST',
+          body: JSON.stringify({
+            profileId: state.selectedProfileId,
+            suiteId: suiteId || undefined,
+            sessionId: sessionId || undefined,
+          }),
+        });
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-test-quote-ai')?.addEventListener('click', () => {
+      const latest = (state.testRuns || [])[0];
+      if (!latest) return toast('Run a test suite first', true);
+      const lines = [
+        `HIL Test Suite: ${latest.suiteName} (${latest.status.toUpperCase()} ${latest.passed}/${latest.total})`,
+        ...(latest.steps || []).map(
+          (st) => `${st.passed ? 'PASS' : 'FAIL'} #${st.index} ${st.name}: ${st.detail}${st.outputSnippet ? `\n  Output: ${st.outputSnippet}` : ''}`
+        ),
+      ].join('\n');
+      addQuoteToChat({ label: `HIL Test (${latest.status})`, content: lines });
+    });
+
+    // Security controls
+    $$('.sec-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.securityDraftMode = btn.dataset.secMode;
+        $$('.sec-mode-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    $('#btn-add-region')?.addEventListener('click', () => {
+      state.securityDraftRegions.push({ name: 'Partition', start: '0x00000000', end: '0x00040000' });
+      renderSecurityRegions();
+    });
+
+    $('#btn-save-security')?.addEventListener('click', async () => {
+      try {
+        const permissions = {
+          serialWrite: $('#perm-serialWrite').value,
+          fileWrite: $('#perm-fileWrite').value,
+          shellExec: $('#perm-shellExec').value,
+          flashFirmware: $('#perm-flashFirmware').value,
+          destructiveCmd: $('#perm-destructiveCmd').value,
+        };
+        const protectedRegions = state.securityDraftRegions.filter((r) => r.start && r.end);
+        const newToken = $('#sec-api-token').value.trim();
+
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            security: {
+              mode: state.securityDraftMode,
+              permissions,
+              protectedRegions,
+              apiToken: newToken,
+            },
+          }),
+        });
+
+        if (newToken !== state.apiToken) {
+          state.apiToken = newToken;
+          if (newToken) localStorage.setItem('boardpilot_api_token', newToken);
+          else localStorage.removeItem('boardpilot_api_token');
+        }
+        toast(`Security policy saved (${state.securityDraftMode.toUpperCase()})`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-refresh-audit')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/security/audit?limit=60');
+        state.audit = res.audit || [];
+        renderAuditLog();
+        toast('Audit log refreshed');
       } catch (err) {
         toast(err.message, true);
       }

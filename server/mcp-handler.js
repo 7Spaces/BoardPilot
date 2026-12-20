@@ -412,6 +412,121 @@ const MCP_TOOLS = [
       required: ['title', 'instruction'],
     },
   },
+  {
+    name: 'boardpilot_timeline_read',
+    description: 'Read the unified millisecond-aligned multi-core timeline merged across all open Serial & Telnet sessions, workflow transitions, and guard events. Supports filtering by session IDs, severity level (all|error|warn|critical|ai|user), and regex query.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Optional subset of session IDs to include' },
+        level: { type: 'string', enum: ['all', 'critical', 'error', 'warn', 'info', 'ai', 'user'], description: 'Severity filter (default all)' },
+        q: { type: 'string', description: 'Optional substring or regex filter' },
+        sinceId: { type: 'number', description: 'Return only events with id > sinceId' },
+        limit: { type: 'number', description: 'Max events to return (default 200)' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_timeline_correlate',
+    description: 'Cross-core root-cause correlation: locates error/critical events across all open sessions and gathers surrounding millisecond-aligned events from OTHER cores/sessions within +/- windowMs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        windowMs: { type: 'number', description: 'Correlation window in milliseconds around each error (default 500)' },
+        maxClusters: { type: 'number', description: 'Maximum error clusters to return (default 10)' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_workflow_start',
+    description: 'Start a structured AI Closed-Loop Debugging State Machine (OBSERVE -> DIAGNOSE -> PATCH -> BUILD -> FLASH -> VERIFY) with a maxIterations safety bound so the UI shows live loop progress.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        goal: { type: 'string', description: 'Debugging goal (e.g. "Fix BME280 I2C NACK and verify SYSTEM_READY")' },
+        sessionId: { type: 'string', description: 'Primary target session ID' },
+        verifyPattern: { type: 'string', description: 'Regex pattern that confirms verification pass (e.g. "SYSTEM_READY")' },
+        maxIterations: { type: 'number', description: 'Maximum retry iterations before stopping (default 3, max 10)' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_workflow_step',
+    description: 'Advance the active AI Closed-Loop Debugging State Machine to a new phase (OBSERVE, DIAGNOSE, PATCH, BUILD, FLASH, VERIFY, NEED_HUMAN, PASSED, FAILED, ABORTED) and record notes/artifacts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toState: {
+          type: 'string',
+          enum: ['OBSERVE', 'DIAGNOSE', 'PATCH', 'BUILD', 'FLASH', 'VERIFY', 'NEED_HUMAN', 'PASSED', 'FAILED', 'ABORTED'],
+          description: 'Target workflow state',
+        },
+        note: { type: 'string', description: 'Summary of findings, patch, or verification outcome' },
+        nextIteration: { type: 'boolean', description: 'Set true when looping back from VERIFY/DIAGNOSE for another attempt (enforces maxIterations)' },
+      },
+      required: ['toState'],
+    },
+  },
+  {
+    name: 'boardpilot_workflow_status',
+    description: 'Inspect the current AI Closed-Loop Debugging State Machine status, iteration count, transition history, and past runs.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'boardpilot_workflow_stop',
+    description: 'Abort the currently active AI Closed-Loop Debugging workflow.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Reason for stopping the workflow' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_security_status',
+    description: 'Inspect BoardPilot hardware security mode (read_only | supervised | autonomous), per-capability permissions, protected flash address regions, and recent security audit entries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        auditLimit: { type: 'number', description: 'Recent audit entries to include (default 30)' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_list_profiles',
+    description: 'List all available Board Profiles (e.g. demo-mcu, esp32-idf, uboot-linux-tftp, stm32-openocd, zephyr-west) along with their default baud rates, protected flash regions, macros, and automated HIL test suites.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'boardpilot_apply_profile',
+    description: 'Apply a Board Profile to the active project (configures board metadata, macros, build/flash/verify commands, and protected flash regions).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Profile ID (e.g. demo-mcu, esp32-idf, uboot-linux-tftp, stm32-openocd, zephyr-west)' },
+        projectId: { type: 'string', description: 'Optional project ID (defaults to active project)' },
+        applyCommands: { type: 'boolean', description: 'Also apply default buildCmd/flashCmd (default true)' },
+        applyProtectedRegions: { type: 'boolean', description: 'Also apply protected flash regions to Security Settings (default true)' },
+      },
+      required: ['profileId'],
+    },
+  },
+  {
+    name: 'boardpilot_run_tests',
+    description: 'Run an automated Hardware-in-the-Loop (HIL) test suite from a Board Profile (or a custom declarative steps array) against a live Serial/Telnet session and return pass/fail results per step.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        profileId: { type: 'string', description: 'Board Profile ID containing the suite (default demo-mcu)' },
+        suiteId: { type: 'string', description: 'Suite ID inside the profile (omit for the first suite)' },
+        sessionId: { type: 'string', description: 'Target Serial or Telnet session ID (omit for first connected session)' },
+        suite: {
+          type: 'object',
+          description: 'Optional ad-hoc test suite object: { name, steps: [{ name, type: "send"|"wait"|"enter_uboot"|"analyze"|"delay", cmd, expect, forbid, timeoutMs }] }',
+        },
+      },
+    },
+  },
 ];
 
 function buildMcpConfigs(serverUrl) {
@@ -443,7 +558,7 @@ env = { BOARDPILOT_URL = "${serverUrl}" }
 }
 
 class McpDispatcher {
-  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts }) {
+  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts, timeline, workflow, profiles, testRunner }) {
     this.eventBus = eventBus;
     this.settingsManager = settingsManager;
     this.projectManager = projectManager;
@@ -451,6 +566,10 @@ class McpDispatcher {
     this.guard = guard;
     this.builder = builder;
     this.prompts = prompts;
+    this.timeline = timeline;
+    this.workflow = workflow;
+    this.profiles = profiles;
+    this.testRunner = testRunner;
     this.activity = [];
   }
 
@@ -473,28 +592,9 @@ class McpDispatcher {
     this.eventBus.emit('mcp_activity', item);
   }
 
-  async _enforceGuard({ command, sessionId = null, channel = 'serial' }) {
-    if (!this.guard || !command) return { allowed: true };
-    const check = this.guard.inspect(command);
-    if (!check.dangerous) return { allowed: true };
-    const decision = await this.guard.requestApproval({
-      sessionId,
-      channel,
-      command: check.command,
-      reason: check.reason,
-      ruleId: check.ruleId,
-    });
-    if (decision.approved) return { allowed: true, approvedByUser: true };
-    return {
-      allowed: false,
-      blockedByGuard: true,
-      status: decision.record.status,
-      ruleId: check.ruleId,
-      reason: check.reason,
-      command: check.command,
-      note: decision.record.note || '',
-      message: `Dangerous command blocked by BoardPilot Safety Guard (${decision.record.status}): ${check.reason}`,
-    };
+  async _enforceGuard({ tool = '', category = 'serialWrite', command = '', sessionId = null, channel = 'serial' }) {
+    if (!this.guard) return { allowed: true };
+    return this.guard.authorize({ tool, category, command, sessionId, channel });
   }
 
   async callTool(name, args = {}) {
@@ -548,16 +648,16 @@ class McpDispatcher {
           result = this.sessionManager.setBaudRate(args.sessionId, args.baudRate);
           break;
         case 'boardpilot_send': {
-          if (!args.hex && !args.control && args.data) {
-            const gate = await this._enforceGuard({
-              command: args.data,
-              sessionId: args.sessionId,
-              channel: 'serial',
-            });
-            if (!gate.allowed) {
-              result = { ok: false, ...gate };
-              break;
-            }
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'serialWrite',
+            command: args.control ? `[${args.control}]` : (args.data || ''),
+            sessionId: args.sessionId,
+            channel: 'serial',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
           }
           result = this.sessionManager.send(args.sessionId, args.data || '', {
             source: 'ai',
@@ -583,7 +683,18 @@ class McpDispatcher {
         case 'boardpilot_wait_for':
           result = await this.sessionManager.waitFor(args.sessionId, args.pattern, args.timeoutMs);
           break;
-        case 'boardpilot_enter_uboot':
+        case 'boardpilot_enter_uboot': {
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'serialWrite',
+            command: args.rebootCmd || 'enter_uboot',
+            sessionId: args.sessionId,
+            channel: 'serial',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
           result = await this.sessionManager.enterUboot(args.sessionId, {
             rebootCmd: args.rebootCmd,
             triggerPattern: args.triggerPattern,
@@ -592,6 +703,7 @@ class McpDispatcher {
             timeoutMs: args.timeoutMs,
           });
           break;
+        }
         case 'boardpilot_analyze_logs': {
           const read = this.sessionManager.read(args.sessionId, { maxEntries: args.maxLines || 500 });
           result = analyzeLogs(read.entries, { maxLines: args.maxLines || 500 });
@@ -619,12 +731,26 @@ class McpDispatcher {
         case 'boardpilot_read_file':
           result = this.projectManager.readFile(args.path, args.projectId);
           break;
-        case 'boardpilot_write_file':
+        case 'boardpilot_write_file': {
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'fileWrite',
+            command: `write ${args.path}`,
+            sessionId: null,
+            channel: 'workspace',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
           result = this.projectManager.writeFile(args.path, args.content, args.projectId);
           this.eventBus.emit('file_changed', { path: args.path, source: 'ai' });
           break;
+        }
         case 'boardpilot_run_command': {
           const gate = await this._enforceGuard({
+            tool: name,
+            category: args.releaseSerial ? 'flashFirmware' : 'shellExec',
             command: args.cmd,
             sessionId: null,
             channel: 'shell',
@@ -652,18 +778,57 @@ class McpDispatcher {
           this.eventBus.emit('project_changed', result);
           break;
         }
-        case 'boardpilot_build':
+        case 'boardpilot_build': {
+          const proj = args.projectId ? this.projectManager.getById(args.projectId) : this.projectManager.getActive();
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'shellExec',
+            command: args.customCmd || proj?.buildCmd || 'build',
+            sessionId: null,
+            channel: 'shell',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
           result = await this.builder.build(args.projectId, args.customCmd);
           break;
-        case 'boardpilot_flash':
+        }
+        case 'boardpilot_flash': {
+          const proj = args.projectId ? this.projectManager.getById(args.projectId) : this.projectManager.getActive();
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'flashFirmware',
+            command: args.customCmd || proj?.flashCmd || 'flash',
+            sessionId: null,
+            channel: 'flash',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
           result = await this.builder.flash(args.projectId, {
             customCmd: args.customCmd,
             autoReopenSerial: args.autoReopenSerial,
           });
           break;
-        case 'boardpilot_build_flash_verify':
+        }
+        case 'boardpilot_build_flash_verify': {
+          const proj = args.projectId ? this.projectManager.getById(args.projectId) : this.projectManager.getActive();
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'flashFirmware',
+            command: proj?.flashCmd || 'build_flash_verify',
+            sessionId: args.sessionId || null,
+            channel: 'flash',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
           result = await this.builder.buildFlashVerify(args);
           break;
+        }
         case 'boardpilot_open_workbench': {
           const sessions = this.sessionManager.list();
           const activeId = args.sessionId || sessions[0]?.id || null;
@@ -733,6 +898,88 @@ class McpDispatcher {
             wait: args.wait !== false,
           });
           break;
+        case 'boardpilot_timeline_read':
+          result = this.timeline.query({
+            sessionIds: args.sessionIds || [],
+            level: args.level || 'all',
+            q: args.q || '',
+            sinceId: Number(args.sinceId || 0),
+            limit: Number(args.limit || 200),
+          });
+          break;
+        case 'boardpilot_timeline_correlate':
+          result = this.timeline.correlate({
+            windowMs: Number(args.windowMs || 500),
+            maxClusters: Number(args.maxClusters || 10),
+          });
+          break;
+        case 'boardpilot_workflow_start':
+          result = this.workflow.start({
+            goal: args.goal,
+            sessionId: args.sessionId,
+            verifyPattern: args.verifyPattern,
+            maxIterations: args.maxIterations,
+          });
+          break;
+        case 'boardpilot_workflow_step':
+          result = this.workflow.transition({
+            toState: args.toState,
+            note: args.note,
+            nextIteration: Boolean(args.nextIteration),
+          });
+          break;
+        case 'boardpilot_workflow_status':
+          result = this.workflow.getStatus();
+          break;
+        case 'boardpilot_workflow_stop':
+          result = this.workflow.stop(args.reason || 'Stopped by AI');
+          break;
+        case 'boardpilot_security_status': {
+          const sec = this.settingsManager.get().security || {};
+          result = {
+            mode: sec.mode || 'supervised',
+            permissions: sec.permissions || {},
+            protectedRegions: sec.protectedRegions || [],
+            tokenConfigured: Boolean(this.settingsManager.getEffectiveToken()),
+            pendingApprovals: this.guard ? this.guard.getPending() : [],
+            recentAudit: this.guard ? this.guard.getAudit(args.auditLimit || 30) : [],
+          };
+          break;
+        }
+        case 'boardpilot_list_profiles':
+          result = { profiles: this.profiles.list() };
+          break;
+        case 'boardpilot_apply_profile': {
+          const applied = this.profiles.applyToProject(args.profileId, {
+            projectId: args.projectId || null,
+            applyCommands: args.applyCommands !== false,
+            applyProtectedRegions: args.applyProtectedRegions !== false,
+          });
+          this.eventBus.emit('project_changed', applied.project);
+          this.eventBus.emit('settings_updated', this.settingsManager.get());
+          result = applied;
+          break;
+        }
+        case 'boardpilot_run_tests': {
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'serialWrite',
+            command: `run_tests(${args.profileId || 'demo-mcu'}:${args.suiteId || 'default'})`,
+            sessionId: args.sessionId || null,
+            channel: 'test',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
+          result = await this.testRunner.runSuite({
+            profileId: args.profileId,
+            suiteId: args.suiteId,
+            suite: args.suite,
+            sessionId: args.sessionId,
+          });
+          break;
+        }
         default:
           throw new Error(`Unknown MCP tool: ${name}`);
       }
@@ -771,7 +1018,7 @@ class McpDispatcher {
             },
             serverInfo: {
               name: 'BoardPilot MCP',
-              version: '0.4.0',
+              version: '0.5.0',
             },
           },
         };

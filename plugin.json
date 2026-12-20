@@ -1,8 +1,8 @@
 {
   "name": "boardpilot",
   "displayName": "BoardPilot Embedded Debugger",
-  "version": "0.4.0",
-  "description": "Collaborative embedded debugging plugin & MCP App for Antigravity: opens a live multi-Serial/Telnet terminal natively inside Antigravity App (side panel & full-page sidebar) with auto-start, U-Boot interception, high-risk guard approvals, and crash addr2line symbolization.",
+  "version": "0.5.0",
+  "description": "Collaborative embedded debugging plugin & MCP App for Antigravity: multi-Serial/Telnet workbench, unified multi-core timeline, AI closed-loop debugging state machine, hardware security governance & flash partition locks, Board Profiles & automated HIL tests.",
   "author": {
     "name": "7Spaces",
     "url": "https://github.com/7Spaces/BoardPilot"

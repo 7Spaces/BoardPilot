@@ -8,6 +8,18 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const DEFAULT_LOG_DIR = path.join(ROOT_DIR, 'logs');
 
+const DEFAULT_PERMISSIONS = {
+  serialWrite: 'allow',
+  fileWrite: 'allow',
+  shellExec: 'allow',
+  flashFirmware: 'allow',
+  destructiveCmd: 'ask',
+};
+
+const DEFAULT_PROTECTED_REGIONS = [
+  { name: 'Bootloader / U-Boot', start: '0x00000000', end: '0x00080000' },
+];
+
 function defaultSettings() {
   return {
     logDir: DEFAULT_LOG_DIR,
@@ -16,6 +28,12 @@ function defaultSettings() {
     showTimestamps: true,
     guardEnabled: true,
     customGuardPatterns: [],
+    security: {
+      mode: 'supervised', // 'read_only' | 'supervised' | 'autonomous'
+      permissions: { ...DEFAULT_PERMISSIONS },
+      protectedRegions: DEFAULT_PROTECTED_REGIONS.map((r) => ({ ...r })),
+      apiToken: '',
+    },
   };
 }
 
@@ -31,7 +49,21 @@ class SettingsManager {
     try {
       if (fs.existsSync(SETTINGS_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-        return { ...def, ...parsed };
+        return {
+          ...def,
+          ...parsed,
+          security: {
+            ...def.security,
+            ...(parsed.security || {}),
+            permissions: {
+              ...DEFAULT_PERMISSIONS,
+              ...(parsed.security?.permissions || {}),
+            },
+            protectedRegions: Array.isArray(parsed.security?.protectedRegions)
+              ? parsed.security.protectedRegions
+              : def.security.protectedRegions,
+          },
+        };
       }
     } catch (err) {
       console.error('[settings] Failed to load settings.json, using defaults:', err.message);
@@ -56,11 +88,15 @@ class SettingsManager {
   }
 
   get() {
-    return { ...this.settings };
+    return JSON.parse(JSON.stringify(this.settings));
+  }
+
+  getEffectiveToken() {
+    return (process.env.BOARDPILOT_TOKEN || this.settings.security?.apiToken || '').trim();
   }
 
   update(patch = {}) {
-    const next = { ...this.settings };
+    const next = this.get();
     if (patch.logDir !== undefined && String(patch.logDir).trim()) {
       next.logDir = path.resolve(String(patch.logDir).trim());
     }
@@ -85,6 +121,34 @@ class SettingsManager {
         .filter(Boolean)
         .slice(0, 50);
     }
+    if (patch.security && typeof patch.security === 'object') {
+      const sec = patch.security;
+      if (sec.mode && ['read_only', 'supervised', 'autonomous'].includes(sec.mode)) {
+        next.security.mode = sec.mode;
+      }
+      if (sec.permissions && typeof sec.permissions === 'object') {
+        for (const k of Object.keys(DEFAULT_PERMISSIONS)) {
+          const v = sec.permissions[k];
+          if (v && ['allow', 'ask', 'deny'].includes(v)) {
+            next.security.permissions[k] = v;
+          }
+        }
+      }
+      if (Array.isArray(sec.protectedRegions)) {
+        next.security.protectedRegions = sec.protectedRegions
+          .filter((r) => r && r.start !== undefined && r.end !== undefined)
+          .map((r) => ({
+            name: String(r.name || 'Protected Partition').trim(),
+            start: String(r.start).trim(),
+            end: String(r.end).trim(),
+          }))
+          .slice(0, 30);
+      }
+      if (sec.apiToken !== undefined) {
+        next.security.apiToken = String(sec.apiToken).trim();
+      }
+    }
+
     this.settings = next;
     this._ensureLogDir();
     this._save();
@@ -92,4 +156,4 @@ class SettingsManager {
   }
 }
 
-module.exports = { SettingsManager, DEFAULT_LOG_DIR };
+module.exports = { SettingsManager, DEFAULT_LOG_DIR, DEFAULT_PERMISSIONS, DEFAULT_PROTECTED_REGIONS };

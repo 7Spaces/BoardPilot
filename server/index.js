@@ -14,6 +14,10 @@ const { CommandGuard } = require('./guard');
 const { UserActionQueue } = require('./prompts');
 const { BuildFlashRunner } = require('./builder');
 const { ChatManager } = require('./chat');
+const { TimelineAggregator } = require('./timeline');
+const { DebugWorkflowEngine } = require('./workflow');
+const { ProfileManager } = require('./profiles');
+const { HilTestRunner } = require('./test-runner');
 const { analyzeLogs } = require('./analyzer');
 const { symbolizeCrash, findElfFiles } = require('./symbolizer');
 const { McpDispatcher, MCP_TOOLS, buildMcpConfigs } = require('./mcp-handler');
@@ -27,7 +31,7 @@ function createBoardPilotServer(options = {}) {
   const serverUrl = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`;
 
   const eventBus = new EventEmitter();
-  eventBus.setMaxListeners(50);
+  eventBus.setMaxListeners(80);
 
   const settingsManager = new SettingsManager();
   const projectManager = new ProjectManager();
@@ -35,6 +39,10 @@ function createBoardPilotServer(options = {}) {
   const guard = new CommandGuard(eventBus, settingsManager, sessionManager);
   const prompts = new UserActionQueue(eventBus, sessionManager);
   const builder = new BuildFlashRunner(eventBus, projectManager, sessionManager);
+  const timeline = new TimelineAggregator(eventBus, sessionManager);
+  const workflow = new DebugWorkflowEngine({ eventBus, projectManager, sessionManager, builder });
+  const profiles = new ProfileManager({ projectManager, settingsManager });
+  const testRunner = new HilTestRunner({ eventBus, sessionManager, profileManager: profiles });
   const chatManager = new ChatManager({
     eventBus,
     projectManager,
@@ -49,6 +57,10 @@ function createBoardPilotServer(options = {}) {
     guard,
     builder,
     prompts,
+    timeline,
+    workflow,
+    profiles,
+    testRunner,
   });
 
   const app = express();
@@ -58,6 +70,25 @@ function createBoardPilotServer(options = {}) {
   // Serve local xterm.js assets offline (no CDN required)
   app.use('/vendor/xterm', express.static(path.join(ROOT_DIR, 'node_modules', '@xterm', 'xterm')));
   app.use('/vendor/xterm-fit', express.static(path.join(ROOT_DIR, 'node_modules', '@xterm', 'addon-fit')));
+
+  // Optional API Token authentication for LAN / Remote Lab mode
+  function extractToken(req) {
+    const auth = req.headers.authorization || '';
+    if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
+    if (req.headers['x-boardpilot-token']) return String(req.headers['x-boardpilot-token']).trim();
+    if (req.query && req.query.token) return String(req.query.token).trim();
+    return '';
+  }
+
+  app.use((req, res, next) => {
+    const requiredToken = settingsManager.getEffectiveToken();
+    if (!requiredToken) return next();
+    if (req.path === '/api/health') return next();
+    if (!req.path.startsWith('/api/') && req.path !== '/mcp') return next();
+    const provided = extractToken(req);
+    if (provided && provided === requiredToken) return next();
+    res.status(401).json({ error: 'Unauthorized: valid BoardPilot API token required' });
+  });
 
   // Helper for async route errors
   const wrap = (fn) => async (req, res) => {
@@ -73,16 +104,27 @@ function createBoardPilotServer(options = {}) {
 
   // Health & overview
   app.get('/api/health', (req, res) => {
+    const cfg = settingsManager.get();
+    const authRequired = Boolean(settingsManager.getEffectiveToken());
+    const safeSettings = {
+      ...cfg,
+      security: {
+        ...(cfg.security || {}),
+        apiToken: authRequired ? '***configured***' : '',
+      },
+    };
     res.json({
       ok: true,
       name: 'BoardPilot',
-      version: '0.4.0',
+      version: '0.5.0',
+      authRequired,
       activeProject: projectManager.getActive(),
-      settings: settingsManager.get(),
+      settings: safeSettings,
       providers: chatManager.providers,
       sessionCount: sessionManager.list().length,
       pendingPrompts: prompts.getPending().length,
       pendingApprovals: guard.getPending().length,
+      workflowState: workflow.current?.state || 'IDLE',
       mcpUrl: `${serverUrl}/mcp`,
     });
   });
@@ -202,9 +244,55 @@ function createBoardPilotServer(options = {}) {
     });
   }));
 
-  // Dangerous Command Guardrail Approvals
+  // Dangerous Command Guardrail Approvals & Security Audit
   app.get('/api/guard/approvals', wrap(() => ({ approvals: guard.list() })));
   app.post('/api/guard/approvals/:id/resolve', wrap((req) => guard.resolveApproval(req.params.id, req.body || {})));
+  app.get('/api/security/audit', wrap((req) => ({ audit: guard.getAudit(req.query.limit) })));
+
+  // Multi-Core Unified Timeline
+  app.get('/api/timeline', wrap((req) => {
+    const sessionIds = req.query.sessions
+      ? String(req.query.sessions).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    return timeline.query({
+      sessionIds,
+      level: req.query.level || 'all',
+      q: req.query.q || '',
+      sinceId: Number(req.query.sinceId || 0),
+      limit: Number(req.query.limit || 300),
+    });
+  }));
+  app.post('/api/timeline/offset', wrap((req) => timeline.setOffset(req.body.sessionId, req.body.offsetMs)));
+  app.post('/api/timeline/clear', wrap(() => timeline.clear()));
+  app.get('/api/timeline/correlate', wrap((req) =>
+    timeline.correlate({
+      windowMs: Number(req.query.windowMs || 500),
+      maxClusters: Number(req.query.maxClusters || 10),
+    })
+  ));
+
+  // AI Closed-Loop Debugging State Machine
+  app.get('/api/workflow', wrap(() => workflow.getStatus()));
+  app.post('/api/workflow/start', wrap((req) => workflow.start(req.body || {})));
+  app.post('/api/workflow/step', wrap((req) => workflow.transition(req.body || {})));
+  app.post('/api/workflow/stop', wrap((req) => workflow.stop(req.body?.reason || 'Aborted by user')));
+  app.post('/api/workflow/auto', wrap((req) => workflow.runAutoCycle(req.body || {})));
+
+  // Board Profiles & Automated HIL Test Runner
+  app.get('/api/profiles', wrap(() => ({ profiles: profiles.list() })));
+  app.post('/api/profiles', wrap((req) => profiles.create(req.body || {})));
+  app.post('/api/profiles/apply', wrap((req) => {
+    const res = profiles.applyToProject(req.body.profileId, {
+      projectId: req.body.projectId || null,
+      applyCommands: req.body.applyCommands !== false,
+      applyProtectedRegions: req.body.applyProtectedRegions !== false,
+    });
+    eventBus.emit('project_changed', res.project);
+    eventBus.emit('settings_updated', settingsManager.get());
+    return res;
+  }));
+  app.get('/api/tests/runs', wrap((req) => ({ runs: testRunner.getRuns(req.query.limit) })));
+  app.post('/api/tests/run', wrap((req) => testRunner.runSuite(req.body || {})));
 
   // Build, Flash, Generic Exec, and Closed-Loop Verify
   app.get('/api/jobs', wrap(() => ({ jobs: builder.getHistory() })));
@@ -270,6 +358,12 @@ function createBoardPilotServer(options = {}) {
     'user_prompt_updated',
     'guard_approval',
     'guard_approval_updated',
+    'audit_entry',
+    'timeline_event',
+    'workflow_updated',
+    'test_run_started',
+    'test_step_done',
+    'test_run_finished',
     'mcp_activity',
     'chat_threads_updated',
     'chat_message_added',
@@ -282,7 +376,22 @@ function createBoardPilotServer(options = {}) {
     eventBus.on(ev, (payload) => broadcast(ev, payload));
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    const requiredToken = settingsManager.getEffectiveToken();
+    if (requiredToken) {
+      let provided = '';
+      try {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        provided = u.searchParams.get('token') || '';
+      } catch {
+        provided = '';
+      }
+      if (!provided || provided !== requiredToken) {
+        ws.close(1008, 'Unauthorized: valid API token required');
+        return;
+      }
+    }
+
     ws.send(
       JSON.stringify({
         type: 'snapshot',
@@ -293,6 +402,10 @@ function createBoardPilotServer(options = {}) {
           sessions: sessionManager.list(),
           prompts: prompts.list(),
           guardApprovals: guard.list(),
+          audit: guard.getAudit(60),
+          workflow: workflow.getStatus(),
+          profiles: profiles.list(),
+          testRuns: testRunner.getRuns(20),
           jobs: builder.getHistory(),
           mcpActivity: mcpDispatcher.getActivity(),
         },
@@ -332,6 +445,10 @@ function createBoardPilotServer(options = {}) {
     server,
     sessionManager,
     chatManager,
+    timeline,
+    workflow,
+    profiles,
+    testRunner,
     start: () =>
       new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -340,7 +457,7 @@ function createBoardPilotServer(options = {}) {
           const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
           const url = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${actualPort}`;
           const log = options.quiet ? console.error : console.log;
-          log(`\n  BoardPilot v0.4.0 is running!`);
+          log(`\n  BoardPilot v0.5.0 is running!`);
           log(`  Web Terminal UI : ${url}`);
           log(`  MCP HTTP URL    : ${url}/mcp`);
           log(`  MCP Stdio Entry : node ${path.join(ROOT_DIR, 'mcp', 'server.js')}`);

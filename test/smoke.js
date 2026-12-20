@@ -232,6 +232,106 @@ async function main() {
     assert.ok(Array.isArray(uiPoll.sessions) && uiPoll.entries.length > 0);
     console.log('[PASS] Antigravity MCP App (aux_pane + global + ui:// resource + ui_poll) OK');
 
+    // Test v0.5 (1): Multi-Core Unified Timeline, Clock Offset & Cross-Core Correlation
+    const tlRead = await mcpCall('boardpilot_timeline_read', { limit: 100 });
+    assert.ok(Array.isArray(tlRead.events) && tlRead.events.length > 0, 'Expected unified timeline events');
+    assert.ok(Array.isArray(tlRead.cores) && tlRead.cores.length >= 2, 'Expected 2+ cores in unified timeline');
+    const offsetRes = await req('/api/timeline/offset', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'demo-uart0', offsetMs: 120 }),
+    });
+    assert.strictEqual(offsetRes.offsetMs, 120);
+    await req('/api/timeline/offset', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: 'demo-uart0', offsetMs: 0 }),
+    });
+    const corrRes = await mcpCall('boardpilot_timeline_correlate', { windowMs: 1000 });
+    assert.ok(Array.isArray(corrRes.clusters) && corrRes.clusters.length > 0, 'Expected cross-core error correlation cluster');
+    console.log(`[PASS] Multi-core unified timeline (${tlRead.cores.length} cores), clock offset & correlation (${corrRes.clusters.length} cluster) OK`);
+
+    // Test v0.5 (2): AI Debugging Closed-Loop State Machine + maxIterations Guard
+    const wfStart = await mcpCall('boardpilot_workflow_start', {
+      goal: 'Smoke test closed-loop state machine',
+      sessionId: 'demo-uart0',
+      verifyPattern: 'SYSTEM_READY',
+      maxIterations: 2,
+    });
+    assert.strictEqual(wfStart.state, 'OBSERVE');
+    assert.strictEqual(wfStart.iteration, 1);
+    const wfDiag = await mcpCall('boardpilot_workflow_step', { toState: 'DIAGNOSE', note: 'Found root cause' });
+    assert.strictEqual(wfDiag.state, 'DIAGNOSE');
+    const wfRetry = await mcpCall('boardpilot_workflow_step', { toState: 'PATCH', note: 'Retry attempt 2', nextIteration: true });
+    assert.strictEqual(wfRetry.iteration, 2);
+    const wfOverflow = await mcpCall('boardpilot_workflow_step', { toState: 'PATCH', note: 'Exceed maxIterations', nextIteration: true });
+    assert.strictEqual(wfOverflow.state, 'FAILED', 'Expected FAILED when exceeding maxIterations');
+    const wfStatus = await mcpCall('boardpilot_workflow_status', {});
+    assert.strictEqual(wfStatus.current.state, 'FAILED');
+    console.log('[PASS] AI Closed-Loop State Machine & maxIterations guardrail OK');
+
+    // Test v0.5 (3): Hardware Security Governance (Read-Only, Protected Flash Region, Audit Log)
+    await req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ security: { mode: 'read_only' } }),
+    });
+    const roSend = await mcpCall('boardpilot_send', { sessionId: 'demo-uart0', data: 'status' });
+    assert.strictEqual(roSend.blockedByGuard, true);
+    assert.strictEqual(roSend.ruleId, 'read_only_mode');
+    const roWrite = await mcpCall('boardpilot_write_file', { path: 'src/config.h', content: '// blocked' });
+    assert.strictEqual(roWrite.blockedByGuard, true);
+    assert.strictEqual(roWrite.ruleId, 'read_only_mode');
+
+    // Autonomous mode still locks protected Bootloader region 0x00000000-0x00080000
+    await req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        security: {
+          mode: 'autonomous',
+          protectedRegions: [{ name: 'Bootloader', start: '0x00000000', end: '0x00080000' }],
+        },
+      }),
+    });
+    const protPromise = mcpCall('boardpilot_send', {
+      sessionId: 'demo-uart0',
+      data: 'sf write 0x80000000 0x10000 0x10000',
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const protApprovals = (await req('/api/guard/approvals')).approvals.filter((a) => a.status === 'pending');
+    assert.ok(protApprovals.length > 0 && protApprovals[0].ruleId === 'protected_flash_region', 'Expected protected_flash_region approval');
+    await req(`/api/guard/approvals/${protApprovals[0].id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ approved: false, note: 'Bootloader protected!' }),
+    });
+    const protOutcome = await protPromise;
+    assert.strictEqual(protOutcome.blockedByGuard, true);
+    assert.strictEqual(protOutcome.ruleId, 'protected_flash_region');
+
+    // Restore supervised mode & verify security status + audit log
+    await req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ security: { mode: 'supervised' } }),
+    });
+    const secStatus = await mcpCall('boardpilot_security_status', { auditLimit: 20 });
+    assert.strictEqual(secStatus.mode, 'supervised');
+    assert.ok(secStatus.recentAudit.length >= 3, 'Expected security audit entries recorded');
+    console.log(`[PASS] Hardware security governance (read_only, protected flash lock, ${secStatus.recentAudit.length} audit logs) OK`);
+
+    // Test v0.5 (4): Board Profiles & Automated HIL Test Runner
+    const profList = await mcpCall('boardpilot_list_profiles', {});
+    const profIds = profList.profiles.map((p) => p.id);
+    for (const expected of ['demo-mcu', 'esp32-idf', 'uboot-linux-tftp', 'stm32-openocd', 'zephyr-west']) {
+      assert.ok(profIds.includes(expected), `Expected built-in board profile ${expected}`);
+    }
+    const applied = await mcpCall('boardpilot_apply_profile', { profileId: 'demo-mcu' });
+    assert.strictEqual(applied.profile.id, 'demo-mcu');
+    const testRun = await mcpCall('boardpilot_run_tests', {
+      profileId: 'demo-mcu',
+      suiteId: 'smoke-boot',
+      sessionId: 'demo-uart0',
+    });
+    assert.strictEqual(testRun.ok, true, `Expected demo-mcu smoke-boot HIL tests to pass, got ${JSON.stringify(testRun)}`);
+    assert.strictEqual(testRun.passed, 3);
+    console.log(`[PASS] Board Profiles (${profList.profiles.length} presets) & Automated HIL Tests (${testRun.passed}/${testRun.total} passed) OK`);
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

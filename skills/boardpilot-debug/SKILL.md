@@ -58,4 +58,12 @@ Whenever a physical or interactive user step is needed — such as holding `BOOT
 4. **Build & Flash Safely**:
    - Build, then use either Host-side Flasher (`boardpilot_pause_serial` -> flash -> `boardpilot_resume_serial`) or U-Boot + TFTP (`boardpilot_enter_uboot` -> `tftp` + flash commands -> `reset`).
    - High-risk commands (`sf erase`, `nand scrub`, `dd`, `mkfs`, `rm -rf`) are guarded by BoardPilot and will pause for user approval in the red top banner — wait for the user's decision and respect rejections.
-5. **Verify**: Wait for expected startup/test output (`boardpilot_wait_for`) and re-run `boardpilot_analyze_logs` to confirm zero regressions.
+5. **Verify**: Wait for expected startup/test output (`boardpilot_wait_for`), re-run `boardpilot_analyze_logs`, and run automated HIL regression tests (`boardpilot_run_tests`) to confirm zero regressions.
+
+## v0.5.0 Industrial Embedded Workflows
+
+- **Multi-Core Unified Timeline**: When debugging multi-CPU boards (e.g. Linux SoC + MCU / DSP / Modem across multiple UART/Telnet ports), call `boardpilot_timeline_read` to inspect millisecond-merged logs across all cores and `boardpilot_timeline_correlate` to pinpoint cross-core root causes within a configurable time window.
+- **AI Closed-Loop State Machine**: For multi-step bug fixing, start a tracked loop with `boardpilot_workflow_start` (`goal`, `verifyPattern`, `maxIterations`) and advance phases via `boardpilot_workflow_step` (`OBSERVE` -> `DIAGNOSE` -> `PATCH` -> `BUILD` -> `FLASH` -> `VERIFY` -> `PASSED` | `NEED_HUMAN` | `FAILED`) so the engineer sees real-time progress in the workbench UI.
+- **Hardware Security Governance**: Check `boardpilot_security_status` if a mutating tool returns `blockedByGuard: true`. Respect `read_only` mode, per-capability policies (`serialWrite`, `fileWrite`, `shellExec`, `flashFirmware`, `destructiveCmd`), and protected flash address regions (e.g. Bootloader `0x00000000-0x00080000`), which always require interactive user approval.
+- **Board Profiles & Automated HIL Tests**: Call `boardpilot_list_profiles` / `boardpilot_apply_profile` to load standard board presets (`demo-mcu`, `esp32-idf`, `uboot-linux-tftp`, `stm32-openocd`, `zephyr-west`) and run declarative hardware regression suites via `boardpilot_run_tests`.
+

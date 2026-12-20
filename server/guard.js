@@ -1,11 +1,17 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+const AUDIT_FILE = path.join(DATA_DIR, 'audit.jsonl');
 
 const DEFAULT_DANGEROUS_RULES = [
   {
     id: 'uboot_sf_erase',
-    reason: 'SPI Flash erase (risk of erasing bootloader / env / RF calibration partition)',
+    reason: 'SPI Flash erase/update (risk of erasing bootloader / env / RF calibration partition)',
     pattern: /\bsf\s+(erase|update)\b/i,
   },
   {
@@ -15,7 +21,7 @@ const DEFAULT_DANGEROUS_RULES = [
   },
   {
     id: 'uboot_mmc_erase',
-    reason: 'eMMC/SD block erase or raw write',
+    reason: 'eMMC/SD block erase',
     pattern: /\bmmc\s+erase\b/i,
   },
   {
@@ -30,7 +36,7 @@ const DEFAULT_DANGEROUS_RULES = [
   },
   {
     id: 'linux_mtd_erase',
-    reason: 'Linux MTD/flash erase or raw partition write',
+    reason: 'Linux MTD/flash erase or raw partition format',
     pattern: /\b(flash_erase|flash_eraseall|mtd\s+erase|mtd_debug\s+erase|ubiformat)\b/i,
   },
   {
@@ -50,6 +56,57 @@ const DEFAULT_DANGEROUS_RULES = [
   },
 ];
 
+function parseHexOrInt(val) {
+  if (val === undefined || val === null) return NaN;
+  const s = String(val).trim().replace(/^\+/, '');
+  if (/^0x[0-9a-f]+$/i.test(s)) return parseInt(s, 16);
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  return NaN;
+}
+
+/**
+ * Inspect U-Boot flash commands (sf erase/write, nand erase/write) for overlap
+ * with user-locked flash address ranges (e.g. bootloader 0x0-0x80000).
+ */
+function checkProtectedFlashRegions(commandText, regions = []) {
+  if (!commandText || !Array.isArray(regions) || regions.length === 0) return null;
+  const text = String(commandText);
+
+  // sf erase <offset> <len> | sf write <addr> <offset> <len> | nand erase <offset> <len> | nand write <addr> <offset> <len>
+  let offset = NaN;
+  let len = 0x1000;
+
+  let m = text.match(/\b(?:sf|nand)\s+(?:erase|scrub)\s+(0x[0-9a-f]+|\d+)(?:\s+(\+?0x[0-9a-f]+|\+?\d+))?/i);
+  if (m) {
+    offset = parseHexOrInt(m[1]);
+    if (m[2]) len = parseHexOrInt(m[2]) || len;
+  } else {
+    m = text.match(/\b(?:sf|nand)\s+(?:write|update)\s+(?:0x[0-9a-f]+|\d+|\$\{?[a-z0-9_]+\}?)\s+(0x[0-9a-f]+|\d+)(?:\s+(0x[0-9a-f]+|\d+))?/i);
+    if (m) {
+      offset = parseHexOrInt(m[1]);
+      if (m[2]) len = parseHexOrInt(m[2]) || len;
+    }
+  }
+
+  if (!Number.isFinite(offset)) return null;
+  const cmdStart = offset;
+  const cmdEnd = offset + Math.max(1, len);
+
+  for (const r of regions) {
+    const rStart = parseHexOrInt(r.start);
+    const rEnd = parseHexOrInt(r.end);
+    if (!Number.isFinite(rStart) || !Number.isFinite(rEnd)) continue;
+    if (cmdStart < rEnd && cmdEnd > rStart) {
+      return {
+        region: r,
+        cmdRange: `0x${cmdStart.toString(16)}-0x${cmdEnd.toString(16)}`,
+        reason: `Address range 0x${cmdStart.toString(16)}-0x${cmdEnd.toString(16)} overlaps protected partition "${r.name}" (${r.start}-${r.end})!`,
+      };
+    }
+  }
+  return null;
+}
+
 class CommandGuard {
   constructor(eventBus, settingsManager, sessionManager) {
     this.eventBus = eventBus;
@@ -57,15 +114,78 @@ class CommandGuard {
     this.sessionManager = sessionManager;
     this.approvals = new Map(); // id -> approval record
     this.waiters = new Map(); // id -> { resolve, timer }
+    this.auditLog = this._loadRecentAudit();
+  }
+
+  _loadRecentAudit() {
+    try {
+      if (fs.existsSync(AUDIT_FILE)) {
+        const lines = fs.readFileSync(AUDIT_FILE, 'utf8').split(/\r?\n/).filter(Boolean);
+        return lines
+          .slice(-200)
+          .map((l) => {
+            try {
+              return JSON.parse(l);
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean);
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  }
+
+  recordAudit({ tool = '', category = '', channel = '', sessionId = null, command = '', decision = 'allowed', reason = '' }) {
+    const entry = {
+      id: `aud-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      ts: Date.now(),
+      tool,
+      category,
+      channel,
+      sessionId,
+      command: String(command || '').slice(0, 240),
+      decision, // 'allowed' | 'approved' | 'rejected' | 'denied' | 'timeout'
+      reason: String(reason || '').slice(0, 240),
+    };
+    this.auditLog.push(entry);
+    if (this.auditLog.length > 500) this.auditLog.shift();
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.appendFileSync(AUDIT_FILE, JSON.stringify(entry) + '\n', 'utf8');
+    } catch {
+      // ignore disk write errors
+    }
+    this.eventBus.emit('audit_entry', entry);
+    return entry;
+  }
+
+  getAudit(limit = 100) {
+    return this.auditLog.slice(-Math.max(1, Math.min(Number(limit || 100), 500))).reverse();
   }
 
   inspect(commandText) {
     const cfg = this.settingsManager.get();
+    const text = String(commandText || '').trim();
+    if (!text) return { dangerous: false };
+
+    // Always check protected flash regions first (even in autonomous mode!)
+    const regionHit = checkProtectedFlashRegions(text, cfg.security?.protectedRegions || []);
+    if (regionHit) {
+      return {
+        dangerous: true,
+        protectedRegionHit: true,
+        ruleId: 'protected_flash_region',
+        reason: regionHit.reason,
+        command: text,
+      };
+    }
+
     if (!cfg.guardEnabled) {
       return { dangerous: false };
     }
-    const text = String(commandText || '').trim();
-    if (!text) return { dangerous: false };
 
     for (const rule of DEFAULT_DANGEROUS_RULES) {
       if (rule.pattern.test(text)) {
@@ -104,6 +224,99 @@ class CommandGuard {
     return { dangerous: false };
   }
 
+  /**
+   * Unified hardware permission & safety gate for all AI mutating actions.
+   * Categories: 'serialWrite' | 'fileWrite' | 'shellExec' | 'flashFirmware' | 'destructiveCmd'
+   */
+  async authorize({ tool = '', category = 'serialWrite', command = '', sessionId = null, channel = 'serial' }) {
+    const cfg = this.settingsManager.get();
+    const sec = cfg.security || {};
+    const mode = sec.mode || 'supervised';
+    const perms = sec.permissions || {};
+
+    // 1. Read-Only mode immediately blocks all mutating operations
+    if (mode === 'read_only') {
+      const reason = `Security Mode is READ-ONLY: "${category}" operations are locked.`;
+      this.recordAudit({ tool, category, channel, sessionId, command, decision: 'denied', reason });
+      return {
+        allowed: false,
+        blockedByGuard: true,
+        status: 'denied',
+        ruleId: 'read_only_mode',
+        reason,
+        command,
+        message: reason,
+      };
+    }
+
+    // 2. Check protected flash regions & destructive command rules
+    const inspection = this.inspect(command);
+    const effectiveCategory = inspection.dangerous ? 'destructiveCmd' : category;
+
+    // Protected partition hits ALWAYS require approval (even in autonomous mode)
+    let policy = perms[effectiveCategory] || (effectiveCategory === 'destructiveCmd' ? 'ask' : 'allow');
+    if (inspection.protectedRegionHit) {
+      policy = 'ask';
+    } else if (mode === 'autonomous' && !inspection.dangerous && policy === 'ask') {
+      policy = 'allow';
+    }
+
+    if (policy === 'deny') {
+      const reason = inspection.dangerous
+        ? `Policy DENY: ${inspection.reason}`
+        : `Permission "${effectiveCategory}" is set to DENY in Security Settings.`;
+      this.recordAudit({ tool, category: effectiveCategory, channel, sessionId, command, decision: 'denied', reason });
+      return {
+        allowed: false,
+        blockedByGuard: true,
+        status: 'denied',
+        ruleId: inspection.ruleId || `deny_${effectiveCategory}`,
+        reason,
+        command,
+        message: reason,
+      };
+    }
+
+    if (policy === 'ask') {
+      const reason = inspection.dangerous
+        ? inspection.reason
+        : `Permission "${effectiveCategory}" requires user confirmation.`;
+      const decision = await this.requestApproval({
+        sessionId,
+        channel,
+        command: command || `${tool} (${effectiveCategory})`,
+        reason,
+        ruleId: inspection.ruleId || `ask_${effectiveCategory}`,
+      });
+      this.recordAudit({
+        tool,
+        category: effectiveCategory,
+        channel,
+        sessionId,
+        command,
+        decision: decision.approved ? 'approved' : decision.record.status,
+        reason,
+      });
+      if (decision.approved) {
+        return { allowed: true, approvedByUser: true };
+      }
+      return {
+        allowed: false,
+        blockedByGuard: true,
+        status: decision.record.status,
+        ruleId: inspection.ruleId || `ask_${effectiveCategory}`,
+        reason,
+        command,
+        note: decision.record.note || '',
+        message: `Blocked by BoardPilot Security Policy (${decision.record.status}): ${reason}`,
+      };
+    }
+
+    // Allowed
+    this.recordAudit({ tool, category: effectiveCategory, channel, sessionId, command, decision: 'allowed', reason: `mode=${mode}` });
+    return { allowed: true };
+  }
+
   list() {
     return Array.from(this.approvals.values()).sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -117,11 +330,11 @@ class CommandGuard {
     const record = {
       id,
       sessionId,
-      channel, // 'serial' | 'shell'
+      channel,
       command: String(command || ''),
       reason: String(reason || 'Potentially destructive embedded command'),
       ruleId,
-      status: 'pending', // 'pending' | 'approved' | 'rejected' | 'timeout'
+      status: 'pending',
       note: '',
       createdAt: Date.now(),
       resolvedAt: null,
@@ -134,7 +347,7 @@ class CommandGuard {
       try {
         this.sessionManager.appendSystem(
           sessionId,
-          `[GUARD BLOCKED] AI attempted dangerous command: "${record.command}" (${record.reason}). Waiting for user approval...`
+          `[GUARD BLOCKED] AI attempted guarded action: "${record.command}" (${record.reason}). Waiting for user approval...`
         );
       } catch {
         // ignore if session closed
@@ -190,4 +403,4 @@ class CommandGuard {
   }
 }
 
-module.exports = { CommandGuard, DEFAULT_DANGEROUS_RULES };
+module.exports = { CommandGuard, DEFAULT_DANGEROUS_RULES, checkProtectedFlashRegions };
