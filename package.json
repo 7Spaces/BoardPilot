@@ -7,11 +7,27 @@
     "boardpilot": "./server/index.js",
     "boardpilot-mcp": "./mcp/server.js"
   },
+  "files": [
+    "server/",
+    "mcp/",
+    "public/",
+    "scripts/",
+    "samples/",
+    "start.sh",
+    "start.bat",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "mcp": "node mcp/server.js",
-    "test": "node test/smoke.js"
+    "test": "node test/smoke.js",
+    "pack:release": "node scripts/pack-release.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/7Spaces/BoardPilot.git"
   },
   "keywords": [
     "embedded",
