@@ -71,11 +71,39 @@ class BuildFlashRunner {
     });
   }
 
+  async runShell({ cmd, projectId, releaseSerial = false, kind = 'exec' } = {}) {
+    const project = projectId ? this.projectManager.getById(projectId) : this.projectManager.getActive();
+    if (!project) throw new Error('No active project');
+    if (!cmd || !String(cmd).trim()) throw new Error('Command is required');
+
+    let pausedIds = [];
+    if (releaseSerial) {
+      pausedIds = this.sessionManager.pauseSerialForFlash();
+    }
+
+    let job;
+    try {
+      job = await this._runCommand(kind, String(cmd), project.rootPath);
+    } finally {
+      if (pausedIds.length > 0) {
+        await new Promise((r) => setTimeout(r, 250));
+        this.sessionManager.resumeSerialAfterFlash(pausedIds);
+      }
+    }
+
+    return {
+      ...job,
+      pausedSessions: pausedIds,
+    };
+  }
+
   async build(projectId, customCmd) {
     const project = projectId ? this.projectManager.getById(projectId) : this.projectManager.getActive();
     if (!project) throw new Error('No active project');
     const cmd = customCmd || project.buildCmd;
-    if (!cmd) throw new Error('No build command configured for project');
+    if (!cmd) {
+      throw new Error('No build command configured yet. Let AI inspect the codebase and run boardpilot_run_command, or set buildCmd in project settings.');
+    }
     return this._runCommand('build', cmd, project.rootPath);
   }
 
@@ -83,7 +111,9 @@ class BuildFlashRunner {
     const project = projectId ? this.projectManager.getById(projectId) : this.projectManager.getActive();
     if (!project) throw new Error('No active project');
     const cmd = options.customCmd || project.flashCmd;
-    if (!cmd) throw new Error('No flash command configured for project');
+    if (!cmd) {
+      throw new Error('No flash command configured yet. Let AI inspect the codebase and run boardpilot_run_command with releaseSerial=true, or set flashCmd in project settings.');
+    }
 
     const autoRelease = options.autoReopenSerial !== undefined ? options.autoReopenSerial : project.autoReopenSerial;
     let pausedIds = [];

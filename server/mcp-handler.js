@@ -157,8 +157,35 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'boardpilot_run_command',
+    description: 'Run any board-specific shell command (build, flash, erase, probe, test, etc.) in the active project root. Inspect the project files first to discover the right toolchain/command for this board. Set releaseSerial=true when flashing so BoardPilot automatically pauses and re-opens connected serial ports.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cmd: { type: 'string', description: 'Shell command to run in the active project root (e.g. "idf.py build", "pio run -t upload", "west flash", "make flash")' },
+        releaseSerial: { type: 'boolean', description: 'If true, temporarily release connected serial ports before running and automatically re-open them afterwards (use for flashing)' },
+        projectId: { type: 'string', description: 'Optional project ID (defaults to active project)' },
+      },
+      required: ['cmd'],
+    },
+  },
+  {
+    name: 'boardpilot_update_project',
+    description: 'Update metadata or discovered build/flash/verify commands for a project after inspecting its codebase (optional, lets UI quick buttons reuse what AI discovered).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Project ID to update (defaults to active project)' },
+        board: { type: 'string' },
+        buildCmd: { type: 'string' },
+        flashCmd: { type: 'string' },
+        verifyPattern: { type: 'string' },
+      },
+    },
+  },
+  {
     name: 'boardpilot_build',
-    description: 'Build the active embedded project using its configured build command.',
+    description: 'Build the active embedded project using its configured build command (or pass customCmd). If no buildCmd is set, inspect project files and use boardpilot_run_command instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -169,7 +196,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_flash',
-    description: 'Flash the active embedded project firmware. Automatically releases and re-opens connected serial ports around flashing when enabled.',
+    description: 'Flash the active embedded project firmware using its configured flash command (or pass customCmd). Automatically releases and re-opens connected serial ports around flashing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -181,7 +208,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_build_flash_verify',
-    description: 'Execute the complete closed-loop pipeline: Build -> Flash (auto-release/reopen serial) -> Wait for verify pattern -> Analyze logs.',
+    description: 'Execute Build -> Flash (auto-release/reopen serial) -> Wait for verify pattern -> Analyze logs when buildCmd/flashCmd are configured on the project.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -325,6 +352,25 @@ class McpDispatcher {
           result = this.projectManager.writeFile(args.path, args.content, args.projectId);
           this.eventBus.emit('file_changed', { path: args.path, source: 'ai' });
           break;
+        case 'boardpilot_run_command':
+          result = await this.builder.runShell({
+            cmd: args.cmd,
+            projectId: args.projectId,
+            releaseSerial: Boolean(args.releaseSerial),
+            kind: args.releaseSerial ? 'flash' : 'exec',
+          });
+          break;
+        case 'boardpilot_update_project': {
+          const targetId = args.projectId || this.projectManager.getActive()?.id;
+          const patch = {};
+          if (args.board !== undefined) patch.board = args.board;
+          if (args.buildCmd !== undefined) patch.buildCmd = args.buildCmd;
+          if (args.flashCmd !== undefined) patch.flashCmd = args.flashCmd;
+          if (args.verifyPattern !== undefined) patch.verifyPattern = args.verifyPattern;
+          result = this.projectManager.update(targetId, patch);
+          this.eventBus.emit('project_changed', result);
+          break;
+        }
         case 'boardpilot_build':
           result = await this.builder.build(args.projectId, args.customCmd);
           break;

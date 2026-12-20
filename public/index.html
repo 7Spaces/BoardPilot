@@ -311,41 +311,65 @@
 
   <!-- Modal: Create Project -->
   <div id="modal-project" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-project-title">
-    <div class="modal-card">
+    <div class="modal-card modal-wide">
       <div class="modal-head">
-        <h3 id="modal-project-title">New Embedded Project</h3>
+        <h3 id="modal-project-title">Add Local Embedded Project</h3>
         <button class="btn-close" data-close="modal-project">&times;</button>
       </div>
       <form id="form-project" class="modal-body">
         <label class="field">
-          <span>Project Name</span>
-          <input id="proj-name" type="text" placeholder="e.g. STM32 Motor Controller" required />
+          <span>Project Folder Path</span>
+          <div class="input-with-btn">
+            <input id="proj-root" type="text" placeholder="/Users/you/path/to/firmware" required />
+            <button id="btn-browse-folder" type="button" class="btn btn-sm btn-secondary">Browse…</button>
+          </div>
         </label>
-        <label class="field">
-          <span>Target Board / Chip</span>
-          <input id="proj-board" type="text" placeholder="e.g. ESP32-S3 / STM32F407 / OpenWrt" />
-        </label>
-        <label class="field">
-          <span>Root Directory Path</span>
-          <input id="proj-root" type="text" placeholder="/path/to/firmware/project" required />
-        </label>
-        <div class="field-row">
-          <label class="field">
-            <span>Build Command</span>
-            <input id="proj-build" type="text" value="make" />
-          </label>
-          <label class="field">
-            <span>Flash Command</span>
-            <input id="proj-flash" type="text" placeholder="esptool.py write_flash ..." />
-          </label>
+
+        <div id="folder-browser" class="folder-browser hidden">
+          <div class="fb-bar">
+            <button id="fb-home" type="button" class="btn btn-xs btn-ghost">Home</button>
+            <button id="fb-up" type="button" class="btn btn-xs btn-ghost">.. Up</button>
+            <span id="fb-path" class="fb-path mono"></span>
+            <button id="fb-select" type="button" class="btn btn-xs btn-primary">Use This Folder</button>
+          </div>
+          <div id="fb-list" class="fb-list"></div>
         </div>
+
         <label class="field">
-          <span>Verify Boot Pattern (optional regex)</span>
-          <input id="proj-verify" type="text" placeholder="e.g. SYSTEM_READY" />
+          <span>Project Name (optional — defaults to folder name)</span>
+          <input id="proj-name" type="text" placeholder="Auto-filled from folder name" />
         </label>
+
+        <details class="optional-box">
+          <summary>Optional: Manual Board / Build / Flash Overrides (leave blank for AI auto-discovery)</summary>
+          <div class="optional-inner">
+            <p class="muted">
+              Different boards use different toolchains (ESP-IDF, PlatformIO, STM32Cube, Zephyr, Make, OpenOCD…). Leave these blank and let AI inspect your project files and run the right commands automatically.
+            </p>
+            <label class="field">
+              <span>Target Board / Chip (optional)</span>
+              <input id="proj-board" type="text" placeholder="Auto-discovered by AI" />
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Build Command (optional)</span>
+                <input id="proj-build" type="text" placeholder="e.g. idf.py build / make / pio run" />
+              </label>
+              <label class="field">
+                <span>Flash Command (optional)</span>
+                <input id="proj-flash" type="text" placeholder="e.g. idf.py flash / west flash" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Verify Boot Pattern (optional regex)</span>
+              <input id="proj-verify" type="text" placeholder="e.g. SYSTEM_READY" />
+            </label>
+          </div>
+        </details>
+
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" data-close="modal-project">Cancel</button>
-          <button type="submit" class="btn btn-primary">Create Project</button>
+          <button type="submit" class="btn btn-primary">Add &amp; Select Project</button>
         </div>
       </form>
     </div>

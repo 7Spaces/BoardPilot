@@ -114,6 +114,14 @@ async function main() {
     assert.strictEqual(verifyRes.ok, true, `Expected verify ok=true, got ${JSON.stringify(verifyRes)}`);
     console.log('[PASS] Closed-loop Build -> Flash -> Reopen Serial -> Verify SYSTEM_READY');
 
+    // Test folder browser API & generic boardpilot_run_command
+    const browse = await req('/api/fs/browse');
+    assert.ok(browse.currentPath && Array.isArray(browse.directories), 'Expected folder browser response');
+    const execRes = await mcpCall('boardpilot_run_command', { cmd: 'echo BOARDPILOT_EXEC_OK' });
+    assert.strictEqual(execRes.status, 'success');
+    assert.ok(execRes.output.includes('BOARDPILOT_EXEC_OK'));
+    console.log('[PASS] Folder browser & boardpilot_run_command OK');
+
     // Test AI -> User action prompt roundtrip
     const promptRecord = await mcpCall('boardpilot_request_user_action', {
       sessionId: 'demo-uart0',

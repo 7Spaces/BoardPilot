@@ -85,6 +85,9 @@ app.delete('/api/projects/:id', wrap((req) => {
   return res;
 }));
 
+// Filesystem folder browser (for choosing any local embedded project)
+app.get('/api/fs/browse', wrap((req) => projectManager.browseDirectory(req.query.path)));
+
 // Project files
 app.get('/api/files', wrap((req) => ({ files: projectManager.listFiles(req.query.projectId) })));
 app.get('/api/files/read', wrap((req) => projectManager.readFile(req.query.path, req.query.projectId)));
@@ -124,8 +127,9 @@ app.get('/api/sessions/:id/analyze', wrap((req) => {
   return analyzeLogs(read.entries, { maxLines: Number(req.query.maxLines || 500) });
 }));
 
-// Build, Flash, and Closed-Loop Verify
+// Build, Flash, Generic Exec, and Closed-Loop Verify
 app.get('/api/jobs', wrap(() => ({ jobs: builder.getHistory() })));
+app.post('/api/exec', wrap((req) => builder.runShell(req.body || {})));
 app.post('/api/build', wrap((req) => builder.build(req.body?.projectId, req.body?.customCmd)));
 app.post('/api/flash', wrap((req) => builder.flash(req.body?.projectId, req.body || {})));
 app.post('/api/verify', wrap((req) => builder.buildFlashVerify(req.body || {})));

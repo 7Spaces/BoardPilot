@@ -10,6 +10,8 @@
     cmdHistIdx: new Map(), // id -> number
     paneFilters: new Map(), // id -> string
     paneTimestamps: new Map(), // id -> boolean
+    paneDrafts: new Map(), // id -> string
+    paneRawMode: new Map(), // id -> boolean
     activeSessionId: null,
     layout: 'tabs', // 'tabs' | 'split' | 'grid'
     prompts: [],
@@ -280,9 +282,12 @@
 
     const proj = getActiveProject();
     if (!proj) return;
-    $('#meta-board').textContent = proj.board || '—';
+    $('#meta-board').textContent = proj.board || 'Auto (AI discovers from codebase)';
     $('#meta-path').textContent = proj.rootPath || '—';
-    $('#build-cmd-hint').textContent = `build: ${proj.buildCmd}\nflash: ${proj.flashCmd}`;
+    $('#build-cmd-hint').textContent =
+      proj.buildCmd || proj.flashCmd
+        ? `build: ${proj.buildCmd || '(AI auto)'}\nflash: ${proj.flashCmd || '(AI auto)'}`
+        : 'AI Auto-Discovery Mode: AI inspects your project files and runs board-specific build/flash commands via boardpilot_run_command.';
 
     const macroList = $('#macro-list');
     macroList.innerHTML = (proj.macros || [])
@@ -413,7 +418,9 @@
       ? `${s.config.port} @ ${s.config.baudRate}`
       : `${s.config.host}:${s.config.port}`;
     const showTs = Boolean(state.paneTimestamps.get(s.id));
+    const isRaw = Boolean(state.paneRawMode.get(s.id));
     const filterVal = state.paneFilters.get(s.id) || '';
+    const draftVal = state.paneDrafts.get(s.id) || '';
 
     return `
       <section class="term-pane ${s.id === state.activeSessionId ? 'focused' : ''}" data-pane-id="${escapeHtml(s.id)}">
@@ -426,12 +433,15 @@
           </div>
           <div class="term-tools">
             <input class="term-search" data-filter="${escapeHtml(s.id)}" type="text" placeholder="Filter..." value="${escapeHtml(filterVal)}" />
+            <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="Raw mode: send every keystroke immediately (for U-Boot/vi/menus)">Raw</button>
             <button class="btn btn-xs ${showTs ? 'btn-secondary' : 'btn-ghost'}" data-ts="${escapeHtml(s.id)}" title="Toggle timestamps">Time</button>
             <button class="btn btn-xs btn-ghost" data-export="${escapeHtml(s.id)}" title="Export log">Export</button>
             <button class="btn btn-xs btn-ghost" data-clear="${escapeHtml(s.id)}" title="Clear log">Clear</button>
           </div>
         </div>
-        <div class="term-log" data-log="${escapeHtml(s.id)}"></div>
+        <div class="term-log" data-log="${escapeHtml(s.id)}" tabindex="0" role="textbox" aria-label="Interactive terminal ${escapeHtml(s.name)}" title="Click here and type directly (Enter to send, or enable Raw for char-by-char)">
+          <div class="term-log-content" data-log-content="${escapeHtml(s.id)}"></div><span class="term-live-line" data-live-line="${escapeHtml(s.id)}"><span class="term-live-text" data-live-text="${escapeHtml(s.id)}">${escapeHtml(draftVal)}</span><span class="term-cursor" aria-hidden="true"></span></span>
+        </div>
         <form class="term-input-bar" data-form="${escapeHtml(s.id)}">
           <select class="term-select-sm" data-eol="${escapeHtml(s.id)}" title="Line ending">
             <option value="\r\n">CRLF</option>
@@ -443,7 +453,7 @@
             <input type="checkbox" data-hex="${escapeHtml(s.id)}" /> HEX
           </label>
           <button type="button" class="btn btn-xs btn-secondary" data-ctrlc="${escapeHtml(s.id)}" title="Send Ctrl+C">^C</button>
-          <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Type command for ${escapeHtml(s.name)}... (Enter to send)" autocomplete="off" />
+          <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Click terminal above to type directly, or send here..." autocomplete="off" />
           <button type="submit" class="btn btn-xs btn-primary">Send</button>
         </form>
       </section>
@@ -454,6 +464,14 @@
     const s = state.sessions.get(sessionId);
     const dot = document.querySelector(`[data-dot="${sessionId}"]`);
     if (dot && s) dot.className = `s-dot ${s.status}`;
+  }
+
+  function updatePaneDraft(sessionId, text) {
+    state.paneDrafts.set(sessionId, text);
+    const liveEl = document.querySelector(`[data-live-text="${sessionId}"]`);
+    if (liveEl) liveEl.textContent = text;
+    const logEl = document.querySelector(`[data-log="${sessionId}"]`);
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
   }
 
   function formatEntryHtml(entry, showTs) {
@@ -478,25 +496,27 @@
 
   function renderPaneLog(sessionId) {
     const logEl = document.querySelector(`[data-log="${sessionId}"]`);
-    if (!logEl) return;
+    const contentEl = document.querySelector(`[data-log-content="${sessionId}"]`);
+    if (!logEl || !contentEl) return;
     const entries = state.buffers.get(sessionId) || [];
     const filter = (state.paneFilters.get(sessionId) || '').toLowerCase();
     const showTs = Boolean(state.paneTimestamps.get(sessionId));
     const filtered = filter
       ? entries.filter((e) => stripAnsi(e.text).toLowerCase().includes(filter))
       : entries;
-    logEl.innerHTML = filtered.map((e) => formatEntryHtml(e, showTs)).join('');
+    contentEl.innerHTML = filtered.map((e) => formatEntryHtml(e, showTs)).join('');
     logEl.scrollTop = logEl.scrollHeight;
   }
 
   function appendEntryToPane(sessionId, entry) {
     const logEl = document.querySelector(`[data-log="${sessionId}"]`);
-    if (!logEl) return;
+    const contentEl = document.querySelector(`[data-log-content="${sessionId}"]`);
+    if (!logEl || !contentEl) return;
     const filter = (state.paneFilters.get(sessionId) || '').toLowerCase();
     if (filter && !stripAnsi(entry.text).toLowerCase().includes(filter)) return;
     const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 60;
     const showTs = Boolean(state.paneTimestamps.get(sessionId));
-    logEl.insertAdjacentHTML('beforeend', formatEntryHtml(entry, showTs));
+    contentEl.insertAdjacentHTML('beforeend', formatEntryHtml(entry, showTs));
     if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
   }
 
@@ -516,6 +536,15 @@
     filterInput?.addEventListener('input', (e) => {
       state.paneFilters.set(sessionId, e.target.value);
       renderPaneLog(sessionId);
+    });
+
+    pane.querySelector(`[data-raw="${sessionId}"]`)?.addEventListener('click', (e) => {
+      const next = !state.paneRawMode.get(sessionId);
+      state.paneRawMode.set(sessionId, next);
+      e.currentTarget.className = `btn btn-xs ${next ? 'btn-primary' : 'btn-ghost'}`;
+      if (next) updatePaneDraft(sessionId, '');
+      pane.querySelector(`[data-log="${sessionId}"]`)?.focus();
+      toast(next ? 'Raw mode ON: keystrokes sent immediately' : 'Line mode ON: press Enter to send');
     });
 
     pane.querySelector(`[data-ts="${sessionId}"]`)?.addEventListener('click', (e) => {
@@ -542,6 +571,138 @@
 
     pane.querySelector(`[data-ctrlc="${sessionId}"]`)?.addEventListener('click', () => {
       sendToSession(sessionId, '', { control: 'ctrl-c' });
+    });
+
+    // Direct interactive typing inside the center terminal box
+    const logEl = pane.querySelector(`[data-log="${sessionId}"]`);
+    logEl?.addEventListener('click', () => {
+      const sel = window.getSelection();
+      if (sel && sel.toString().length > 0) return; // allow text selection/copy
+      logEl.focus();
+    });
+
+    logEl?.addEventListener('paste', (e) => {
+      e.preventDefault();
+      const text = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+      if (!text) return;
+      const eol = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
+      if (state.paneRawMode.get(sessionId)) {
+        sendToSession(sessionId, text, { lineEnding: '' });
+        return;
+      }
+      if (/[\r\n]/.test(text)) {
+        const lines = text.replace(/\r\n/g, '\n').split('\n');
+        const currentDraft = state.paneDrafts.get(sessionId) || '';
+        lines[0] = currentDraft + lines[0];
+        const last = lines.pop();
+        for (const line of lines) {
+          sendToSession(sessionId, line, { lineEnding: eol });
+        }
+        updatePaneDraft(sessionId, last || '');
+      } else {
+        updatePaneDraft(sessionId, (state.paneDrafts.get(sessionId) || '') + text);
+      }
+    });
+
+    logEl?.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+
+      // Allow browser copy when text is selected (Cmd+C / Ctrl+C)
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
+        const sel = window.getSelection();
+        if (sel && sel.toString().length > 0) return;
+        if (e.ctrlKey) {
+          e.preventDefault();
+          updatePaneDraft(sessionId, '');
+          sendToSession(sessionId, '', { control: 'ctrl-c' });
+          return;
+        }
+      }
+
+      // Allow Cmd+V / Ctrl+V paste and Cmd+A / Cmd+R / Cmd+L browser shortcuts
+      if (e.metaKey) return;
+
+      if (e.ctrlKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        sendToSession(sessionId, '', { control: 'ctrl-d' });
+        return;
+      }
+
+      if (e.ctrlKey && e.key.toLowerCase() === 'v') return;
+
+      const isRaw = Boolean(state.paneRawMode.get(sessionId));
+      const eol = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
+
+      if (isRaw) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          sendToSession(sessionId, '', { lineEnding: eol || '\r' });
+        } else if (e.key === 'Backspace') {
+          e.preventDefault();
+          sendToSession(sessionId, '\x7f', { lineEnding: '' });
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          sendToSession(sessionId, '\t', { lineEnding: '' });
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          sendToSession(sessionId, '\x1b', { lineEnding: '' });
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          sendToSession(sessionId, '\x1b[A', { lineEnding: '' });
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          sendToSession(sessionId, '\x1b[B', { lineEnding: '' });
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          sendToSession(sessionId, '\x1b[C', { lineEnding: '' });
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          sendToSession(sessionId, '\x1b[D', { lineEnding: '' });
+        } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
+          e.preventDefault();
+          sendToSession(sessionId, e.key, { lineEnding: '' });
+        }
+        return;
+      }
+
+      // Line mode (default): live inline draft at cursor, Enter to send
+      const draft = state.paneDrafts.get(sessionId) || '';
+      const hist = state.cmdHistory.get(sessionId) || [];
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendToSession(sessionId, draft, { lineEnding: eol });
+        if (draft) {
+          if (hist[hist.length - 1] !== draft) hist.push(draft);
+          state.cmdHistory.set(sessionId, hist);
+          state.cmdHistIdx.set(sessionId, hist.length);
+        }
+        updatePaneDraft(sessionId, '');
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        if (draft.length > 0) updatePaneDraft(sessionId, draft.slice(0, -1));
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        updatePaneDraft(sessionId, '');
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        updatePaneDraft(sessionId, draft + '\t');
+      } else if (e.key === 'ArrowUp' && hist.length > 0) {
+        e.preventDefault();
+        let idx = state.cmdHistIdx.has(sessionId) ? state.cmdHistIdx.get(sessionId) : hist.length;
+        idx = Math.max(0, idx - 1);
+        state.cmdHistIdx.set(sessionId, idx);
+        updatePaneDraft(sessionId, hist[idx] || '');
+      } else if (e.key === 'ArrowDown' && hist.length > 0) {
+        e.preventDefault();
+        let idx = state.cmdHistIdx.has(sessionId) ? state.cmdHistIdx.get(sessionId) : hist.length;
+        idx = Math.min(hist.length, idx + 1);
+        state.cmdHistIdx.set(sessionId, idx);
+        updatePaneDraft(sessionId, hist[idx] || '');
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        updatePaneDraft(sessionId, draft + e.key);
+      }
     });
 
     const form = pane.querySelector(`[data-form="${sessionId}"]`);
@@ -1000,13 +1161,66 @@
       }
     });
 
+    let fbState = { currentPath: '', parentPath: null, homePath: '' };
+
+    async function loadFolderBrowser(targetPath = '') {
+      const box = $('#folder-browser');
+      box.classList.remove('hidden');
+      try {
+        const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
+        const res = await api(`/api/fs/browse${q}`);
+        fbState = res;
+        $('#fb-path').textContent = res.currentPath;
+        $('#fb-up').disabled = !res.parentPath;
+        const list = $('#fb-list');
+        if (!res.directories || res.directories.length === 0) {
+          list.innerHTML = '<div class="muted" style="padding:6px 8px;">No subdirectories here.</div>';
+        } else {
+          list.innerHTML = res.directories
+            .map(
+              (d) =>
+                `<button type="button" class="fb-item" data-dir="${escapeHtml(d.path)}"><span>📁 ${escapeHtml(d.name)}</span><span class="muted">→</span></button>`
+            )
+            .join('');
+          list.querySelectorAll('.fb-item').forEach((btn) => {
+            btn.addEventListener('click', () => loadFolderBrowser(btn.dataset.dir));
+          });
+        }
+      } catch (err) {
+        toast(err.message, true);
+      }
+    }
+
+    $('#btn-browse-folder').addEventListener('click', () => {
+      const box = $('#folder-browser');
+      if (!box.classList.contains('hidden')) {
+        box.classList.add('hidden');
+      } else {
+        loadFolderBrowser($('#proj-root').value.trim());
+      }
+    });
+
+    $('#fb-home').addEventListener('click', () => loadFolderBrowser(fbState.homePath || ''));
+    $('#fb-up').addEventListener('click', () => {
+      if (fbState.parentPath) loadFolderBrowser(fbState.parentPath);
+    });
+    $('#fb-select').addEventListener('click', () => {
+      if (!fbState.currentPath) return;
+      $('#proj-root').value = fbState.currentPath;
+      if (!$('#proj-name').value.trim()) {
+        const parts = fbState.currentPath.split(/[/\\]/).filter(Boolean);
+        $('#proj-name').value = parts[parts.length - 1] || '';
+      }
+      $('#folder-browser').classList.add('hidden');
+    });
+
     $('#form-project').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
         await api('/api/projects', {
           method: 'POST',
           body: JSON.stringify({
-            name: $('#proj-name').value.trim(),
+            name: $('#proj-name').value.trim() || undefined,
             board: $('#proj-board').value.trim(),
             rootPath: $('#proj-root').value.trim(),
             buildCmd: $('#proj-build').value.trim(),
@@ -1014,8 +1228,10 @@
             verifyPattern: $('#proj-verify').value.trim(),
           }),
         });
+        $('#form-project').reset();
+        $('#folder-browser').classList.add('hidden');
         closeModal('modal-project');
-        toast('Project created');
+        toast('Project added and activated');
       } catch (err) {
         toast(err.message, true);
       }

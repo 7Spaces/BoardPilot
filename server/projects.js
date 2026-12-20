@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
@@ -121,15 +122,17 @@ class ProjectManager {
     if (this.getById(id)) {
       throw new Error(`Project ID already exists: ${id}`);
     }
+    const resolvedRoot = path.resolve(payload.rootPath || SAMPLE_DIR);
+    const inferredName = path.basename(resolvedRoot) || 'Embedded Project';
     const now = new Date().toISOString();
     const project = {
       id,
-      name: String(payload.name || 'Untitled Embedded Project').trim(),
-      rootPath: path.resolve(payload.rootPath || SAMPLE_DIR),
-      board: String(payload.board || 'Generic MCU / Linux').trim(),
+      name: String(payload.name || inferredName).trim(),
+      rootPath: resolvedRoot,
+      board: String(payload.board || '').trim(),
       description: String(payload.description || '').trim(),
-      buildCmd: String(payload.buildCmd || 'make').trim(),
-      flashCmd: String(payload.flashCmd || 'echo "Configure flashCmd in Project Settings"').trim(),
+      buildCmd: String(payload.buildCmd || '').trim(),
+      flashCmd: String(payload.flashCmd || '').trim(),
       autoReopenSerial: payload.autoReopenSerial !== false,
       verifyPattern: String(payload.verifyPattern || '').trim(),
       connections: Array.isArray(payload.connections) ? payload.connections : [],
@@ -147,6 +150,33 @@ class ProjectManager {
     this.state.activeProjectId = project.id;
     this._save();
     return project;
+  }
+
+  browseDirectory(targetPath) {
+    const start = targetPath ? path.resolve(String(targetPath)) : os.homedir();
+    const resolved = fs.existsSync(start) && fs.statSync(start).isDirectory() ? start : os.homedir();
+    const parent = path.dirname(resolved);
+    let entries = [];
+    try {
+      entries = fs.readdirSync(resolved, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    const directories = entries
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => ({
+        name: e.name,
+        path: path.join(resolved, e.name),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 120);
+
+    return {
+      currentPath: resolved,
+      parentPath: parent !== resolved ? parent : null,
+      homePath: os.homedir(),
+      directories,
+    };
   }
 
   update(id, patch) {
