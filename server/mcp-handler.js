@@ -2,6 +2,7 @@
 
 const path = require('path');
 const { analyzeLogs } = require('./analyzer');
+const { symbolizeCrash } = require('./symbolizer');
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -93,8 +94,31 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'boardpilot_reconnect_session',
+    description: 'Reconnect a disconnected or errored Serial or Telnet session while preserving the same tab and log buffer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID to reconnect' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  {
+    name: 'boardpilot_set_baudrate',
+    description: 'Dynamically switch the baud rate of an open serial session (supports high baud rates like 921600, 1500000, 2000000, 3000000) without closing the terminal tab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target serial session ID' },
+        baudRate: { type: 'number', description: 'New baud rate (e.g. 115200, 921600, 1500000, 2000000, 3000000)' },
+      },
+      required: ['sessionId', 'baudRate'],
+    },
+  },
+  {
     name: 'boardpilot_send',
-    description: 'Send a command, raw text, hex bytes, or control key (ctrl-c, ctrl-d, break) to a session. Every AI command is tagged [AI] and streamed live to the user terminal.',
+    description: 'Send a command, raw text, hex bytes, or control key (ctrl-c, ctrl-d, break) to a session. Every AI command is tagged [AI] and streamed live to the user terminal. High-risk flash/erase commands trigger an interactive user approval dialog before executing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -109,13 +133,27 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_read',
-    description: 'Read buffered output from a Serial or Telnet session (optionally starting after a sequence cursor).',
+    description: 'Read buffered output from a Serial or Telnet session (optionally starting after a sequence cursor). Each entry includes millisecond timestamps.',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string' },
         sinceSeq: { type: 'number', description: 'Return only entries with seq > sinceSeq' },
         maxEntries: { type: 'number', description: 'Maximum entries to return (default 200)' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  {
+    name: 'boardpilot_search_saved_logs',
+    description: 'Search or read the persistent disk log file (with millisecond timestamps) for a session, allowing recovery of early boot or long stress-test logs even after scrolling past the in-memory ring buffer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        query: { type: 'string', description: 'Optional regex or substring to search inside the saved log file' },
+        tailLines: { type: 'number', description: 'When query is empty, return the last N lines (default 200)' },
+        maxMatches: { type: 'number', description: 'Maximum matching lines to return (default 100)' },
       },
       required: ['sessionId'],
     },
@@ -159,6 +197,20 @@ const MCP_TOOLS = [
         maxLines: { type: 'number', description: 'Recent entries to scan (default 500)' },
       },
       required: ['sessionId'],
+    },
+  },
+  {
+    name: 'boardpilot_symbolize_crash',
+    description: 'Decode MCU/kernel crash addresses (PC, LR, Backtrace, Oops) into exact function names and source file:line using the project ELF file and cross-toolchain addr2line. Pass the elfPath you built/flashed (or omit to auto-discover .elf/vmlinux in the project).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID to extract crash addresses from (optional if addresses or logText provided)' },
+        addresses: { type: 'array', items: { type: 'string' }, description: 'Optional explicit hex addresses to decode (e.g. ["0x400d2a1c"])' },
+        elfPath: { type: 'string', description: 'Path to the built/flashed .elf or vmlinux file (absolute or relative to project root)' },
+        addr2linePath: { type: 'string', description: 'Optional explicit path or binary name of project cross-toolchain addr2line (e.g. arm-none-eabi-addr2line, xtensa-esp32s3-elf-addr2line)' },
+        projectId: { type: 'string' },
+      },
     },
   },
   {
@@ -303,10 +355,12 @@ env = { BOARDPILOT_URL = "${serverUrl}" }
 }
 
 class McpDispatcher {
-  constructor({ eventBus, projectManager, sessionManager, builder, prompts }) {
+  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts }) {
     this.eventBus = eventBus;
+    this.settingsManager = settingsManager;
     this.projectManager = projectManager;
     this.sessionManager = sessionManager;
+    this.guard = guard;
     this.builder = builder;
     this.prompts = prompts;
     this.activity = [];
@@ -329,6 +383,30 @@ class McpDispatcher {
     this.activity.push(item);
     if (this.activity.length > 100) this.activity.shift();
     this.eventBus.emit('mcp_activity', item);
+  }
+
+  async _enforceGuard({ command, sessionId = null, channel = 'serial' }) {
+    if (!this.guard || !command) return { allowed: true };
+    const check = this.guard.inspect(command);
+    if (!check.dangerous) return { allowed: true };
+    const decision = await this.guard.requestApproval({
+      sessionId,
+      channel,
+      command: check.command,
+      reason: check.reason,
+      ruleId: check.ruleId,
+    });
+    if (decision.approved) return { allowed: true, approvedByUser: true };
+    return {
+      allowed: false,
+      blockedByGuard: true,
+      status: decision.record.status,
+      ruleId: check.ruleId,
+      reason: check.reason,
+      command: check.command,
+      note: decision.record.note || '',
+      message: `Dangerous command blocked by BoardPilot Safety Guard (${decision.record.status}): ${check.reason}`,
+    };
   }
 
   async callTool(name, args = {}) {
@@ -375,7 +453,24 @@ class McpDispatcher {
           result = { ok: true, resumedSessions: ids };
           break;
         }
-        case 'boardpilot_send':
+        case 'boardpilot_reconnect_session':
+          result = this.sessionManager.reconnect(args.sessionId);
+          break;
+        case 'boardpilot_set_baudrate':
+          result = this.sessionManager.setBaudRate(args.sessionId, args.baudRate);
+          break;
+        case 'boardpilot_send': {
+          if (!args.hex && !args.control && args.data) {
+            const gate = await this._enforceGuard({
+              command: args.data,
+              sessionId: args.sessionId,
+              channel: 'serial',
+            });
+            if (!gate.allowed) {
+              result = { ok: false, ...gate };
+              break;
+            }
+          }
           result = this.sessionManager.send(args.sessionId, args.data || '', {
             source: 'ai',
             lineEnding: args.lineEnding !== undefined ? args.lineEnding : '\r\n',
@@ -383,10 +478,18 @@ class McpDispatcher {
             control: args.control,
           });
           break;
+        }
         case 'boardpilot_read':
           result = this.sessionManager.read(args.sessionId, {
             sinceSeq: args.sinceSeq,
             maxEntries: args.maxEntries,
+          });
+          break;
+        case 'boardpilot_search_saved_logs':
+          result = this.sessionManager.searchSavedLog(args.sessionId, {
+            query: args.query || '',
+            tailLines: args.tailLines,
+            maxMatches: args.maxMatches,
           });
           break;
         case 'boardpilot_wait_for':
@@ -406,6 +509,22 @@ class McpDispatcher {
           result = analyzeLogs(read.entries, { maxLines: args.maxLines || 500 });
           break;
         }
+        case 'boardpilot_symbolize_crash': {
+          const proj = args.projectId ? this.projectManager.getById(args.projectId) : this.projectManager.getActive();
+          let logText = '';
+          if (args.sessionId) {
+            const read = this.sessionManager.read(args.sessionId, { maxEntries: 500 });
+            logText = read.text || '';
+          }
+          result = symbolizeCrash({
+            logText,
+            addresses: args.addresses,
+            elfPath: args.elfPath || '',
+            addr2linePath: args.addr2linePath || '',
+            projectRoot: proj ? proj.rootPath : '',
+          });
+          break;
+        }
         case 'boardpilot_list_files':
           result = { files: this.projectManager.listFiles(args.projectId) };
           break;
@@ -416,7 +535,16 @@ class McpDispatcher {
           result = this.projectManager.writeFile(args.path, args.content, args.projectId);
           this.eventBus.emit('file_changed', { path: args.path, source: 'ai' });
           break;
-        case 'boardpilot_run_command':
+        case 'boardpilot_run_command': {
+          const gate = await this._enforceGuard({
+            command: args.cmd,
+            sessionId: null,
+            channel: 'shell',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
           result = await this.builder.runShell({
             cmd: args.cmd,
             projectId: args.projectId,
@@ -424,6 +552,7 @@ class McpDispatcher {
             kind: args.releaseSerial ? 'flash' : 'exec',
           });
           break;
+        }
         case 'boardpilot_update_project': {
           const targetId = args.projectId || this.projectManager.getActive()?.id;
           const patch = {};

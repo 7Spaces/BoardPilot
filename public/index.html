@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/vendor/xterm/css/xterm.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -19,12 +20,12 @@
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">BP</span>
           <span class="brand-name">BoardPilot</span>
-          <span class="brand-ver">v0.1</span>
+          <span class="brand-ver">v0.2</span>
         </div>
         <div class="divider-v"></div>
         <label class="sr-only" for="project-select">Project</label>
         <select id="project-select" class="select-compact" title="Active Embedded Project"></select>
-        <button id="btn-new-project" class="btn btn-ghost" title="Create or configure project">+ Project</button>
+        <button id="btn-new-project" class="btn btn-ghost" title="Add local embedded project">+ Project</button>
       </div>
 
       <div class="topbar-center">
@@ -39,6 +40,7 @@
         <button id="btn-quick-build" class="btn btn-secondary">Build</button>
         <button id="btn-quick-flash" class="btn btn-secondary">Flash</button>
         <button id="btn-quick-verify" class="btn btn-primary">Build + Flash + Verify</button>
+        <button id="btn-settings" class="btn btn-ghost" title="Log & Safety Guard Settings">Settings</button>
         <div id="ws-indicator" class="conn-pill" title="WebSocket status">
           <span class="dot"></span>
           <span id="ws-label">Connecting</span>
@@ -47,7 +49,10 @@
       </div>
     </header>
 
-    <!-- Global Pending AI Prompt Alert Bar -->
+    <!-- Global Dangerous Command Guard Banner (Red) -->
+    <div id="global-guard-banner" class="global-alert guard-alert hidden" role="alert"></div>
+
+    <!-- Global Pending AI Prompt Alert Bar (Amber) -->
     <div id="global-prompt-banner" class="global-alert hidden" role="alert"></div>
 
     <!-- Main 3-Column Workbench -->
@@ -81,6 +86,8 @@
             <div id="meta-board" class="meta-value">—</div>
             <div class="meta-label" style="margin-top:8px;">Workspace Path</div>
             <div id="meta-path" class="meta-value mono">—</div>
+            <div class="meta-label" style="margin-top:8px;">Log Save Dir</div>
+            <div id="meta-logdir" class="meta-value mono">—</div>
           </div>
         </section>
       </aside>
@@ -98,7 +105,7 @@
           <button class="itab" data-tab="build">Build</button>
           <button class="itab" data-tab="diag">Diag</button>
           <button class="itab" data-tab="files">Files</button>
-          <button class="itab" data-tab="prompts">Prompts</button>
+          <button class="itab" data-tab="prompts">Alerts</button>
         </div>
 
         <!-- Tab: AI / MCP -->
@@ -106,7 +113,7 @@
           <div class="panel-block">
             <div class="block-title">MCP Integration (Codex &amp; Antigravity)</div>
             <p class="muted">
-              Connect Codex CLI or Antigravity to BoardPilot so AI can read/send serial &amp; Telnet logs, flash firmware, edit source files, and alert you when manual hardware steps are required. Every AI action streams live in your terminal.
+              Connect Codex CLI or Antigravity to BoardPilot so AI can read/send serial &amp; Telnet logs, enter U-Boot in &lt;10ms, symbolize crashes, flash safely, and ask approval before dangerous flash erase commands.
             </p>
             <div class="kv-row">
               <span class="kv-key">HTTP MCP</span>
@@ -163,7 +170,7 @@
           </div>
         </div>
 
-        <!-- Tab: Diagnostics -->
+        <!-- Tab: Diagnostics & Crash Symbolizer -->
         <div id="panel-diag" class="ipanel">
           <div class="panel-block">
             <div class="block-head">
@@ -175,6 +182,17 @@
             </div>
           </div>
           <div id="diag-findings" class="findings-list"></div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">Crash Backtrace Symbolizer (addr2line)</span>
+              <button id="btn-symbolize" class="btn btn-xs btn-secondary">Decode Crash</button>
+            </div>
+            <p class="muted">Auto-uses project .elf / vmlinux &amp; cross-toolchain addr2line (or specify overrides below).</p>
+            <input id="sym-elf-path" type="text" placeholder="Optional .elf / vmlinux path (auto-detected)" />
+            <input id="sym-tool-path" type="text" placeholder="Optional addr2line binary (e.g. arm-none-eabi-addr2line)" />
+            <div id="sym-results" class="findings-list"></div>
+          </div>
         </div>
 
         <!-- Tab: Project Files / Code Editor -->
@@ -195,12 +213,13 @@
           </div>
         </div>
 
-        <!-- Tab: User Prompts History -->
+        <!-- Tab: User Prompts & Guard History -->
         <div id="panel-prompts" class="ipanel">
           <div class="panel-block">
-            <div class="block-title">AI ↔ User Handoff History</div>
-            <p class="muted">When AI needs physical hardware intervention (e.g. hold BOOT + RST, toggle jumper, enter password), alerts appear here and in the terminal header.</p>
+            <div class="block-title">Safety Guard &amp; AI Handoff History</div>
+            <p class="muted">Dangerous flash/erase command approvals and AI-to-User hardware action alerts appear here.</p>
           </div>
+          <div id="guard-history-list" class="activity-list"></div>
           <div id="prompts-history-list" class="activity-list"></div>
         </div>
       </aside>
@@ -242,8 +261,18 @@
               <option value="230400">230400</option>
               <option value="460800">460800</option>
               <option value="921600">921600</option>
+              <option value="1000000">1000000</option>
+              <option value="1500000">1500000</option>
+              <option value="2000000">2000000</option>
+              <option value="3000000">3000000</option>
             </select>
           </label>
+          <label class="field">
+            <span>Custom Baud</span>
+            <input id="serial-baud-custom" type="number" placeholder="optional" />
+          </label>
+        </div>
+        <div class="field-row">
           <label class="field">
             <span>Data Bits</span>
             <select id="serial-databits">
@@ -375,7 +404,75 @@
     </div>
   </div>
 
+  <!-- Modal: Log & Safety Guard Settings -->
+  <div id="modal-settings" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-settings-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="modal-settings-title">Log &amp; Safety Guard Settings</h3>
+        <button class="btn-close" data-close="modal-settings">&times;</button>
+      </div>
+      <form id="form-settings" class="modal-body">
+        <label class="field">
+          <span>Log Save Directory (auto-saved with ms timestamps)</span>
+          <div class="input-with-btn">
+            <input id="set-logdir" type="text" required />
+            <button id="btn-browse-logdir" type="button" class="btn btn-sm btn-secondary">Browse…</button>
+          </div>
+        </label>
+
+        <div id="logdir-browser" class="folder-browser hidden">
+          <div class="fb-bar">
+            <button id="lb-home" type="button" class="btn btn-xs btn-ghost">Home</button>
+            <button id="lb-up" type="button" class="btn btn-xs btn-ghost">.. Up</button>
+            <span id="lb-path" class="fb-path mono"></span>
+            <button id="lb-select" type="button" class="btn btn-xs btn-primary">Use This Folder</button>
+          </div>
+          <div id="lb-list" class="fb-list"></div>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Max In-Memory Scrollback Lines</span>
+            <select id="set-maxlines">
+              <option value="2000">2,000 lines</option>
+              <option value="10000">10,000 lines</option>
+              <option value="50000">50,000 lines</option>
+              <option value="100000">100,000 lines</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="checkbox-field">
+          <input id="set-autosave" type="checkbox" />
+          <span>Auto-save every session log continuously to disk (YYYY-MM-DD HH:mm:ss.SSS)</span>
+        </label>
+
+        <label class="checkbox-field">
+          <input id="set-showts" type="checkbox" />
+          <span>Show millisecond timestamps (HH:mm:ss.SSS) in terminal by default</span>
+        </label>
+
+        <label class="checkbox-field">
+          <input id="set-guard" type="checkbox" />
+          <span>Enable High-Risk Command Guard (require approval for sf erase, nand scrub, dd, mkfs, rm -rf)</span>
+        </label>
+
+        <label class="field">
+          <span>Custom Guard Keywords / Regex (one per line, optional)</span>
+          <textarea id="set-guard-patterns" rows="3" placeholder="e.g.&#10;flash_write_boot&#10;setenv ethaddr"></textarea>
+        </label>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-settings">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
+  <script src="/vendor/xterm/lib/xterm.js"></script>
+  <script src="/vendor/xterm-fit/lib/addon-fit.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

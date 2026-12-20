@@ -47,8 +47,14 @@ Whenever a physical or interactive user step is needed — such as holding `BOOT
 
 ## Closed-Loop Checklist
 
-1. **Observe**: Read recent logs (`boardpilot_read`) and run `boardpilot_analyze_logs` to catch HardFaults, Guru Meditation panics, watchdogs, I2C/SPI/CRC errors, or baud mismatches.
-2. **Understand**: Inspect the project's actual source and build system to find root cause and the exact board-specific build/flash/TFTP commands.
-3. **Patch**: Edit the firmware source cleanly.
-4. **Build & Flash safely**: Build, then use either Host-side Flasher (`boardpilot_pause_serial` -> flash -> `boardpilot_resume_serial`) or U-Boot + TFTP (`boardpilot_enter_uboot` -> `tftp` + flash commands -> `reset`).
+1. **Observe & Recover Logs**:
+   - Read recent logs (`boardpilot_read`, millisecond timestamps included) and run `boardpilot_analyze_logs`.
+   - For long runs or early boot messages scrolled past memory, search the persistent disk log with `boardpilot_search_saved_logs`.
+   - If the serial port is disconnected, call `boardpilot_reconnect_session`; if baud rate is garbled, switch it live via `boardpilot_set_baudrate` (up to 3,000,000 baud).
+2. **Symbolize Crashes Using the Project's Own ELF & Toolchain**:
+   - Whenever a HardFault, Guru Meditation, or Kernel Oops prints `PC` / `LR` / `Backtrace` hex addresses, call `boardpilot_symbolize_crash` passing the exact `elfPath` you built/flashed (and `addr2linePath` from the project's cross-toolchain if not on default `PATH`) to jump straight to `function @ file:line`.
+3. **Understand & Patch**: Inspect the project's actual source and build system to find root cause and the exact board-specific build/flash/TFTP commands, then edit the firmware source cleanly.
+4. **Build & Flash Safely**:
+   - Build, then use either Host-side Flasher (`boardpilot_pause_serial` -> flash -> `boardpilot_resume_serial`) or U-Boot + TFTP (`boardpilot_enter_uboot` -> `tftp` + flash commands -> `reset`).
+   - High-risk commands (`sf erase`, `nand scrub`, `dd`, `mkfs`, `rm -rf`) are guarded by BoardPilot and will pause for user approval in the red top banner — wait for the user's decision and respect rejections.
 5. **Verify**: Wait for expected startup/test output (`boardpilot_wait_for`) and re-run `boardpilot_analyze_logs` to confirm zero regressions.

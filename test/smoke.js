@@ -137,6 +137,46 @@ async function main() {
     assert.strictEqual(ubootRes.triggered, true);
     console.log(`[PASS] boardpilot_enter_uboot intercepted autoboot -> "${ubootRes.promptMatch}"`);
 
+    // Test v0.2: dynamic high baud rate switch + disconnect/reconnect + ms saved disk log search
+    const baudRes = await mcpCall('boardpilot_set_baudrate', { sessionId: 'demo-uart0', baudRate: 1500000 });
+    assert.strictEqual(baudRes.config.baudRate, 1500000);
+    await new Promise((r) => setTimeout(r, 350));
+    await mcpCall('boardpilot_send', { sessionId: 'demo-uart0', data: 'disconnect' });
+    await new Promise((r) => setTimeout(r, 150));
+    const afterDisc = (await mcpCall('boardpilot_list_sessions')).sessions.find((s) => s.id === 'demo-uart0');
+    assert.strictEqual(afterDisc.status, 'disconnected');
+    const recRes = await mcpCall('boardpilot_reconnect_session', { sessionId: 'demo-uart0' });
+    assert.strictEqual(recRes.status, 'connected');
+    await new Promise((r) => setTimeout(r, 350));
+    const savedLog = await mcpCall('boardpilot_search_saved_logs', { sessionId: 'demo-uart0', query: 'SYSTEM_READY' });
+    assert.strictEqual(savedLog.exists, true);
+    assert.ok(savedLog.matches.length > 0 && /\d{2}:\d{2}:\d{2}\.\d{3}/.test(savedLog.matches[0].text), 'Expected ms timestamp in saved disk log');
+    console.log(`[PASS] High baud (1500000), disconnect/reconnect & ms disk log search OK`);
+
+    // Test v0.2: High-Risk Command Guard blocks "sf erase" until user rejects/approves
+    const guardPromise = mcpCall('boardpilot_send', {
+      sessionId: 'demo-uart0',
+      data: 'sf erase 0x0 0x100000',
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const approvals = (await req('/api/guard/approvals')).approvals.filter((a) => a.status === 'pending');
+    assert.ok(approvals.length > 0, 'Expected pending safety guard approval for sf erase');
+    await req(`/api/guard/approvals/${approvals[0].id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ approved: false, note: 'Do not erase bootloader' }),
+    });
+    const guardOutcome = await guardPromise;
+    assert.strictEqual(guardOutcome.blockedByGuard, true);
+    assert.strictEqual(guardOutcome.status, 'rejected');
+    console.log('[PASS] High-risk command guard intercepted & blocked "sf erase"');
+
+    // Test v0.2: Crash address extraction / symbolizer
+    await mcpCall('boardpilot_send', { sessionId: 'demo-uart0', data: 'crash' });
+    await new Promise((r) => setTimeout(r, 200));
+    const symRes = await mcpCall('boardpilot_symbolize_crash', { sessionId: 'demo-uart0' });
+    assert.ok(symRes.addresses.includes('0x400d2a1c'), `Expected extracted crash address 0x400d2a1c, got ${JSON.stringify(symRes)}`);
+    console.log(`[PASS] Crash symbolizer extracted addresses: ${symRes.addresses.join(', ')}`);
+
     // Test AI -> User action prompt roundtrip
     const promptRecord = await mcpCall('boardpilot_request_user_action', {
       sessionId: 'demo-uart0',

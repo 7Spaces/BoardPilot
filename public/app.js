@@ -1,9 +1,19 @@
 'use strict';
 
 (() => {
+  const BAUD_OPTIONS = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1000000, 1500000, 2000000, 3000000];
+
   const state = {
     projects: [],
     activeProjectId: null,
+    settings: {
+      logDir: '',
+      autoSaveLogs: true,
+      maxBufferLines: 10000,
+      showTimestamps: true,
+      guardEnabled: true,
+      customGuardPatterns: [],
+    },
     sessions: new Map(), // id -> session object
     buffers: new Map(), // id -> array of entries
     cmdHistory: new Map(), // id -> string[]
@@ -12,9 +22,11 @@
     paneTimestamps: new Map(), // id -> boolean
     paneDrafts: new Map(), // id -> string
     paneRawMode: new Map(), // id -> boolean
+    xtermMap: new Map(), // id -> { term, fitAddon, resizeObs, atLineStart }
     activeSessionId: null,
     layout: 'tabs', // 'tabs' | 'split' | 'grid'
     prompts: [],
+    guardApprovals: [],
     jobs: [],
     mcpActivity: [],
     mcpInfo: null,
@@ -31,23 +43,23 @@
     el.style.borderColor = isErr ? 'var(--err-color)' : 'var(--accent)';
     el.classList.remove('hidden');
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.add('hidden'), 2600);
+    toast._t = setTimeout(() => el.classList.add('hidden'), 2800);
   }
 
-  function playAlertTone() {
+  function playAlertTone(urgent = false) {
     try {
       const ctx = new (window.AudioContext || window.webkitAudioContext)();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(660, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
-      gain.gain.setValueAtTime(0.08, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.type = urgent ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(urgent ? 520 : 660, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(urgent ? 780 : 880, ctx.currentTime + 0.16);
+      gain.gain.setValueAtTime(0.09, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start();
-      osc.stop(ctx.currentTime + 0.26);
+      osc.stop(ctx.currentTime + 0.3);
     } catch {
       // autoplay blocked or unavailable
     }
@@ -76,20 +88,35 @@
     return String(str).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
   }
 
-  function formatTime(ts) {
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function pad3(n) {
+    return String(n).padStart(3, '0');
+  }
+
+  function formatTimeMs(ts, fallback) {
+    if (fallback) return fallback;
     if (!ts) return '';
     const d = new Date(ts);
-    return d.toTimeString().slice(0, 8);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
   }
 
   function formatBytes(n) {
     if (!n) return '0 B';
     if (n < 1024) return `${n} B`;
-    return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   }
 
   function getActiveProject() {
     return state.projects.find((p) => p.id === state.activeProjectId) || state.projects[0] || null;
+  }
+
+  function isShowTs(sessionId) {
+    if (state.paneTimestamps.has(sessionId)) return Boolean(state.paneTimestamps.get(sessionId));
+    return Boolean(state.settings.showTimestamps);
   }
 
   // ===== WebSocket =====
@@ -124,7 +151,9 @@
     if (type === 'snapshot') {
       state.projects = payload.projects.projects || [];
       state.activeProjectId = payload.projects.activeProjectId;
+      if (payload.settings) state.settings = { ...state.settings, ...payload.settings };
       state.prompts = payload.prompts || [];
+      state.guardApprovals = payload.guardApprovals || [];
       state.jobs = payload.jobs || [];
       state.mcpActivity = payload.mcpActivity || [];
 
@@ -137,8 +166,10 @@
         state.activeSessionId = Array.from(state.sessions.keys())[0];
       }
 
+      renderSettingsMeta();
       renderProjects();
       renderSessions();
+      renderGuardApprovals();
       renderPrompts();
       renderMcpActivity();
       renderJobHistory();
@@ -146,7 +177,7 @@
 
       // Hydrate existing buffers
       for (const s of state.sessions.values()) {
-        api(`/api/sessions/${s.id}/read?maxEntries=400`)
+        api(`/api/sessions/${s.id}/read?maxEntries=${Math.min(state.settings.maxBufferLines || 2000, 2000)}`)
           .then((res) => {
             state.buffers.set(s.id, res.entries || []);
             renderPaneLog(s.id);
@@ -159,8 +190,18 @@
       return;
     }
 
+    if (type === 'settings_updated') {
+      state.settings = { ...state.settings, ...payload };
+      renderSettingsMeta();
+      for (const id of state.xtermMap.keys()) {
+        renderPaneLog(id);
+      }
+      return;
+    }
+
     if (type === 'session_updated') {
-      const existed = state.sessions.has(payload.id);
+      const prev = state.sessions.get(payload.id);
+      const existed = Boolean(prev);
       state.sessions.set(payload.id, payload);
       if (!state.buffers.has(payload.id)) state.buffers.set(payload.id, []);
       if (!state.activeSessionId) state.activeSessionId = payload.id;
@@ -174,6 +215,7 @@
     }
 
     if (type === 'session_closed') {
+      disposeXterm(payload.sessionId);
       state.sessions.delete(payload.sessionId);
       state.buffers.delete(payload.sessionId);
       if (state.activeSessionId === payload.sessionId) {
@@ -195,7 +237,8 @@
       if (!state.buffers.has(sessionId)) state.buffers.set(sessionId, []);
       const buf = state.buffers.get(sessionId);
       buf.push(entry);
-      if (buf.length > 1500) buf.splice(0, buf.length - 1500);
+      const limit = state.settings.maxBufferLines || 10000;
+      if (buf.length > limit) buf.splice(0, buf.length - limit);
       appendEntryToPane(sessionId, entry);
       const s = state.sessions.get(sessionId);
       if (s) {
@@ -247,10 +290,26 @@
       return;
     }
 
+    if (type === 'guard_approval') {
+      state.guardApprovals.unshift(payload);
+      renderGuardApprovals();
+      playAlertTone(true);
+      toast(`GUARD BLOCKED: ${payload.command}`, true);
+      return;
+    }
+
+    if (type === 'guard_approval_updated') {
+      const idx = state.guardApprovals.findIndex((a) => a.id === payload.id);
+      if (idx >= 0) state.guardApprovals[idx] = payload;
+      else state.guardApprovals.unshift(payload);
+      renderGuardApprovals();
+      return;
+    }
+
     if (type === 'user_prompt') {
       state.prompts.unshift(payload);
       renderPrompts();
-      playAlertTone();
+      playAlertTone(false);
       toast(`AI needs your action: ${payload.title}`);
       return;
     }
@@ -267,6 +326,15 @@
       state.mcpActivity.unshift(payload);
       if (state.mcpActivity.length > 40) state.mcpActivity.pop();
       renderMcpActivity();
+    }
+  }
+
+  function renderSettingsMeta() {
+    const el = $('#meta-logdir');
+    if (el) {
+      el.textContent = state.settings.autoSaveLogs
+        ? `${state.settings.logDir} (${state.settings.maxBufferLines} lines)`
+        : 'Disk auto-save OFF';
     }
   }
 
@@ -370,6 +438,285 @@
     });
   }
 
+  // ===== xterm.js Lifecycle =====
+  function disposeXterm(sessionId) {
+    const inst = state.xtermMap.get(sessionId);
+    if (!inst) return;
+    try {
+      inst.resizeObs?.disconnect();
+      inst.term?.dispose();
+    } catch {
+      // ignore
+    }
+    state.xtermMap.delete(sessionId);
+  }
+
+  function disposeAllXterms() {
+    for (const id of Array.from(state.xtermMap.keys())) {
+      disposeXterm(id);
+    }
+  }
+
+  function formatEntryForXterm(entry, showTs, inst) {
+    const tsPrefix = showTs ? `\x1b[90m[${formatTimeMs(entry.ts, entry.tsStr)}]\x1b[0m ` : '';
+    let raw = String(entry.text || '');
+
+    // Normalize bare LF to CRLF for xterm.js while keeping lone CR for progress bar overwrite
+    raw = raw.replace(/\r?\n/g, '\r\n');
+
+    if (entry.source === 'ai') {
+      const prefix = inst.atLineStart ? tsPrefix : '\r\n' + tsPrefix;
+      const out = `${prefix}\x1b[44;97m AI \x1b[0m \x1b[96m${raw}\x1b[0m`;
+      inst.atLineStart = raw.endsWith('\n');
+      return out;
+    }
+
+    if (entry.source === 'user') {
+      const prefix = inst.atLineStart ? tsPrefix : '';
+      const out = `${prefix}\x1b[32m${raw}\x1b[0m`;
+      inst.atLineStart = raw.endsWith('\n');
+      return out;
+    }
+
+    if (entry.source === 'system') {
+      const prefix = inst.atLineStart ? tsPrefix : '\r\n' + tsPrefix;
+      const isErr = /(ERR|BLOCKED|REJECTED)/i.test(raw);
+      const color = isErr ? '\x1b[91m' : '\x1b[90m';
+      const out = `${prefix}${color}${raw}\x1b[0m`;
+      inst.atLineStart = raw.endsWith('\n');
+      return out;
+    }
+
+    // Device stream: preserve native ANSI colors, highlight plain error/warn lines, inject ms timestamp at line starts
+    const hasAnsi = /\x1b\[/.test(raw);
+    let colorOpen = '';
+    let colorClose = '';
+    if (!hasAnsi) {
+      if (/(ERROR|CRITICAL|Guru Meditation|HardFault|Kernel panic|FAIL|NACK|TIMEOUT)/i.test(raw)) {
+        colorOpen = '\x1b[91m';
+        colorClose = '\x1b[0m';
+      } else if (/(\[WARN\]|WARNING)/i.test(raw)) {
+        colorOpen = '\x1b[93m';
+        colorClose = '\x1b[0m';
+      }
+    }
+
+    if (!showTs) {
+      inst.atLineStart = raw.endsWith('\n');
+      return `${colorOpen}${raw}${colorClose}`;
+    }
+
+    const parts = raw.split('\r\n');
+    let out = '';
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i];
+      const isLast = i === parts.length - 1;
+      if (seg.length > 0) {
+        if (inst.atLineStart) {
+          out += tsPrefix;
+          inst.atLineStart = false;
+        }
+        out += `${colorOpen}${seg}${colorClose}`;
+      }
+      if (!isLast) {
+        out += '\r\n';
+        inst.atLineStart = true;
+      }
+    }
+    return out;
+  }
+
+  function mountXterm(sessionId, container) {
+    disposeXterm(sessionId);
+    const TerminalCtor = window.Terminal;
+    const FitAddonCtor = window.FitAddon?.FitAddon || window.FitAddon;
+    if (!TerminalCtor) {
+      container.innerHTML = '<div class="muted" style="padding:12px;">xterm.js failed to load.</div>';
+      return null;
+    }
+
+    const term = new TerminalCtor({
+      cursorBlink: true,
+      cursorStyle: 'block',
+      fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+      fontSize: 12,
+      lineHeight: 1.38,
+      scrollback: Math.max(2000, Math.min(state.settings.maxBufferLines || 10000, 100000)),
+      convertEol: false,
+      theme: {
+        background: '#0a0d12',
+        foreground: '#e6ebf2',
+        cursor: '#2ea8a0',
+        cursorAccent: '#0a0d12',
+        selectionBackground: 'rgba(46, 168, 160, 0.3)',
+        black: '#171c25',
+        red: '#f26d6d',
+        green: '#34d399',
+        yellow: '#f5b942',
+        blue: '#4aa3f0',
+        magenta: '#d18ce0',
+        cyan: '#2ea8a0',
+        white: '#e6ebf2',
+        brightBlack: '#647084',
+      },
+    });
+
+    const fitAddon = FitAddonCtor ? new FitAddonCtor() : null;
+    if (fitAddon) term.loadAddon(fitAddon);
+    term.open(container);
+    try {
+      fitAddon?.fit();
+    } catch {
+      // ignore initial fit race
+    }
+
+    const resizeObs = new ResizeObserver(() => {
+      try {
+        fitAddon?.fit();
+      } catch {
+        // ignore
+      }
+    });
+    resizeObs.observe(container);
+
+    const inst = { term, fitAddon, resizeObs, atLineStart: true };
+    state.xtermMap.set(sessionId, inst);
+
+    // Copy on Cmd+C / Ctrl+C when selection exists; otherwise let Ctrl+C go to device
+    term.attachCustomKeyEventHandler((ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
+        navigator.clipboard?.writeText(term.getSelection());
+        return false;
+      }
+      if (ev.metaKey && ev.key.toLowerCase() === 'v') {
+        return true;
+      }
+      return true;
+    });
+
+    // Direct interactive input inside the center xterm.js box
+    term.onData((data) => {
+      const s = state.sessions.get(sessionId);
+      const pane = document.querySelector(`[data-pane-id="${sessionId}"]`);
+      const eol = pane?.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
+
+      // Press Enter to Reconnect when disconnected or errored!
+      if (s && (s.status === 'disconnected' || s.status === 'error')) {
+        if (data === '\r' || data === '\n') {
+          reconnectSession(sessionId);
+        }
+        return;
+      }
+
+      const isRaw = Boolean(state.paneRawMode.get(sessionId));
+      if (isRaw) {
+        if (data === '\x03') {
+          sendToSession(sessionId, '', { control: 'ctrl-c' });
+        } else if (data === '\x04') {
+          sendToSession(sessionId, '', { control: 'ctrl-d' });
+        } else if (data === '\r') {
+          sendToSession(sessionId, '', { lineEnding: eol || '\r' });
+        } else {
+          sendToSession(sessionId, data, { lineEnding: '' });
+        }
+        return;
+      }
+
+      // Line mode (default): local editable line + Enter to send + Up/Down history
+      let draft = state.paneDrafts.get(sessionId) || '';
+      const hist = state.cmdHistory.get(sessionId) || [];
+
+      if (data === '\x03') {
+        if (draft.length > 0) {
+          term.write('\b \b'.repeat(draft.length));
+          state.paneDrafts.set(sessionId, '');
+        }
+        sendToSession(sessionId, '', { control: 'ctrl-c' });
+        return;
+      }
+
+      if (data === '\x04') {
+        sendToSession(sessionId, '', { control: 'ctrl-d' });
+        return;
+      }
+
+      if (data === '\r' || data === '\n') {
+        // Erase local draft preview because server echo will render cleanly with USER color
+        if (draft.length > 0) {
+          term.write('\b \b'.repeat(draft.length));
+        }
+        sendToSession(sessionId, draft, { lineEnding: eol });
+        if (draft) {
+          if (hist[hist.length - 1] !== draft) hist.push(draft);
+          state.cmdHistory.set(sessionId, hist);
+          state.cmdHistIdx.set(sessionId, hist.length);
+        }
+        state.paneDrafts.set(sessionId, '');
+        return;
+      }
+
+      if (data === '\x7f' || data === '\b') {
+        if (draft.length > 0) {
+          draft = draft.slice(0, -1);
+          state.paneDrafts.set(sessionId, draft);
+          term.write('\b \b');
+        }
+        return;
+      }
+
+      if (data === '\x1b[A') {
+        // ArrowUp history
+        if (hist.length > 0) {
+          let idx = state.cmdHistIdx.has(sessionId) ? state.cmdHistIdx.get(sessionId) : hist.length;
+          idx = Math.max(0, idx - 1);
+          state.cmdHistIdx.set(sessionId, idx);
+          const next = hist[idx] || '';
+          if (draft.length > 0) term.write('\b \b'.repeat(draft.length));
+          state.paneDrafts.set(sessionId, next);
+          term.write(`\x1b[32m${next}\x1b[0m`);
+        }
+        return;
+      }
+
+      if (data === '\x1b[B') {
+        // ArrowDown history
+        if (hist.length > 0) {
+          let idx = state.cmdHistIdx.has(sessionId) ? state.cmdHistIdx.get(sessionId) : hist.length;
+          idx = Math.min(hist.length, idx + 1);
+          state.cmdHistIdx.set(sessionId, idx);
+          const next = hist[idx] || '';
+          if (draft.length > 0) term.write('\b \b'.repeat(draft.length));
+          state.paneDrafts.set(sessionId, next);
+          if (next) term.write(`\x1b[32m${next}\x1b[0m`);
+        }
+        return;
+      }
+
+      // Multi-line paste
+      if (/[\r\n]/.test(data)) {
+        if (draft.length > 0) term.write('\b \b'.repeat(draft.length));
+        const lines = data.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+        lines[0] = draft + lines[0];
+        const last = lines.pop() || '';
+        for (const line of lines) {
+          sendToSession(sessionId, line, { lineEnding: eol });
+        }
+        state.paneDrafts.set(sessionId, last);
+        if (last) term.write(`\x1b[32m${last}\x1b[0m`);
+        return;
+      }
+
+      // Printable text
+      if (!data.startsWith('\x1b')) {
+        draft += data;
+        state.paneDrafts.set(sessionId, draft);
+        term.write(`\x1b[32m${data}\x1b[0m`);
+      }
+    });
+
+    return inst;
+  }
+
   // ===== Rendering: Multi-Terminal Workspace =====
   function getVisibleSessions() {
     const all = Array.from(state.sessions.values());
@@ -385,6 +732,7 @@
   }
 
   function renderWorkspace() {
+    disposeAllXterms();
     const ws = $('#terminal-workspace');
     ws.className = `terminal-workspace layout-${state.layout}`;
     const visible = getVisibleSessions();
@@ -407,20 +755,28 @@
 
     ws.innerHTML = visible.map((s) => buildPaneHtml(s)).join('');
     visible.forEach((s) => {
+      const host = ws.querySelector(`[data-xterm="${s.id}"]`);
+      if (host) mountXterm(s.id, host);
       bindPaneEvents(s.id);
       renderPaneLog(s.id);
     });
   }
 
+  function buildBaudSelectHtml(s) {
+    const cur = Number(s.config.baudRate || 115200);
+    const list = BAUD_OPTIONS.includes(cur) ? BAUD_OPTIONS : [...BAUD_OPTIONS, cur].sort((a, b) => a - b);
+    return `<select class="pane-baud-select" data-pane-baud="${escapeHtml(s.id)}" title="Switch baud rate on the fly">
+      ${list.map((b) => `<option value="${b}" ${b === cur ? 'selected' : ''}>${b}</option>`).join('')}
+    </select>`;
+  }
+
   function buildPaneHtml(s) {
     const isSerial = s.type.includes('serial');
-    const endpoint = isSerial
-      ? `${s.config.port} @ ${s.config.baudRate}`
-      : `${s.config.host}:${s.config.port}`;
-    const showTs = Boolean(state.paneTimestamps.get(s.id));
+    const endpoint = isSerial ? s.config.port : `${s.config.host}:${s.config.port}`;
+    const showTs = isShowTs(s.id);
     const isRaw = Boolean(state.paneRawMode.get(s.id));
     const filterVal = state.paneFilters.get(s.id) || '';
-    const draftVal = state.paneDrafts.get(s.id) || '';
+    const isDown = s.status === 'disconnected' || s.status === 'error';
 
     return `
       <section class="term-pane ${s.id === state.activeSessionId ? 'focused' : ''}" data-pane-id="${escapeHtml(s.id)}">
@@ -430,18 +786,18 @@
             <span class="type-badge ${isSerial ? 'serial' : 'telnet'}">${isSerial ? 'SERIAL' : 'TELNET'}</span>
             <span class="term-name">${escapeHtml(s.name)}</span>
             <span class="term-endpoint">${escapeHtml(endpoint)}</span>
+            ${isSerial ? buildBaudSelectHtml(s) : ''}
           </div>
           <div class="term-tools">
+            <button class="btn btn-xs btn-warn ${isDown ? '' : 'hidden'}" data-reconnect="${escapeHtml(s.id)}" title="Reconnect (or press Enter in terminal)">Reconnect</button>
             <input class="term-search" data-filter="${escapeHtml(s.id)}" type="text" placeholder="Filter..." value="${escapeHtml(filterVal)}" />
-            <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="Raw mode: send every keystroke immediately (for U-Boot/vi/menus)">Raw</button>
-            <button class="btn btn-xs ${showTs ? 'btn-secondary' : 'btn-ghost'}" data-ts="${escapeHtml(s.id)}" title="Toggle timestamps">Time</button>
+            <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="Raw mode: send every keystroke immediately (U-Boot/vi/menuconfig)">Raw</button>
+            <button class="btn btn-xs ${showTs ? 'btn-secondary' : 'btn-ghost'}" data-ts="${escapeHtml(s.id)}" title="Toggle millisecond timestamps (HH:mm:ss.SSS)">Time</button>
             <button class="btn btn-xs btn-ghost" data-export="${escapeHtml(s.id)}" title="Export log">Export</button>
             <button class="btn btn-xs btn-ghost" data-clear="${escapeHtml(s.id)}" title="Clear log">Clear</button>
           </div>
         </div>
-        <div class="term-log" data-log="${escapeHtml(s.id)}" tabindex="0" role="textbox" aria-label="Interactive terminal ${escapeHtml(s.name)}" title="Click here and type directly (Enter to send, or enable Raw for char-by-char)">
-          <div class="term-log-content" data-log-content="${escapeHtml(s.id)}"></div><span class="term-live-line" data-live-line="${escapeHtml(s.id)}"><span class="term-live-text" data-live-text="${escapeHtml(s.id)}">${escapeHtml(draftVal)}</span><span class="term-cursor" aria-hidden="true"></span></span>
-        </div>
+        <div class="xterm-host" data-xterm="${escapeHtml(s.id)}"></div>
         <form class="term-input-bar" data-form="${escapeHtml(s.id)}">
           <select class="term-select-sm" data-eol="${escapeHtml(s.id)}" title="Line ending">
             <option value="\r\n">CRLF</option>
@@ -453,7 +809,7 @@
             <input type="checkbox" data-hex="${escapeHtml(s.id)}" /> HEX
           </label>
           <button type="button" class="btn btn-xs btn-secondary" data-ctrlc="${escapeHtml(s.id)}" title="Send Ctrl+C">^C</button>
-          <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Click terminal above to type directly, or send here..." autocomplete="off" />
+          <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Click terminal above to type directly (Enter to reconnect if disconnected)..." autocomplete="off" />
           <button type="submit" class="btn btn-xs btn-primary">Send</button>
         </form>
       </section>
@@ -462,62 +818,55 @@
 
   function updatePaneHeaderStatus(sessionId) {
     const s = state.sessions.get(sessionId);
+    if (!s) return;
     const dot = document.querySelector(`[data-dot="${sessionId}"]`);
-    if (dot && s) dot.className = `s-dot ${s.status}`;
-  }
-
-  function updatePaneDraft(sessionId, text) {
-    state.paneDrafts.set(sessionId, text);
-    const liveEl = document.querySelector(`[data-live-text="${sessionId}"]`);
-    if (liveEl) liveEl.textContent = text;
-    const logEl = document.querySelector(`[data-log="${sessionId}"]`);
-    if (logEl) logEl.scrollTop = logEl.scrollHeight;
-  }
-
-  function formatEntryHtml(entry, showTs) {
-    const clean = stripAnsi(entry.text);
-    const cls = ['log-line', `src-${entry.source}`];
-    if (entry.source === 'device' || entry.source === 'system') {
-      if (/(ERROR|CRITICAL|Guru Meditation|HardFault|Kernel panic|FAIL|NACK|TIMEOUT)/i.test(clean)) {
-        cls.push('lvl-error');
-      } else if (/(\[WARN\]|WARNING)/i.test(clean)) {
-        cls.push('lvl-warn');
-      }
+    if (dot) dot.className = `s-dot ${s.status}`;
+    const recBtn = document.querySelector(`[data-reconnect="${sessionId}"]`);
+    if (recBtn) {
+      const isDown = s.status === 'disconnected' || s.status === 'error';
+      recBtn.classList.toggle('hidden', !isDown);
     }
-    const tsHtml = showTs ? `<span class="log-tag ts">${formatTime(entry.ts)}</span>` : '';
-    const srcTag =
-      entry.source === 'ai'
-        ? `<span class="log-tag ai">AI</span>`
-        : entry.source === 'user'
-          ? `<span class="log-tag user">USER</span>`
-          : '';
-    return `<span class="${cls.join(' ')}">${tsHtml}${srcTag}${escapeHtml(clean)}</span>`;
+    const baudSel = document.querySelector(`[data-pane-baud="${sessionId}"]`);
+    if (baudSel && s.config?.baudRate) {
+      baudSel.value = String(s.config.baudRate);
+    }
   }
 
   function renderPaneLog(sessionId) {
-    const logEl = document.querySelector(`[data-log="${sessionId}"]`);
-    const contentEl = document.querySelector(`[data-log-content="${sessionId}"]`);
-    if (!logEl || !contentEl) return;
+    const inst = state.xtermMap.get(sessionId);
+    if (!inst) return;
     const entries = state.buffers.get(sessionId) || [];
     const filter = (state.paneFilters.get(sessionId) || '').toLowerCase();
-    const showTs = Boolean(state.paneTimestamps.get(sessionId));
+    const showTs = isShowTs(sessionId);
     const filtered = filter
       ? entries.filter((e) => stripAnsi(e.text).toLowerCase().includes(filter))
       : entries;
-    contentEl.innerHTML = filtered.map((e) => formatEntryHtml(e, showTs)).join('');
-    logEl.scrollTop = logEl.scrollHeight;
+
+    inst.term.reset();
+    inst.atLineStart = true;
+    let batch = '';
+    for (const e of filtered) {
+      batch += formatEntryForXterm(e, showTs, inst);
+    }
+    if (batch) inst.term.write(batch);
   }
 
   function appendEntryToPane(sessionId, entry) {
-    const logEl = document.querySelector(`[data-log="${sessionId}"]`);
-    const contentEl = document.querySelector(`[data-log-content="${sessionId}"]`);
-    if (!logEl || !contentEl) return;
+    const inst = state.xtermMap.get(sessionId);
+    if (!inst) return;
     const filter = (state.paneFilters.get(sessionId) || '').toLowerCase();
     if (filter && !stripAnsi(entry.text).toLowerCase().includes(filter)) return;
-    const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 60;
-    const showTs = Boolean(state.paneTimestamps.get(sessionId));
-    contentEl.insertAdjacentHTML('beforeend', formatEntryHtml(entry, showTs));
-    if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
+    const showTs = isShowTs(sessionId);
+    inst.term.write(formatEntryForXterm(entry, showTs, inst));
+  }
+
+  async function reconnectSession(sessionId) {
+    try {
+      await api(`/api/sessions/${sessionId}/reconnect`, { method: 'POST' });
+      toast('Reconnecting...');
+    } catch (err) {
+      toast(err.message, true);
+    }
   }
 
   function bindPaneEvents(sessionId) {
@@ -532,6 +881,23 @@
       }
     });
 
+    pane.querySelector(`[data-reconnect="${sessionId}"]`)?.addEventListener('click', () => {
+      reconnectSession(sessionId);
+    });
+
+    pane.querySelector(`[data-pane-baud="${sessionId}"]`)?.addEventListener('change', async (e) => {
+      try {
+        const baudRate = Number(e.target.value);
+        await api(`/api/sessions/${sessionId}/baudrate`, {
+          method: 'POST',
+          body: JSON.stringify({ baudRate }),
+        });
+        toast(`Switched baud rate to ${baudRate}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
     const filterInput = pane.querySelector(`[data-filter="${sessionId}"]`);
     filterInput?.addEventListener('input', (e) => {
       state.paneFilters.set(sessionId, e.target.value);
@@ -542,13 +908,13 @@
       const next = !state.paneRawMode.get(sessionId);
       state.paneRawMode.set(sessionId, next);
       e.currentTarget.className = `btn btn-xs ${next ? 'btn-primary' : 'btn-ghost'}`;
-      if (next) updatePaneDraft(sessionId, '');
-      pane.querySelector(`[data-log="${sessionId}"]`)?.focus();
+      if (next) state.paneDrafts.set(sessionId, '');
+      state.xtermMap.get(sessionId)?.term.focus();
       toast(next ? 'Raw mode ON: keystrokes sent immediately' : 'Line mode ON: press Enter to send');
     });
 
     pane.querySelector(`[data-ts="${sessionId}"]`)?.addEventListener('click', (e) => {
-      const next = !state.paneTimestamps.get(sessionId);
+      const next = !isShowTs(sessionId);
       state.paneTimestamps.set(sessionId, next);
       e.currentTarget.className = `btn btn-xs ${next ? 'btn-secondary' : 'btn-ghost'}`;
       renderPaneLog(sessionId);
@@ -560,7 +926,9 @@
 
     pane.querySelector(`[data-export="${sessionId}"]`)?.addEventListener('click', () => {
       const entries = state.buffers.get(sessionId) || [];
-      const text = entries.map((e) => `[${new Date(e.ts).toISOString()}] [${e.source}] ${stripAnsi(e.text)}`).join('');
+      const text = entries
+        .map((e) => `[${new Date(e.ts).toISOString()}] [${e.source.toUpperCase()}] ${stripAnsi(e.text)}`)
+        .join('');
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -571,138 +939,6 @@
 
     pane.querySelector(`[data-ctrlc="${sessionId}"]`)?.addEventListener('click', () => {
       sendToSession(sessionId, '', { control: 'ctrl-c' });
-    });
-
-    // Direct interactive typing inside the center terminal box
-    const logEl = pane.querySelector(`[data-log="${sessionId}"]`);
-    logEl?.addEventListener('click', () => {
-      const sel = window.getSelection();
-      if (sel && sel.toString().length > 0) return; // allow text selection/copy
-      logEl.focus();
-    });
-
-    logEl?.addEventListener('paste', (e) => {
-      e.preventDefault();
-      const text = (e.clipboardData || window.clipboardData)?.getData('text') || '';
-      if (!text) return;
-      const eol = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
-      if (state.paneRawMode.get(sessionId)) {
-        sendToSession(sessionId, text, { lineEnding: '' });
-        return;
-      }
-      if (/[\r\n]/.test(text)) {
-        const lines = text.replace(/\r\n/g, '\n').split('\n');
-        const currentDraft = state.paneDrafts.get(sessionId) || '';
-        lines[0] = currentDraft + lines[0];
-        const last = lines.pop();
-        for (const line of lines) {
-          sendToSession(sessionId, line, { lineEnding: eol });
-        }
-        updatePaneDraft(sessionId, last || '');
-      } else {
-        updatePaneDraft(sessionId, (state.paneDrafts.get(sessionId) || '') + text);
-      }
-    });
-
-    logEl?.addEventListener('keydown', (e) => {
-      if (e.isComposing) return;
-
-      // Allow browser copy when text is selected (Cmd+C / Ctrl+C)
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
-        const sel = window.getSelection();
-        if (sel && sel.toString().length > 0) return;
-        if (e.ctrlKey) {
-          e.preventDefault();
-          updatePaneDraft(sessionId, '');
-          sendToSession(sessionId, '', { control: 'ctrl-c' });
-          return;
-        }
-      }
-
-      // Allow Cmd+V / Ctrl+V paste and Cmd+A / Cmd+R / Cmd+L browser shortcuts
-      if (e.metaKey) return;
-
-      if (e.ctrlKey && e.key.toLowerCase() === 'd') {
-        e.preventDefault();
-        sendToSession(sessionId, '', { control: 'ctrl-d' });
-        return;
-      }
-
-      if (e.ctrlKey && e.key.toLowerCase() === 'v') return;
-
-      const isRaw = Boolean(state.paneRawMode.get(sessionId));
-      const eol = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
-
-      if (isRaw) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          sendToSession(sessionId, '', { lineEnding: eol || '\r' });
-        } else if (e.key === 'Backspace') {
-          e.preventDefault();
-          sendToSession(sessionId, '\x7f', { lineEnding: '' });
-        } else if (e.key === 'Tab') {
-          e.preventDefault();
-          sendToSession(sessionId, '\t', { lineEnding: '' });
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          sendToSession(sessionId, '\x1b', { lineEnding: '' });
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          sendToSession(sessionId, '\x1b[A', { lineEnding: '' });
-        } else if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          sendToSession(sessionId, '\x1b[B', { lineEnding: '' });
-        } else if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          sendToSession(sessionId, '\x1b[C', { lineEnding: '' });
-        } else if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          sendToSession(sessionId, '\x1b[D', { lineEnding: '' });
-        } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
-          e.preventDefault();
-          sendToSession(sessionId, e.key, { lineEnding: '' });
-        }
-        return;
-      }
-
-      // Line mode (default): live inline draft at cursor, Enter to send
-      const draft = state.paneDrafts.get(sessionId) || '';
-      const hist = state.cmdHistory.get(sessionId) || [];
-
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        sendToSession(sessionId, draft, { lineEnding: eol });
-        if (draft) {
-          if (hist[hist.length - 1] !== draft) hist.push(draft);
-          state.cmdHistory.set(sessionId, hist);
-          state.cmdHistIdx.set(sessionId, hist.length);
-        }
-        updatePaneDraft(sessionId, '');
-      } else if (e.key === 'Backspace') {
-        e.preventDefault();
-        if (draft.length > 0) updatePaneDraft(sessionId, draft.slice(0, -1));
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        updatePaneDraft(sessionId, '');
-      } else if (e.key === 'Tab') {
-        e.preventDefault();
-        updatePaneDraft(sessionId, draft + '\t');
-      } else if (e.key === 'ArrowUp' && hist.length > 0) {
-        e.preventDefault();
-        let idx = state.cmdHistIdx.has(sessionId) ? state.cmdHistIdx.get(sessionId) : hist.length;
-        idx = Math.max(0, idx - 1);
-        state.cmdHistIdx.set(sessionId, idx);
-        updatePaneDraft(sessionId, hist[idx] || '');
-      } else if (e.key === 'ArrowDown' && hist.length > 0) {
-        e.preventDefault();
-        let idx = state.cmdHistIdx.has(sessionId) ? state.cmdHistIdx.get(sessionId) : hist.length;
-        idx = Math.min(hist.length, idx + 1);
-        state.cmdHistIdx.set(sessionId, idx);
-        updatePaneDraft(sessionId, hist[idx] || '');
-      } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
-        e.preventDefault();
-        updatePaneDraft(sessionId, draft + e.key);
-      }
     });
 
     const form = pane.querySelector(`[data-form="${sessionId}"]`);
@@ -727,6 +963,11 @@
 
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
+      const s = state.sessions.get(sessionId);
+      if (s && (s.status === 'disconnected' || s.status === 'error')) {
+        reconnectSession(sessionId);
+        return;
+      }
       const val = input.value;
       const eol = pane.querySelector(`[data-eol="${sessionId}"]`).value;
       const hex = pane.querySelector(`[data-hex="${sessionId}"]`).checked;
@@ -760,6 +1001,72 @@
       method: 'POST',
       body: JSON.stringify({ data, source: 'user', ...opts }),
     }).catch((err) => toast(err.message, true));
+  }
+
+  // ===== Safety Guard Approvals (Red Banner) =====
+  function renderGuardApprovals() {
+    const pending = state.guardApprovals.filter((a) => a.status === 'pending');
+    const banner = $('#global-guard-banner');
+
+    if (pending.length > 0) {
+      const g = pending[0];
+      banner.classList.remove('hidden');
+      banner.innerHTML = `
+        <div class="global-alert-info">
+          <span class="global-alert-title">HIGH-RISK COMMAND BLOCKED — Approval Required (${escapeHtml(g.channel)})</span>
+          <span style="font-size:12px;">
+            <code class="guard-cmd-chip">${escapeHtml(g.command)}</code>
+            <span class="muted" style="margin-left:6px;">${escapeHtml(g.reason)}</span>
+          </span>
+        </div>
+        <div class="global-alert-actions">
+          <input id="guard-reply-note" type="text" placeholder="Optional note..." />
+          <button id="btn-guard-allow" class="btn btn-sm btn-danger">Allow &amp; Execute</button>
+          <button id="btn-guard-reject" class="btn btn-sm btn-secondary">Reject</button>
+        </div>
+      `;
+      $('#btn-guard-allow').addEventListener('click', async () => {
+        const note = $('#guard-reply-note').value;
+        await api(`/api/guard/approvals/${g.id}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ approved: true, note }),
+        });
+        toast('Command approved and executing');
+      });
+      $('#btn-guard-reject').addEventListener('click', async () => {
+        const note = $('#guard-reply-note').value;
+        await api(`/api/guard/approvals/${g.id}/resolve`, {
+          method: 'POST',
+          body: JSON.stringify({ approved: false, note }),
+        });
+        toast('Dangerous command rejected');
+      });
+    } else {
+      banner.classList.add('hidden');
+      banner.innerHTML = '';
+    }
+
+    const hist = $('#guard-history-list');
+    if (hist) {
+      if (state.guardApprovals.length === 0) {
+        hist.innerHTML = '';
+      } else {
+        hist.innerHTML = state.guardApprovals
+          .slice(0, 15)
+          .map(
+            (g) => `
+            <div class="activity-item" style="border-left:3px solid ${g.status === 'approved' ? 'var(--warn-color)' : 'var(--err-color)'};">
+              <div class="block-head">
+                <code style="font-size:11px;color:#ffd5d5;">${escapeHtml(g.command)}</code>
+                <span class="badge ${g.status === 'pending' ? 'err' : g.status === 'approved' ? 'warn' : ''}">${escapeHtml(g.status)}</span>
+              </div>
+              <div class="muted" style="margin-top:3px;">${escapeHtml(g.reason)}</div>
+            </div>
+          `
+          )
+          .join('');
+      }
+    }
   }
 
   // ===== Prompts (AI -> User Handoff) =====
@@ -903,15 +1210,13 @@
       });
       if (res.ok) toast('Build + Flash + Verify PASSED');
       else toast(`Verify stopped at ${res.stage}`, true);
-      if (res.analysis) {
-        renderDiagnostics(res.analysis);
-      }
+      if (res.analysis) renderDiagnostics(res.analysis);
     } catch (err) {
       toast(err.message, true);
     }
   }
 
-  // ===== Diagnostics =====
+  // ===== Diagnostics & Crash Symbolizer =====
   async function runDiagnostics() {
     if (!state.activeSessionId) return toast('Open a session first', true);
     switchInspectorTab('diag');
@@ -951,6 +1256,41 @@
       .join('');
   }
 
+  async function runSymbolize() {
+    if (!state.activeSessionId) return toast('Open a session first', true);
+    const outEl = $('#sym-results');
+    outEl.innerHTML = '<div class="muted">Decoding addresses with addr2line...</div>';
+    try {
+      const res = await api('/api/symbolize', {
+        method: 'POST',
+        body: JSON.stringify({
+          sessionId: state.activeSessionId,
+          elfPath: $('#sym-elf-path').value.trim(),
+          addr2linePath: $('#sym-tool-path').value.trim(),
+        }),
+      });
+      if (!res.ok) {
+        const extra = res.addresses?.length
+          ? `<div class="finding-line">Extracted addrs: ${escapeHtml(res.addresses.join(', '))}</div>`
+          : '';
+        outEl.innerHTML = `<div class="finding-item warning"><div class="finding-title">${escapeHtml(res.reason)}</div>${extra}</div>`;
+        return;
+      }
+      outEl.innerHTML = res.frames
+        .map(
+          (f) => `
+          <div class="finding-item error">
+            <div class="finding-title mono">${escapeHtml(f.address)} — ${escapeHtml(f.symbol)}</div>
+            <div class="finding-hint mono">${escapeHtml(f.location || f.raw)}</div>
+          </div>
+        `
+        )
+        .join('');
+    } catch (err) {
+      outEl.innerHTML = `<div class="finding-item error">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
   // ===== Files / Editor =====
   async function loadFiles() {
     try {
@@ -987,6 +1327,55 @@
     }
   }
 
+  // ===== Reusable Local Folder Browser Helper =====
+  function setupFolderBrowser({ btnId, boxId, homeId, upId, pathId, selectId, listId, inputId, onSelect }) {
+    let fbState = { currentPath: '', parentPath: null, homePath: '' };
+
+    async function loadDir(targetPath = '') {
+      const box = $(boxId);
+      box.classList.remove('hidden');
+      try {
+        const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
+        const res = await api(`/api/fs/browse${q}`);
+        fbState = res;
+        $(pathId).textContent = res.currentPath;
+        $(upId).disabled = !res.parentPath;
+        const list = $(listId);
+        if (!res.directories || res.directories.length === 0) {
+          list.innerHTML = '<div class="muted" style="padding:6px 8px;">No subdirectories here.</div>';
+        } else {
+          list.innerHTML = res.directories
+            .map(
+              (d) =>
+                `<button type="button" class="fb-item" data-dir="${escapeHtml(d.path)}"><span>📁 ${escapeHtml(d.name)}</span><span class="muted">→</span></button>`
+            )
+            .join('');
+          list.querySelectorAll('.fb-item').forEach((btn) => {
+            btn.addEventListener('click', () => loadDir(btn.dataset.dir));
+          });
+        }
+      } catch (err) {
+        toast(err.message, true);
+      }
+    }
+
+    $(btnId).addEventListener('click', () => {
+      const box = $(boxId);
+      if (!box.classList.contains('hidden')) box.classList.add('hidden');
+      else loadDir($(inputId).value.trim());
+    });
+    $(homeId).addEventListener('click', () => loadDir(fbState.homePath || ''));
+    $(upId).addEventListener('click', () => {
+      if (fbState.parentPath) loadDir(fbState.parentPath);
+    });
+    $(selectId).addEventListener('click', () => {
+      if (!fbState.currentPath) return;
+      $(inputId).value = fbState.currentPath;
+      if (onSelect) onSelect(fbState.currentPath);
+      $(boxId).classList.add('hidden');
+    });
+  }
+
   // ===== Modals =====
   function openModal(id) {
     $(`#${id}`).classList.remove('hidden');
@@ -1017,6 +1406,17 @@
     scanPorts();
   }
 
+  function openSettingsModal() {
+    $('#set-logdir').value = state.settings.logDir || '';
+    $('#set-maxlines').value = String(state.settings.maxBufferLines || 10000);
+    $('#set-autosave').checked = Boolean(state.settings.autoSaveLogs);
+    $('#set-showts').checked = Boolean(state.settings.showTimestamps);
+    $('#set-guard').checked = Boolean(state.settings.guardEnabled);
+    $('#set-guard-patterns').value = (state.settings.customGuardPatterns || []).join('\n');
+    $('#logdir-browser').classList.add('hidden');
+    openModal('modal-settings');
+  }
+
   // ===== Bind Global UI Controls =====
   function initEvents() {
     $('#project-select').addEventListener('change', async (e) => {
@@ -1028,6 +1428,7 @@
     });
 
     $('#btn-new-project').addEventListener('click', () => openModal('modal-project'));
+    $('#btn-settings').addEventListener('click', openSettingsModal);
 
     $$('.seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1039,6 +1440,15 @@
 
     $('#btn-toggle-drawer').addEventListener('click', () => {
       $('#inspector-drawer').classList.toggle('collapsed');
+      setTimeout(() => {
+        for (const inst of state.xtermMap.values()) {
+          try {
+            inst.fitAddon?.fit();
+          } catch {
+            // ignore
+          }
+        }
+      }, 60);
     });
 
     $$('.itab').forEach((tab) => {
@@ -1061,7 +1471,6 @@
     });
 
     $('#btn-rescan-ports').addEventListener('click', scanPorts);
-
     $('#btn-quick-build').addEventListener('click', runBuild);
     $('#btn-quick-flash').addEventListener('click', runFlash);
     $('#btn-quick-verify').addEventListener('click', runVerify);
@@ -1069,6 +1478,7 @@
     $('#btn-panel-flash').addEventListener('click', runFlash);
     $('#btn-panel-verify').addEventListener('click', runVerify);
     $('#btn-run-diag').addEventListener('click', runDiagnostics);
+    $('#btn-symbolize').addEventListener('click', runSymbolize);
     $('#btn-refresh-files').addEventListener('click', loadFiles);
 
     $('#btn-save-file').addEventListener('click', async () => {
@@ -1121,13 +1531,15 @@
     $('#form-serial').addEventListener('submit', async (e) => {
       e.preventDefault();
       const port = $('#serial-port-custom').value.trim() || $('#serial-port-select').value;
+      const customBaud = Number($('#serial-baud-custom').value);
+      const baudRate = customBaud >= 300 ? customBaud : Number($('#serial-baud').value);
       try {
         const s = await api('/api/sessions/serial', {
           method: 'POST',
           body: JSON.stringify({
             name: $('#serial-name').value.trim() || undefined,
             port,
-            baudRate: Number($('#serial-baud').value),
+            baudRate,
             dataBits: Number($('#serial-databits').value),
             parity: $('#serial-parity').value,
             stopBits: Number($('#serial-stopbits').value),
@@ -1135,7 +1547,7 @@
         });
         state.activeSessionId = s.id;
         closeModal('modal-serial');
-        toast(`Opened ${s.name}`);
+        toast(`Opened ${s.name} @ ${baudRate}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -1161,57 +1573,32 @@
       }
     });
 
-    let fbState = { currentPath: '', parentPath: null, homePath: '' };
-
-    async function loadFolderBrowser(targetPath = '') {
-      const box = $('#folder-browser');
-      box.classList.remove('hidden');
-      try {
-        const q = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
-        const res = await api(`/api/fs/browse${q}`);
-        fbState = res;
-        $('#fb-path').textContent = res.currentPath;
-        $('#fb-up').disabled = !res.parentPath;
-        const list = $('#fb-list');
-        if (!res.directories || res.directories.length === 0) {
-          list.innerHTML = '<div class="muted" style="padding:6px 8px;">No subdirectories here.</div>';
-        } else {
-          list.innerHTML = res.directories
-            .map(
-              (d) =>
-                `<button type="button" class="fb-item" data-dir="${escapeHtml(d.path)}"><span>📁 ${escapeHtml(d.name)}</span><span class="muted">→</span></button>`
-            )
-            .join('');
-          list.querySelectorAll('.fb-item').forEach((btn) => {
-            btn.addEventListener('click', () => loadFolderBrowser(btn.dataset.dir));
-          });
+    setupFolderBrowser({
+      btnId: '#btn-browse-folder',
+      boxId: '#folder-browser',
+      homeId: '#fb-home',
+      upId: '#fb-up',
+      pathId: '#fb-path',
+      selectId: '#fb-select',
+      listId: '#fb-list',
+      inputId: '#proj-root',
+      onSelect: (p) => {
+        if (!$('#proj-name').value.trim()) {
+          const parts = p.split(/[/\\]/).filter(Boolean);
+          $('#proj-name').value = parts[parts.length - 1] || '';
         }
-      } catch (err) {
-        toast(err.message, true);
-      }
-    }
-
-    $('#btn-browse-folder').addEventListener('click', () => {
-      const box = $('#folder-browser');
-      if (!box.classList.contains('hidden')) {
-        box.classList.add('hidden');
-      } else {
-        loadFolderBrowser($('#proj-root').value.trim());
-      }
+      },
     });
 
-    $('#fb-home').addEventListener('click', () => loadFolderBrowser(fbState.homePath || ''));
-    $('#fb-up').addEventListener('click', () => {
-      if (fbState.parentPath) loadFolderBrowser(fbState.parentPath);
-    });
-    $('#fb-select').addEventListener('click', () => {
-      if (!fbState.currentPath) return;
-      $('#proj-root').value = fbState.currentPath;
-      if (!$('#proj-name').value.trim()) {
-        const parts = fbState.currentPath.split(/[/\\]/).filter(Boolean);
-        $('#proj-name').value = parts[parts.length - 1] || '';
-      }
-      $('#folder-browser').classList.add('hidden');
+    setupFolderBrowser({
+      btnId: '#btn-browse-logdir',
+      boxId: '#logdir-browser',
+      homeId: '#lb-home',
+      upId: '#lb-up',
+      pathId: '#lb-path',
+      selectId: '#lb-select',
+      listId: '#lb-list',
+      inputId: '#set-logdir',
     });
 
     $('#form-project').addEventListener('submit', async (e) => {
@@ -1232,6 +1619,31 @@
         $('#folder-browser').classList.add('hidden');
         closeModal('modal-project');
         toast('Project added and activated');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#form-settings').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const customGuardPatterns = $('#set-guard-patterns')
+          .value.split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            logDir: $('#set-logdir').value.trim(),
+            maxBufferLines: Number($('#set-maxlines').value),
+            autoSaveLogs: $('#set-autosave').checked,
+            showTimestamps: $('#set-showts').checked,
+            guardEnabled: $('#set-guard').checked,
+            customGuardPatterns,
+          }),
+        });
+        closeModal('modal-settings');
+        toast('Settings saved');
       } catch (err) {
         toast(err.message, true);
       }

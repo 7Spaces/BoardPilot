@@ -10,7 +10,28 @@ const { stripAnsi } = require('./analyzer');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const BRIDGE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'serial_bridge.py');
 const PYTHON_BIN = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-const MAX_BUFFER_ENTRIES = 2000;
+const DEFAULT_MAX_BUFFER = 10000;
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+function pad3(n) {
+  return String(n).padStart(3, '0');
+}
+function formatTimeMs(ts) {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
+}
+function formatFullMsTimestamp(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${formatTimeMs(ts)}`;
+}
+function sanitizeFilePart(name) {
+  return String(name || 'session')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40) || 'session';
+}
 
 /**
  * Strip basic Telnet IAC negotiation bytes while replying WONT/DONT
@@ -59,10 +80,11 @@ function processTelnetBytes(buf, socket) {
  * so editing source code + running Build + Flash actually fixes the simulated bug!
  */
 class VirtualBoardRuntime {
-  constructor(projectManager, emitData, mode = 'serial') {
+  constructor(projectManager, emitData, mode = 'serial', onDisconnect = null) {
     this.projectManager = projectManager;
     this.emitData = emitData;
     this.mode = mode;
+    this.onDisconnect = onDisconnect;
     this.lineBuf = '';
     this.bootCount = 0;
     this.sensorReads = 0;
@@ -295,6 +317,13 @@ class VirtualBoardRuntime {
       return;
     }
 
+    if (low === 'disconnect') {
+      this._send('[INFO] Simulating cable/link disconnect...\r\n');
+      this.close();
+      if (typeof this.onDisconnect === 'function') this.onDisconnect();
+      return;
+    }
+
     if (low === 'reboot' || low === 'reset') {
       this._send('[INFO] Rebooting target...\r\n');
       this._later(220, () => this.boot());
@@ -313,11 +342,71 @@ class VirtualBoardRuntime {
 }
 
 class SessionManager {
-  constructor(eventBus, projectManager) {
+  constructor(eventBus, projectManager, settingsManager = null) {
     this.eventBus = eventBus;
     this.projectManager = projectManager;
+    this.settingsManager = settingsManager;
     this.sessions = new Map(); // id -> session
     this.waiters = new Set(); // active waitFor promises
+  }
+
+  _getSettings() {
+    if (this.settingsManager) return this.settingsManager.get();
+    return {
+      logDir: path.join(ROOT_DIR, 'logs'),
+      autoSaveLogs: true,
+      maxBufferLines: DEFAULT_MAX_BUFFER,
+      showTimestamps: true,
+    };
+  }
+
+  _initLogFile(s) {
+    const cfg = this._getSettings();
+    if (!cfg.autoSaveLogs || !cfg.logDir) return;
+    try {
+      fs.mkdirSync(cfg.logDir, { recursive: true });
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+      const fname = `${sanitizeFilePart(s.name)}-${s.id}-${stamp}.log`;
+      s.logFile = path.join(cfg.logDir, fname);
+      s.logStream = fs.createWriteStream(s.logFile, { flags: 'a', encoding: 'utf8' });
+      s.logStream.on('error', () => {
+        s.logStream = null;
+      });
+    } catch (err) {
+      console.error('[sessions] Failed to open log file:', err.message);
+      s.logFile = null;
+      s.logStream = null;
+    }
+  }
+
+  _appendDiskLog(s, entry) {
+    const cfg = this._getSettings();
+    if (!cfg.autoSaveLogs) return;
+    if (!s.logStream && cfg.logDir) {
+      this._initLogFile(s);
+    }
+    if (!s.logStream) return;
+    const clean = stripAnsi(entry.text);
+    const stamp = formatFullMsTimestamp(entry.ts);
+    const tag = entry.source.toUpperCase();
+    const lines = clean.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (i === lines.length - 1 && line === '') continue;
+      s.logStream.write(`[${stamp}] [${tag}] ${line}\n`);
+    }
+  }
+
+  _closeLogStream(s) {
+    if (s.logStream) {
+      try {
+        s.logStream.end();
+      } catch {
+        // ignore
+      }
+      s.logStream = null;
+    }
   }
 
   listPorts() {
@@ -395,6 +484,7 @@ class SessionManager {
       rxBytes: s.rxBytes,
       lastSeq: s.seq,
       bufferLength: s.buffer.length,
+      logFile: s.logFile || null,
       createdAt: s.createdAt,
       lastActivityAt: s.lastActivityAt,
       lastError: s.lastError,
@@ -410,23 +500,27 @@ class SessionManager {
   _pushEntry(s, source, text) {
     if (!text) return null;
     s.seq += 1;
+    const ts = Date.now();
     const entry = {
       seq: s.seq,
-      ts: Date.now(),
+      ts,
+      tsStr: formatTimeMs(ts),
       source, // 'device' | 'user' | 'ai' | 'system'
       text: String(text),
     };
+    const maxBuf = this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER;
     s.buffer.push(entry);
-    if (s.buffer.length > MAX_BUFFER_ENTRIES) {
-      s.buffer.splice(0, s.buffer.length - MAX_BUFFER_ENTRIES);
+    if (s.buffer.length > maxBuf) {
+      s.buffer.splice(0, s.buffer.length - maxBuf);
     }
     if (source === 'device') {
       s.rxBytes += Buffer.byteLength(entry.text, 'utf8');
     } else if (source === 'user' || source === 'ai') {
       s.txBytes += Buffer.byteLength(entry.text, 'utf8');
     }
-    s.lastActivityAt = entry.ts;
+    s.lastActivityAt = ts;
 
+    this._appendDiskLog(s, entry);
     this.eventBus.emit('session_data', { sessionId: s.id, entry });
     this._checkWaiters(s.id, entry);
     return entry;
@@ -462,6 +556,8 @@ class SessionManager {
       seq: 0,
       txBytes: 0,
       rxBytes: 0,
+      logFile: null,
+      logStream: null,
       createdAt: Date.now(),
       lastActivityAt: Date.now(),
       lastError: null,
@@ -469,6 +565,7 @@ class SessionManager {
       handle: null,
     };
 
+    this._initLogFile(session);
     this.sessions.set(id, session);
     this._connectSerial(session);
     return this._publicView(session);
@@ -479,7 +576,15 @@ class SessionManager {
       const runtime = new VirtualBoardRuntime(
         this.projectManager,
         (text) => this._pushEntry(session, 'device', text),
-        'serial'
+        'serial',
+        () => {
+          if (session.status !== 'closed') {
+            session.handle = null;
+            session.status = 'disconnected';
+            this._pushEntry(session, 'system', '[SYS] Serial disconnected. Press Enter to reconnect...\r\n');
+            this._emitSessionUpdate(session);
+          }
+        }
       );
       session.handle = runtime;
       session.status = 'connected';
@@ -519,7 +624,7 @@ class SessionManager {
       session.handle = null;
       if (!session.pausedForFlash && session.status !== 'closed') {
         session.status = 'disconnected';
-        this._pushEntry(session, 'system', `[SYS] Serial closed (code ${code})\r\n`);
+        this._pushEntry(session, 'system', `[SYS] Serial disconnected (code ${code}). Press Enter to reconnect...\r\n`);
         this._emitSessionUpdate(session);
       }
     });
@@ -527,7 +632,7 @@ class SessionManager {
     proc.on('error', (err) => {
       session.lastError = err.message;
       session.status = 'error';
-      this._pushEntry(session, 'system', `[SYS ERR] Failed to start serial bridge: ${err.message}\r\n`);
+      this._pushEntry(session, 'system', `[SYS ERR] Failed to start serial bridge: ${err.message}. Press Enter to retry...\r\n`);
       this._emitSessionUpdate(session);
     });
   }
@@ -549,6 +654,8 @@ class SessionManager {
       seq: 0,
       txBytes: 0,
       rxBytes: 0,
+      logFile: null,
+      logStream: null,
       createdAt: Date.now(),
       lastActivityAt: Date.now(),
       lastError: null,
@@ -556,6 +663,7 @@ class SessionManager {
       handle: null,
     };
 
+    this._initLogFile(session);
     this.sessions.set(id, session);
     this._connectTelnet(session);
     return this._publicView(session);
@@ -566,7 +674,15 @@ class SessionManager {
       const runtime = new VirtualBoardRuntime(
         this.projectManager,
         (text) => this._pushEntry(session, 'device', text),
-        'telnet'
+        'telnet',
+        () => {
+          if (session.status !== 'closed') {
+            session.handle = null;
+            session.status = 'disconnected';
+            this._pushEntry(session, 'system', '[SYS] Telnet disconnected. Press Enter to reconnect...\r\n');
+            this._emitSessionUpdate(session);
+          }
+        }
       );
       session.handle = runtime;
       session.status = 'connected';
@@ -618,7 +734,7 @@ class SessionManager {
       session.handle = null;
       if (session.status !== 'closed') {
         session.status = 'disconnected';
-        this._pushEntry(session, 'system', `[SYS] Telnet disconnected\r\n`);
+        this._pushEntry(session, 'system', `[SYS] Telnet disconnected. Press Enter to reconnect...\r\n`);
         this._emitSessionUpdate(session);
       }
     });
@@ -705,9 +821,87 @@ class SessionManager {
     if (!s) return { ok: false, error: 'Session not found' };
     s.status = 'closed';
     this._destroyHandle(s);
+    this._closeLogStream(s);
     this.sessions.delete(id);
     this.eventBus.emit('session_closed', { sessionId: id });
     return { ok: true, sessionId: id };
+  }
+
+  reconnect(id) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    this._destroyHandle(s);
+    s.pausedForFlash = false;
+    s.status = 'connecting';
+    s.lastError = null;
+    this._pushEntry(s, 'system', `[SYS] Reconnecting ${s.name}...\r\n`);
+    this._emitSessionUpdate(s);
+    if (s.type === 'serial' || s.type === 'virtual-serial') {
+      this._connectSerial(s);
+    } else {
+      this._connectTelnet(s);
+    }
+    return this._publicView(s);
+  }
+
+  setBaudRate(id, baudRate) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    if (s.type !== 'serial' && s.type !== 'virtual-serial') {
+      throw new Error('Baud rate can only be changed on serial sessions');
+    }
+    const nextBaud = Number(baudRate);
+    if (!Number.isFinite(nextBaud) || nextBaud < 300 || nextBaud > 12000000) {
+      throw new Error(`Invalid baud rate: ${baudRate}`);
+    }
+    s.config.baudRate = Math.round(nextBaud);
+    this._destroyHandle(s);
+    s.pausedForFlash = false;
+    s.status = 'connecting';
+    this._pushEntry(s, 'system', `[SYS] Switching baud rate to ${s.config.baudRate}...\r\n`);
+    this._emitSessionUpdate(s);
+    this._connectSerial(s);
+    return this._publicView(s);
+  }
+
+  searchSavedLog(id, { query = '', tailLines = 200, maxMatches = 100 } = {}) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    if (!s.logFile || !fs.existsSync(s.logFile)) {
+      return { sessionId: id, logFile: s.logFile || null, exists: false, lines: [] };
+    }
+    const raw = fs.readFileSync(s.logFile, 'utf8');
+    const allLines = raw.split(/\r?\n/).filter(Boolean);
+    if (query) {
+      let re;
+      try {
+        re = new RegExp(query, 'i');
+      } catch {
+        re = new RegExp(String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      }
+      const matched = [];
+      for (let i = 0; i < allLines.length; i++) {
+        if (re.test(allLines[i])) {
+          matched.push({ lineNumber: i + 1, text: allLines[i] });
+          if (matched.length >= maxMatches) break;
+        }
+      }
+      return {
+        sessionId: id,
+        logFile: s.logFile,
+        exists: true,
+        totalLines: allLines.length,
+        matches: matched,
+      };
+    }
+    const tail = allLines.slice(-Math.max(1, Math.min(Number(tailLines || 200), 2000)));
+    return {
+      sessionId: id,
+      logFile: s.logFile,
+      exists: true,
+      totalLines: allLines.length,
+      lines: tail,
+    };
   }
 
   _destroyHandle(s) {

@@ -7,28 +7,36 @@ const { EventEmitter } = require('events');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 
+const { SettingsManager } = require('./settings');
 const { ProjectManager } = require('./projects');
 const { SessionManager } = require('./sessions');
+const { CommandGuard } = require('./guard');
 const { UserActionQueue } = require('./prompts');
 const { BuildFlashRunner } = require('./builder');
 const { analyzeLogs } = require('./analyzer');
+const { symbolizeCrash, findElfFiles } = require('./symbolizer');
 const { McpDispatcher, MCP_TOOLS, buildMcpConfigs } = require('./mcp-handler');
 
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
-const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+const ROOT_DIR = path.resolve(__dirname, '..');
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 
 const eventBus = new EventEmitter();
 eventBus.setMaxListeners(50);
 
+const settingsManager = new SettingsManager();
 const projectManager = new ProjectManager();
-const sessionManager = new SessionManager(eventBus, projectManager);
+const sessionManager = new SessionManager(eventBus, projectManager, settingsManager);
+const guard = new CommandGuard(eventBus, settingsManager, sessionManager);
 const prompts = new UserActionQueue(eventBus, sessionManager);
 const builder = new BuildFlashRunner(eventBus, projectManager, sessionManager);
 const mcpDispatcher = new McpDispatcher({
   eventBus,
+  settingsManager,
   projectManager,
   sessionManager,
+  guard,
   builder,
   prompts,
 });
@@ -36,6 +44,10 @@ const mcpDispatcher = new McpDispatcher({
 const app = express();
 app.use(express.json({ limit: '5mb' }));
 app.use(express.static(PUBLIC_DIR));
+
+// Serve local xterm.js assets offline (no CDN required)
+app.use('/vendor/xterm', express.static(path.join(ROOT_DIR, 'node_modules', '@xterm', 'xterm')));
+app.use('/vendor/xterm-fit', express.static(path.join(ROOT_DIR, 'node_modules', '@xterm', 'addon-fit')));
 
 // Helper for async route errors
 const wrap = (fn) => async (req, res) => {
@@ -54,13 +66,23 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     name: 'BoardPilot',
-    version: '0.1.0',
+    version: '0.2.0',
     activeProject: projectManager.getActive(),
+    settings: settingsManager.get(),
     sessionCount: sessionManager.list().length,
     pendingPrompts: prompts.getPending().length,
+    pendingApprovals: guard.getPending().length,
     mcpUrl: `http://${HOST}:${PORT}/mcp`,
   });
 });
+
+// Global Settings (log dir, max lines, ms timestamps, guard toggle)
+app.get('/api/settings', wrap(() => settingsManager.get()));
+app.put('/api/settings', wrap((req) => {
+  const updated = settingsManager.update(req.body || {});
+  eventBus.emit('settings_updated', updated);
+  return updated;
+}));
 
 // Projects
 app.get('/api/projects', wrap(() => projectManager.list()));
@@ -85,7 +107,7 @@ app.delete('/api/projects/:id', wrap((req) => {
   return res;
 }));
 
-// Filesystem folder browser (for choosing any local embedded project)
+// Filesystem folder browser (for choosing any local embedded project or log directory)
 app.get('/api/fs/browse', wrap((req) => projectManager.browseDirectory(req.query.path)));
 
 // Project files
@@ -104,6 +126,8 @@ app.get('/api/ports', wrap(() => sessionManager.listPorts()));
 app.get('/api/sessions', wrap(() => ({ sessions: sessionManager.list() })));
 app.post('/api/sessions/serial', wrap((req) => sessionManager.openSerial(req.body || {})));
 app.post('/api/sessions/telnet', wrap((req) => sessionManager.openTelnet(req.body || {})));
+app.post('/api/sessions/:id/reconnect', wrap((req) => sessionManager.reconnect(req.params.id)));
+app.post('/api/sessions/:id/baudrate', wrap((req) => sessionManager.setBaudRate(req.params.id, req.body?.baudRate)));
 app.post('/api/sessions/:id/send', wrap((req) => {
   return sessionManager.send(req.params.id, req.body.data || '', {
     source: req.body.source || 'user',
@@ -118,14 +142,45 @@ app.get('/api/sessions/:id/read', wrap((req) => {
     maxEntries: req.query.maxEntries,
   });
 }));
+app.get('/api/sessions/:id/saved-log', wrap((req) => {
+  return sessionManager.searchSavedLog(req.params.id, {
+    query: req.query.query || '',
+    tailLines: req.query.tailLines,
+    maxMatches: req.query.maxMatches,
+  });
+}));
 app.post('/api/sessions/:id/clear', wrap((req) => sessionManager.clear(req.params.id)));
 app.delete('/api/sessions/:id', wrap((req) => sessionManager.close(req.params.id)));
 
-// Log analyzer
+// Log analyzer & Crash Symbolizer (addr2line)
 app.get('/api/sessions/:id/analyze', wrap((req) => {
   const read = sessionManager.read(req.params.id, { maxEntries: Number(req.query.maxLines || 500) });
   return analyzeLogs(read.entries, { maxLines: Number(req.query.maxLines || 500) });
 }));
+app.get('/api/elfs', wrap((req) => {
+  const proj = req.query.projectId ? projectManager.getById(req.query.projectId) : projectManager.getActive();
+  return { elfs: proj ? findElfFiles(proj.rootPath) : [] };
+}));
+app.post('/api/symbolize', wrap((req) => {
+  const body = req.body || {};
+  const proj = body.projectId ? projectManager.getById(body.projectId) : projectManager.getActive();
+  let logText = body.logText || '';
+  if (!logText && body.sessionId) {
+    const read = sessionManager.read(body.sessionId, { maxEntries: 500 });
+    logText = read.text || '';
+  }
+  return symbolizeCrash({
+    logText,
+    addresses: body.addresses,
+    elfPath: body.elfPath || '',
+    addr2linePath: body.addr2linePath || '',
+    projectRoot: proj ? proj.rootPath : '',
+  });
+}));
+
+// Dangerous Command Guardrail Approvals
+app.get('/api/guard/approvals', wrap(() => ({ approvals: guard.list() })));
+app.post('/api/guard/approvals/:id/resolve', wrap((req) => guard.resolveApproval(req.params.id, req.body || {})));
 
 // Build, Flash, Generic Exec, and Closed-Loop Verify
 app.get('/api/jobs', wrap(() => ({ jobs: builder.getHistory() })));
@@ -181,12 +236,15 @@ eventBus.on('session_updated', (payload) => broadcast('session_updated', payload
 eventBus.on('session_cleared', (payload) => broadcast('session_cleared', payload));
 eventBus.on('session_closed', (payload) => broadcast('session_closed', payload));
 eventBus.on('project_changed', (payload) => broadcast('project_changed', payload));
+eventBus.on('settings_updated', (payload) => broadcast('settings_updated', payload));
 eventBus.on('file_changed', (payload) => broadcast('file_changed', payload));
 eventBus.on('job_started', (payload) => broadcast('job_started', payload));
 eventBus.on('job_output', (payload) => broadcast('job_output', payload));
 eventBus.on('job_finished', (payload) => broadcast('job_finished', payload));
 eventBus.on('user_prompt', (payload) => broadcast('user_prompt', payload));
 eventBus.on('user_prompt_updated', (payload) => broadcast('user_prompt_updated', payload));
+eventBus.on('guard_approval', (payload) => broadcast('guard_approval', payload));
+eventBus.on('guard_approval_updated', (payload) => broadcast('guard_approval_updated', payload));
 eventBus.on('mcp_activity', (payload) => broadcast('mcp_activity', payload));
 
 wss.on('connection', (ws) => {
@@ -196,8 +254,10 @@ wss.on('connection', (ws) => {
       type: 'snapshot',
       payload: {
         projects: projectManager.list(),
+        settings: settingsManager.get(),
         sessions: sessionManager.list(),
         prompts: prompts.list(),
+        guardApprovals: guard.list(),
         jobs: builder.getHistory(),
         mcpActivity: mcpDispatcher.getActivity(),
       },
@@ -215,6 +275,8 @@ wss.on('connection', (ws) => {
           hex: Boolean(msg.hex),
           control: msg.control,
         });
+      } else if (msg.type === 'reconnect' && msg.sessionId) {
+        sessionManager.reconnect(msg.sessionId);
       }
     } catch (err) {
       ws.send(JSON.stringify({ type: 'error', payload: { message: err.message } }));
@@ -234,10 +296,10 @@ if (process.env.NO_DEMO_SESSION !== '1') {
 }
 
 server.listen(PORT, HOST, () => {
-  console.log(`\n  BoardPilot v0.1.0 is running!`);
+  console.log(`\n  BoardPilot v0.2.0 is running!`);
   console.log(`  Web Terminal UI : http://${HOST}:${PORT}`);
   console.log(`  MCP HTTP URL    : http://${HOST}:${PORT}/mcp`);
-  console.log(`  MCP Stdio Entry : node ${path.resolve(__dirname, '..', 'mcp', 'server.js')}\n`);
+  console.log(`  MCP Stdio Entry : node ${path.join(ROOT_DIR, 'mcp', 'server.js')}\n`);
 });
 
 process.on('SIGINT', () => {

@@ -288,6 +288,26 @@ html, body {
   gap: 12px;
 }
 
+.global-alert.guard-alert {
+  background: #2b1215;
+  border-bottom: 1px solid var(--err-color);
+}
+
+.global-alert.guard-alert .global-alert-title {
+  color: var(--err-color);
+}
+
+.guard-cmd-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.45);
+  border: 1px solid rgba(242, 109, 109, 0.45);
+  color: #ffd5d5;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 .global-alert-info {
   display: flex;
   flex-direction: column;
@@ -635,6 +655,33 @@ html, body {
   width: 88px;
   padding: 2px 6px !important;
   font-size: 11px !important;
+}
+
+.pane-baud-select {
+  padding: 2px 5px !important;
+  font-size: 11px !important;
+  font-family: var(--font-mono) !important;
+  background: var(--bg-0) !important;
+  color: var(--accent) !important;
+  border-color: rgba(46, 168, 160, 0.35) !important;
+}
+
+.xterm-host {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--bg-term);
+  overflow: hidden;
+  position: relative;
+}
+
+.xterm-host .xterm {
+  height: 100%;
+}
+
+.xterm-host .xterm-viewport {
+  overflow-y: auto !important;
 }
 
 .term-log {
