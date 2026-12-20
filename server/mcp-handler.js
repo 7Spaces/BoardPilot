@@ -71,6 +71,28 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'boardpilot_pause_serial',
+    description: 'Temporarily release connected serial ports (without closing the user terminal tab) before running a flash command in your own IDE/WSL terminal. Always call boardpilot_resume_serial afterwards.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'boardpilot_resume_serial',
+    description: 'Re-open serial ports previously paused by boardpilot_pause_serial so live logging resumes in the same terminal tab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Session IDs returned by boardpilot_pause_serial (omit to resume all paused serial sessions)',
+        },
+      },
+    },
+  },
+  {
     name: 'boardpilot_send',
     description: 'Send a command, raw text, hex bytes, or control key (ctrl-c, ctrl-d, break) to a session. Every AI command is tagged [AI] and streamed live to the user terminal.',
     inputSchema: {
@@ -320,6 +342,23 @@ class McpDispatcher {
         case 'boardpilot_close_session':
           result = this.sessionManager.close(args.sessionId);
           break;
+        case 'boardpilot_pause_serial': {
+          const pausedSessions = this.sessionManager.pauseSerialForFlash();
+          result = { ok: true, pausedSessions };
+          break;
+        }
+        case 'boardpilot_resume_serial': {
+          const ids =
+            Array.isArray(args.sessionIds) && args.sessionIds.length > 0
+              ? args.sessionIds
+              : this.sessionManager
+                  .list()
+                  .filter((s) => s.pausedForFlash)
+                  .map((s) => s.id);
+          this.sessionManager.resumeSerialAfterFlash(ids);
+          result = { ok: true, resumedSessions: ids };
+          break;
+        }
         case 'boardpilot_send':
           result = this.sessionManager.send(args.sessionId, args.data || '', {
             source: 'ai',

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "boardpilot": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/mcp/server.js"],
+      "env": {
+        "BOARDPILOT_URL": "http://127.0.0.1:3456"
+      }
+    }
+  }
+}

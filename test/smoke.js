@@ -114,13 +114,17 @@ async function main() {
     assert.strictEqual(verifyRes.ok, true, `Expected verify ok=true, got ${JSON.stringify(verifyRes)}`);
     console.log('[PASS] Closed-loop Build -> Flash -> Reopen Serial -> Verify SYSTEM_READY');
 
-    // Test folder browser API & generic boardpilot_run_command
+    // Test folder browser API & generic boardpilot_run_command & pause/resume serial
     const browse = await req('/api/fs/browse');
     assert.ok(browse.currentPath && Array.isArray(browse.directories), 'Expected folder browser response');
     const execRes = await mcpCall('boardpilot_run_command', { cmd: 'echo BOARDPILOT_EXEC_OK' });
     assert.strictEqual(execRes.status, 'success');
     assert.ok(execRes.output.includes('BOARDPILOT_EXEC_OK'));
-    console.log('[PASS] Folder browser & boardpilot_run_command OK');
+    const paused = await mcpCall('boardpilot_pause_serial');
+    assert.ok(paused.pausedSessions.includes('demo-uart0'));
+    const resumed = await mcpCall('boardpilot_resume_serial', { sessionIds: paused.pausedSessions });
+    assert.ok(resumed.resumedSessions.includes('demo-uart0'));
+    console.log('[PASS] Folder browser, boardpilot_run_command & pause/resume serial OK');
 
     // Test AI -> User action prompt roundtrip
     const promptRecord = await mcpCall('boardpilot_request_user_action', {

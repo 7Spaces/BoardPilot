@@ -13,6 +13,9 @@
     "public/",
     "scripts/",
     "samples/",
+    "skills/",
+    "plugin.json",
+    "mcp_config.json",
     "start.sh",
     "start.bat",
     "README.md",
@@ -23,6 +26,8 @@
     "dev": "node --watch server/index.js",
     "mcp": "node mcp/server.js",
     "test": "node test/smoke.js",
+    "setup:antigravity": "node scripts/setup-mcp.js antigravity",
+    "setup:codex": "node scripts/setup-mcp.js codex",
     "pack:release": "node scripts/pack-release.js"
   },
   "repository": {

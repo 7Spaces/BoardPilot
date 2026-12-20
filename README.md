@@ -60,49 +60,57 @@ args = ["/path/to/BoardPilot/mcp/server.js"]
 env = { BOARDPILOT_URL = "http://127.0.0.1:3456" }
 ```
 
-## 接入 Antigravity MCP
+## 接入 Antigravity（支持一键安装与 Plugin 模式）
 
-在 `mcp_config.json` 中添加：
+### 方式 1：一键脚本（macOS / Linux / WSL / Windows 通用）
 
-```json
-{
-  "mcpServers": {
-    "boardpilot": {
-      "command": "node",
-      "args": ["/path/to/BoardPilot/mcp/server.js"],
-      "env": {
-        "BOARDPILOT_URL": "http://127.0.0.1:3456"
-      }
-    },
-    "boardpilot-http": {
-      "url": "http://127.0.0.1:3456/mcp"
-    }
-  }
-}
+```bash
+npm run setup:antigravity
+```
+会自动把 `boardpilot` 写入 `~/.gemini/config/mcp_config.json`，并同时安装 `boardpilot-debug` 嵌入式调试 Skill！
+
+### 方式 2：作为 Antigravity Plugin 安装
+
+仓库根目录已内置标准插件清单（`plugin.json`、`mcp_config.json`、`skills/boardpilot-debug/SKILL.md`）：
+
+```bash
+agy plugin install /path/to/BoardPilot
 ```
 
-### 提供的 MCP 工具一览
+### 方式 3：Codex CLI 一键配置
 
-| 工具名 | 说明 |
-| --- | --- |
-| `boardpilot_list_projects` / `boardpilot_select_project` | 查看/切换当前项目 |
-| `boardpilot_list_ports` / `boardpilot_list_sessions` | 扫描串口、列出活跃会话 |
-| `boardpilot_open_serial` / `boardpilot_open_telnet` / `boardpilot_close_session` | 打开/关闭串口与 Telnet |
-| `boardpilot_send` / `boardpilot_read` / `boardpilot_wait_for` | 发送命令（实时同步显示 `[AI]` 标签）、读取日志、等待正则 |
-| `boardpilot_analyze_logs` | 自动诊断异常、崩溃与外设错误 |
-| `boardpilot_list_files` / `boardpilot_read_file` / `boardpilot_write_file` | 读取并修改项目源码 |
-| `boardpilot_build` / `boardpilot_flash` / `boardpilot_build_flash_verify` | 编译、烧录（自动释放/重连串口）与闭环验证 |
-| `boardpilot_request_user_action` | 提醒用户在板子/串口上执行人工操作并等待继续 |
+```bash
+npm run setup:codex
+```
 
 ---
 
-## 体验闭环调试 Demo
+## 真实项目在 WSL / 本地 IDE 中如何与 BoardPilot 协同？
 
-1. 启动后在 `UART0 Console` 中你会看到一条预设故障：`[ERROR] I2C NACK timeout on addr 0x76 (clock 1000000Hz > max 400000Hz!)`。
-2. 点击右侧 **Diag → Analyze Active**，查看自动诊断出的 I2C 时钟超限错误。
-3. 在 **Files** 面板打开 `src/config.h`（或让 Codex / Antigravity 通过 MCP 修改），将 `I2C_CLOCK_HZ` 从 `1000000` 改为 `400000` 并保存。
-4. 点击顶部 **Build + Flash + Verify**，观察 BoardPilot 自动编译 → 释放串口 → 烧录 → 重连串口 → 检测到 `SYSTEM_READY` 验证通过！
-5. 点击 **AI / MCP → Test User Alert** 体验 AI 提醒用户操作硬件并继续调试的交互流程。
+你**直接用 Antigravity / Codex 打开你自己的嵌入式项目目录**即可，无需把项目搬进 BoardPilot：
+- **Antigravity / Codex**：用自身的文件与终端工具直接读/改你的源码、识别当前板型的构建工具链（`idf.py` / `west` / `pio` / `make` / `openocd`）并执行编译和烧录。
+- **BoardPilot（后台 + 浏览器 `http://127.0.0.1:3456`）**：专职负责实时可视化多串口/多 Telnet 终端、中心框直接交互输入（含 `Raw` 模式）、日志分析、烧录期间自动释放/重连串口（`boardpilot_pause_serial` / `boardpilot_resume_serial`）以及 AI 提醒人工操作硬件。
+
+**WSL2 推荐接法**：
+- **方案 A（推荐）**：BoardPilot 直接跑在 WSL 内，Windows 浏览器访问 `http://127.0.0.1:3456`，用 Windows `usbipd-win` 把 USB 串口透传到 WSL（`usbipd attach --wsl --busid <BUSID>`）。
+- **方案 B（串口留 Windows）**：Windows 运行 `HOST=0.0.0.0 npm start` 管 `COM` 口；WSL 里运行 `npm run setup:antigravity -- --url http://<Windows宿主机IP>:3456`。
+
+### 提供的 MCP 工具一览（22 个）
+
+| 工具名 | 说明 |
+| --- | --- |
+| `boardpilot_list_projects` / `boardpilot_select_project` / `boardpilot_update_project` | 查看/切换/更新项目配置 |
+| `boardpilot_list_ports` / `boardpilot_list_sessions` | 扫描串口、列出活跃会话 |
+| `boardpilot_open_serial` / `boardpilot_open_telnet` / `boardpilot_close_session` | 打开/关闭串口与 Telnet |
+| `boardpilot_pause_serial` / `boardpilot_resume_serial` | 烧录前释放串口（保留终端标签页）、烧录后自动重连 |
+| `boardpilot_send` / `boardpilot_read` / `boardpilot_wait_for` | 发送命令（实时同步显示 `[AI]` 标签）、读取日志、等待正则 |
+| `boardpilot_analyze_logs` | 自动诊断异常、崩溃与外设错误 |
+| `boardpilot_list_files` / `boardpilot_read_file` / `boardpilot_write_file` | 读取并修改项目源码 |
+| `boardpilot_run_command` | 按当前板型执行任意编译/烧录命令（支持 `releaseSerial=true`） |
+| `boardpilot_build` / `boardpilot_flash` / `boardpilot_build_flash_verify` | 快捷编译、烧录与闭环验证 |
+| `boardpilot_request_user_action` | 提醒用户在板子/串口上执行人工操作并等待继续 |
+
+---
 
 ## 运行冒烟测试
 
