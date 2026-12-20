@@ -1,13 +1,14 @@
 {
   "name": "boardpilot",
-  "version": "0.2.0",
-  "description": "Open-source collaborative embedded debugging workbench with multi-serial, multi-Telnet, visual terminal, and Codex/Antigravity MCP integration.",
-  "main": "server/index.js",
+  "version": "0.3.0",
+  "description": "Open-source collaborative embedded debugging workbench with multi-serial, multi-Telnet, xterm.js visual terminal, built-in Antigravity/Codex AI Chat, and Electron desktop app.",
+  "main": "electron/main.js",
   "bin": {
     "boardpilot": "./server/index.js",
     "boardpilot-mcp": "./mcp/server.js"
   },
   "files": [
+    "electron/",
     "server/",
     "mcp/",
     "public/",
@@ -24,11 +25,44 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
+    "desktop": "npx --yes electron@35 .",
+    "dist:desktop": "npx --yes electron-builder@25 --publish never",
     "mcp": "node mcp/server.js",
     "test": "node test/smoke.js",
     "setup:antigravity": "node scripts/setup-mcp.js antigravity",
     "setup:codex": "node scripts/setup-mcp.js codex",
     "pack:release": "node scripts/pack-release.js"
+  },
+  "build": {
+    "appId": "dev.7spaces.boardpilot",
+    "productName": "BoardPilot",
+    "directories": {
+      "output": "dist-desktop"
+    },
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "mcp/**/*",
+      "public/**/*",
+      "scripts/**/*",
+      "samples/**/*",
+      "skills/**/*",
+      "plugin.json",
+      "mcp_config.json",
+      "package.json",
+      "node_modules/**/*"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": ["dmg", "zip"]
+    },
+    "win": {
+      "target": ["nsis", "portable"]
+    },
+    "linux": {
+      "category": "Development",
+      "target": ["AppImage", "tar.gz"]
+    }
   },
   "repository": {
     "type": "git",

@@ -192,6 +192,25 @@ async function main() {
     assert.strictEqual(resolved.status, 'completed');
     console.log('[PASS] AI-to-User collaborative prompt roundtrip OK');
 
+    // Test v0.3: Built-in AI Chat provider detection, multi-thread CRUD & model selection
+    const chatOverview = await req('/api/chat');
+    assert.ok(chatOverview.providers && chatOverview.providers.agy && chatOverview.providers.codex);
+    assert.ok(Array.isArray(chatOverview.threads) && chatOverview.threads.length >= 1);
+    const createdThread = await req('/api/chat/threads', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'U-Boot TFTP Debug', provider: 'codex', model: 'gpt-5.4' }),
+    });
+    assert.strictEqual(createdThread.provider, 'codex');
+    assert.strictEqual(createdThread.model, 'gpt-5.4');
+    const updatedThread = await req(`/api/chat/threads/${createdThread.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ provider: 'agy', model: 'gemini-4-neon' }),
+    });
+    assert.strictEqual(updatedThread.provider, 'agy');
+    assert.strictEqual(updatedThread.model, 'gemini-4-neon');
+    await req(`/api/chat/threads/${createdThread.id}`, { method: 'DELETE' });
+    console.log('[PASS] Built-in AI Chat multi-thread, provider & model switching OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

@@ -1,7 +1,7 @@
 {
   "name": "boardpilot",
   "displayName": "BoardPilot Embedded Debugger",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Collaborative embedded debugging plugin for Antigravity: multi-Serial, multi-Telnet, live visual terminal sync, automatic serial release during flashing, log diagnostics, and AI-to-User hardware handoff alerts.",
   "author": {
     "name": "7Spaces",

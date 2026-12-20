@@ -20,7 +20,7 @@
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">BP</span>
           <span class="brand-name">BoardPilot</span>
-          <span class="brand-ver">v0.2</span>
+          <span class="brand-ver">v0.3</span>
         </div>
         <div class="divider-v"></div>
         <label class="sr-only" for="project-select">Project</label>
@@ -101,19 +101,69 @@
       <!-- Right Inspector Drawer -->
       <aside id="inspector-drawer" class="inspector">
         <div class="inspector-tabs" role="tablist">
-          <button class="itab active" data-tab="mcp">AI / MCP</button>
+          <button class="itab active" data-tab="chat">AI Chat</button>
+          <button class="itab" data-tab="mcp">MCP</button>
           <button class="itab" data-tab="build">Build</button>
           <button class="itab" data-tab="diag">Diag</button>
           <button class="itab" data-tab="files">Files</button>
           <button class="itab" data-tab="prompts">Alerts</button>
         </div>
 
+        <!-- Tab: Built-in AI Chat (Antigravity / Codex) -->
+        <div id="panel-chat" class="ipanel chat-panel active">
+          <div class="chat-toolbar">
+            <div class="chat-row">
+              <select id="chat-thread-select" class="chat-select" title="Switch conversation"></select>
+              <button id="btn-chat-new" class="btn btn-xs btn-primary" title="Start a new independent conversation">+ New</button>
+              <button id="btn-chat-del" class="btn btn-xs btn-ghost" title="Delete current conversation">&times;</button>
+            </div>
+            <div class="chat-row">
+              <select id="chat-provider-select" class="chat-select-sm" title="Local CLI Provider (uses your signed-in account)">
+                <option value="agy">Antigravity (agy)</option>
+                <option value="codex">Codex (codex)</option>
+              </select>
+              <select id="chat-model-select" class="chat-select" title="Model"></select>
+              <button id="btn-chat-detect" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex CLIs & auto-link MCP">↻</button>
+            </div>
+            <div id="chat-provider-status" class="chat-status-bar"></div>
+            <details id="chat-wsl-box" class="chat-wsl-box hidden">
+              <summary>WSL Execution (Windows → WSL project)</summary>
+              <div class="chat-wsl-inner">
+                <label class="checkbox-field">
+                  <input id="chat-use-wsl" type="checkbox" />
+                  <span>Run agy/codex inside WSL</span>
+                </label>
+                <div class="field-row">
+                  <select id="chat-wsl-distro" class="chat-select-sm"></select>
+                  <input id="chat-wsl-path" type="text" placeholder="/home/user/firmware" />
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div id="chat-messages" class="chat-messages"></div>
+
+          <div class="chat-composer">
+            <div class="chat-quote-bar">
+              <div id="chat-quotes" class="chat-quotes"></div>
+              <button id="btn-quote-terminal" type="button" class="btn btn-xs btn-ghost" title="Quote selected terminal text (or last 40 lines if nothing selected)">+ Quote Log</button>
+            </div>
+            <form id="form-chat" class="chat-input-wrap">
+              <textarea id="chat-input" class="chat-textarea" rows="2" placeholder="Ask Antigravity / Codex to debug, edit code, flash via U-Boot/TFTP... (Enter to send, Shift+Enter newline)"></textarea>
+              <div class="chat-send-col">
+                <button id="btn-chat-send" type="submit" class="btn btn-sm btn-primary">Send</button>
+                <button id="btn-chat-stop" type="button" class="btn btn-sm btn-danger hidden">Stop</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
         <!-- Tab: AI / MCP -->
-        <div id="panel-mcp" class="ipanel active">
+        <div id="panel-mcp" class="ipanel">
           <div class="panel-block">
             <div class="block-title">MCP Integration (Codex &amp; Antigravity)</div>
             <p class="muted">
-              Connect Codex CLI or Antigravity to BoardPilot so AI can read/send serial &amp; Telnet logs, enter U-Boot in &lt;10ms, symbolize crashes, flash safely, and ask approval before dangerous flash erase commands.
+              BoardPilot auto-links local Antigravity and Codex MCP configs on startup. You can also copy configs manually below for remote/WSL environments.
             </p>
             <div class="kv-row">
               <span class="kv-key">HTTP MCP</span>
@@ -175,10 +225,13 @@
           <div class="panel-block">
             <div class="block-head">
               <span class="block-title">Automated Log Analysis</span>
-              <button id="btn-run-diag" class="btn btn-xs btn-primary">Analyze Active</button>
+              <div class="side-actions">
+                <button id="btn-diag-ask-ai" class="btn btn-xs btn-secondary">Quote to AI</button>
+                <button id="btn-run-diag" class="btn btn-xs btn-primary">Analyze</button>
+              </div>
             </div>
             <div id="diag-summary" class="diag-summary muted">
-              Click "Analyze Active" to scan the active terminal for HardFaults, panics, watchdogs, I2C/SPI errors, and baud rate mismatches.
+              Click "Analyze" to scan the active terminal for HardFaults, panics, watchdogs, I2C/SPI errors, and baud rate mismatches.
             </div>
           </div>
           <div id="diag-findings" class="findings-list"></div>
