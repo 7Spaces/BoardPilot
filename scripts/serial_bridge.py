@@ -95,13 +95,13 @@ def open_pyserial(port, baudrate, databits=8, parity="N", stopbits=1):
     try:
         stdin_fd = sys.stdin.fileno()
         while not stop.is_set():
-            r, _, _ = select.select([stdin_fd], [], [], 0.1)
-            if stdin_fd in r:
-                chunk = os.read(stdin_fd, 4096)
-                if not chunk:
-                    break
-                ser.write(chunk)
-                ser.flush()
+            chunk = os.read(stdin_fd, 4096)
+            if not chunk:
+                break
+            ser.write(chunk)
+            ser.flush()
+    except OSError:
+        pass
     finally:
         stop.set()
         try:

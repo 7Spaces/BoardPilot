@@ -9,6 +9,7 @@ const { stripAnsi } = require('./analyzer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const BRIDGE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'serial_bridge.py');
+const PYTHON_BIN = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 const MAX_BUFFER_ENTRIES = 2000;
 
 /**
@@ -321,7 +322,7 @@ class SessionManager {
 
   listPorts() {
     return new Promise((resolve) => {
-      const py = spawn('python3', [BRIDGE_SCRIPT, 'list'], {
+      const py = spawn(PYTHON_BIN, [BRIDGE_SCRIPT, 'list'], {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let out = '';
@@ -491,7 +492,7 @@ class SessionManager {
 
     const { port, baudRate, dataBits, parity, stopBits } = session.config;
     const proc = spawn(
-      'python3',
+      PYTHON_BIN,
       [BRIDGE_SCRIPT, 'open', port, String(baudRate), String(dataBits), parity, String(stopBits)],
       { stdio: ['pipe', 'pipe', 'pipe'] }
     );
