@@ -90,8 +90,10 @@ def open_pyserial(port, baudrate, databits=8, parity="N", stopbits=1):
     def reader():
         while not stop.is_set():
             try:
-                data = ser.read(4096)
+                data = ser.read(ser.in_waiting or 1)
                 if data:
+                    if ser.in_waiting:
+                        data += ser.read(ser.in_waiting)
                     sys.stdout.buffer.write(data)
                     sys.stdout.buffer.flush()
             except Exception as e:

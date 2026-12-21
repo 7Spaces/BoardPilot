@@ -221,15 +221,20 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_read',
-    description: 'Read buffered output from a Serial or Telnet session (optionally starting after a sequence cursor). Each entry includes millisecond timestamps.',
+    description: 'Read buffered or incremental output from a Serial or Telnet session using sequence cursors (after_seq or named cursor_id), regex filtering, byte limits, and repeat-line deduplication.',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string' },
+        sessionId: { type: 'string', description: 'Session ID (omit to use first active session)' },
         sinceSeq: { type: 'number', description: 'Return only entries with seq > sinceSeq' },
-        maxEntries: { type: 'number', description: 'Maximum entries to return (default 200)' },
+        after_seq: { type: 'number', description: 'Alias for sinceSeq' },
+        cursor_id: { type: 'string', description: 'Named AI cursor ID to automatically track last read seq per session' },
+        limit: { type: 'number', description: 'Maximum entries to return (default 200)' },
+        maxEntries: { type: 'number', description: 'Alias for limit' },
+        pattern: { type: 'string', description: 'Optional regex or substring filter' },
+        max_bytes: { type: 'number', description: 'Optional UTF-8 byte cap for returned text' },
+        dedupe: { type: 'boolean', description: 'Merge consecutive identical lines with (xN)' },
       },
-      required: ['sessionId'],
     },
   },
   {
@@ -608,7 +613,151 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'boardpilot_exec',
+    description: 'Atomically execute one command (or sequential batch of commands) on a Serial/Telnet session, wait for shell prompt (Linux/U-Boot/MSH) or idle, and return clean stdout, elapsed_ms, and success in a single MCP call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID (omit for first connected session)' },
+        command: { type: 'string', description: 'Single command to execute (e.g. "free -m")' },
+        commands: { type: 'array', items: { type: 'string' }, description: 'Batch of commands to run sequentially' },
+        timeout_ms: { type: 'number', description: 'Timeout per command in ms (default 3000)' },
+        wait_prompt: { type: 'boolean', description: 'Wait for shell prompt (default true)' },
+        stop_on_error: { type: 'boolean', description: 'Stop batch early if a command times out (default false)' },
+        lineEnding: { type: 'string', description: 'Line ending (default \\r\\n)' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_trigger',
+    description: 'Manage event-driven local triggers that run immediately when serial/Telnet output matches a regex (e.g. press space on "Hit any key", capture snapshot on "Kernel panic").',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'Trigger management action (default list)' },
+        id: { type: 'string', description: 'Trigger ID (for remove)' },
+        name: { type: 'string', description: 'Human-readable trigger name' },
+        sessionId: { type: 'string', description: 'Target session ID or "*" for all sessions (default "*")' },
+        pattern: { type: 'string', description: 'Regex pattern to match incoming device logs' },
+        triggerAction: { type: 'string', enum: ['send', 'notify', 'lock', 'snapshot'], description: 'Action to execute when matched (default send)' },
+        payload: { type: 'string', description: 'Payload to send when triggerAction is "send"' },
+        lineEnding: { type: 'string', description: 'Line ending for "send" action (default \\r\\n)' },
+        cooldown_ms: { type: 'number', description: 'Minimum ms between triggers (default 1000)' },
+        once: { type: 'boolean', description: 'Disable trigger after firing once' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_open',
+    description: 'Open or focus the BoardPilot debugging panel (returns panel URL for Codex built-in browser and ensures backend is running).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Optional session ID to focus' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_status',
+    description: 'Get unified BoardPilot status: available serial ports, active sessions, control mode, active project, and active triggers.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'boardpilot_connect',
+    description: 'Connect to a Serial port or Telnet host.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['serial', 'telnet'], description: 'Connection type (default serial)' },
+        port: { type: 'string', description: 'Serial port path (e.g. COM13, /dev/ttyUSB0, VIRTUAL://UART0)' },
+        baudRate: { type: 'number', description: 'Serial baud rate (default 115200)' },
+        host: { type: 'string', description: 'Telnet host (when type=telnet)' },
+        telnetPort: { type: 'number', description: 'Telnet TCP port (default 23)' },
+        virtual: { type: 'boolean', description: 'Use virtual simulator' },
+        name: { type: 'string', description: 'Optional display name' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_disconnect',
+    description: 'Close, pause, resume, or reconnect a Serial/Telnet session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target session ID' },
+        action: { type: 'string', enum: ['close', 'pause', 'resume', 'reconnect'], description: 'Action (default close)' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  {
+    name: 'boardpilot_wait',
+    description: 'Wait for a regex pattern in a session log (with optional timeout and sinceSeq).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        pattern: { type: 'string' },
+        timeoutMs: { type: 'number' },
+        sinceSeq: { type: 'number' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'boardpilot_control',
+    description: 'Manage User/AI control mode (manual/collaborative/autopilot) or acquire/release session locks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'set_mode', 'take', 'release'], description: 'Control action' },
+        mode: { type: 'string', enum: ['manual', 'collaborative', 'autopilot'] },
+        sessionId: { type: 'string', description: 'Session ID or "*"' },
+        reason: { type: 'string' },
+        ttlMs: { type: 'number' },
+        force: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'boardpilot_workflow',
+    description: 'Run a closed-loop build/flash/verify/analyze workflow with automatic serial pause/resume and control lock.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string' },
+        sessionId: { type: 'string' },
+        verifyPattern: { type: 'string' },
+        timeoutMs: { type: 'number' },
+        lockSession: { type: 'boolean' },
+      },
+    },
+  },
 ];
+
+const PLUGIN_CORE_TOOLS = new Set([
+  'boardpilot_open',
+  'boardpilot_open_workbench',
+  'boardpilot_status',
+  'boardpilot_connect',
+  'boardpilot_disconnect',
+  'boardpilot_send',
+  'boardpilot_read',
+  'boardpilot_exec',
+  'boardpilot_wait',
+  'boardpilot_control',
+  'boardpilot_trigger',
+  'boardpilot_analyze_logs',
+  'boardpilot_workflow',
+  'boardpilot_request_user_action',
+  // App-only UI helpers (hidden from LLM by visibility: ['app'])
+  'boardpilot_ui_poll',
+  'boardpilot_ui_send',
+  'boardpilot_ui_resolve_guard',
+  'boardpilot_ui_resolve_prompt',
+]);
 
 function buildMcpConfigs(serverUrl) {
   const mcpEntry = path.resolve(__dirname, '..', 'mcp', 'server.js');
@@ -752,12 +901,22 @@ class McpDispatcher {
           });
           break;
         }
-        case 'boardpilot_read':
-          result = this.sessionManager.read(args.sessionId, {
+        case 'boardpilot_read': {
+          const sessions = this.sessionManager.list();
+          const targetId = args.sessionId || sessions.find((s) => s.status === 'connected')?.id || sessions[0]?.id;
+          if (!targetId) throw new Error('No active session available to read.');
+          result = this.sessionManager.read(targetId, {
             sinceSeq: args.sinceSeq,
+            after_seq: args.after_seq,
+            cursor_id: args.cursor_id,
+            limit: args.limit,
             maxEntries: args.maxEntries,
+            pattern: args.pattern,
+            max_bytes: args.max_bytes,
+            dedupe: args.dedupe,
           });
           break;
+        }
         case 'boardpilot_search_saved_logs':
           result = this.sessionManager.searchSavedLog(args.sessionId, {
             query: args.query || '',
@@ -1175,6 +1334,119 @@ class McpDispatcher {
           }
           break;
         }
+        case 'boardpilot_exec': {
+          const sessions = this.sessionManager.list();
+          const targetId = args.sessionId || sessions.find((s) => s.status === 'connected')?.id || sessions[0]?.id;
+          if (!targetId) throw new Error('No active session available for exec.');
+          const cmdSummary = Array.isArray(args.commands) ? args.commands.join(' && ') : (args.command || '');
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'serialWrite',
+            command: cmdSummary,
+            sessionId: targetId,
+            channel: 'serial',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
+          const rawEol = args.lineEnding !== undefined ? String(args.lineEnding) : '\r\n';
+          const normalizedEol = rawEol.replace(/\\r/g, '\r').replace(/\\n/g, '\n');
+          if (Array.isArray(args.commands) && args.commands.length > 0) {
+            result = await this.sessionManager.execBatch(targetId, args.commands, {
+              timeout_ms: args.timeout_ms,
+              wait_prompt: args.wait_prompt,
+              stop_on_error: args.stop_on_error,
+              lineEnding: normalizedEol,
+              source: 'ai',
+            });
+          } else {
+            result = await this.sessionManager.exec(targetId, {
+              command: args.command || '',
+              timeout_ms: args.timeout_ms,
+              wait_prompt: args.wait_prompt,
+              lineEnding: normalizedEol,
+              source: 'ai',
+            });
+          }
+          break;
+        }
+        case 'boardpilot_trigger': {
+          const act = args.action || 'list';
+          if (act === 'add') {
+            const rawEol = args.lineEnding !== undefined ? String(args.lineEnding) : '\r\n';
+            result = this.sessionManager.addTrigger({
+              id: args.id,
+              name: args.name,
+              sessionId: args.sessionId || '*',
+              pattern: args.pattern,
+              action: args.triggerAction || 'send',
+              payload: args.payload,
+              lineEnding: rawEol.replace(/\\r/g, '\r').replace(/\\n/g, '\n'),
+              cooldown_ms: args.cooldown_ms,
+              once: args.once,
+            });
+          } else if (act === 'remove') {
+            result = this.sessionManager.removeTrigger(args.id);
+          } else {
+            result = { triggers: this.sessionManager.listTriggers() };
+          }
+          break;
+        }
+        case 'boardpilot_open':
+          return this.callTool('boardpilot_open_panel', args);
+        case 'boardpilot_status': {
+          const ports = await this.sessionManager.listPorts();
+          result = {
+            ok: true,
+            controlMode: this.sessionManager.getControlMode().mode,
+            activeProject: this.projectManager.getActive(),
+            sessions: this.sessionManager.list(),
+            ports,
+            triggers: this.sessionManager.listTriggers(),
+          };
+          break;
+        }
+        case 'boardpilot_connect': {
+          if (args.type === 'telnet') {
+            return this.callTool('boardpilot_open_telnet', {
+              host: args.host || '127.0.0.1',
+              port: args.telnetPort || 23,
+              virtual: args.virtual,
+              name: args.name,
+            });
+          }
+          return this.callTool('boardpilot_open_serial', {
+            port: args.port || 'VIRTUAL://UART0',
+            baudRate: args.baudRate || 115200,
+            name: args.name,
+          });
+        }
+        case 'boardpilot_disconnect': {
+          const act = args.action || 'close';
+          if (act === 'pause') return this.callTool('boardpilot_pause_serial', { sessionId: args.sessionId });
+          if (act === 'resume') return this.callTool('boardpilot_resume_serial', { sessionId: args.sessionId });
+          if (act === 'reconnect') return this.callTool('boardpilot_reconnect_session', { sessionId: args.sessionId });
+          return this.callTool('boardpilot_close_session', { sessionId: args.sessionId });
+        }
+        case 'boardpilot_wait':
+          return this.callTool('boardpilot_watch_log', args);
+        case 'boardpilot_control': {
+          const act = args.action;
+          if (act === 'get') {
+            result = {
+              mode: this.sessionManager.getControlMode().mode,
+              sessions: this.sessionManager.list().map((s) => ({ id: s.id, name: s.name, controlLock: s.controlLock })),
+            };
+            break;
+          }
+          if (act === 'set_mode') return this.callTool('boardpilot_set_control_mode', { mode: args.mode });
+          if (act === 'take') return this.callTool('boardpilot_take_control', args);
+          if (act === 'release') return this.callTool('boardpilot_release_control', args);
+          throw new Error(`Unknown control action: ${act}`);
+        }
+        case 'boardpilot_workflow':
+          return this.callTool('boardpilot_run_workflow', args);
         default:
           throw new Error(`Unknown MCP tool: ${name}`);
       }
@@ -1213,7 +1485,7 @@ class McpDispatcher {
             },
             serverInfo: {
               name: 'BoardPilot MCP',
-              version: '0.5.0',
+              version: '0.7.0',
             },
           },
         };
@@ -1224,10 +1496,12 @@ class McpDispatcher {
       }
 
       if (method === 'tools/list') {
+        const isPlugin = (process.env.BOARDPILOT_MODE || '').toLowerCase() === 'plugin';
+        const tools = isPlugin ? MCP_TOOLS.filter((t) => PLUGIN_CORE_TOOLS.has(t.name)) : MCP_TOOLS;
         return {
           jsonrpc: '2.0',
           id,
-          result: { tools: MCP_TOOLS },
+          result: { tools },
         };
       }
 

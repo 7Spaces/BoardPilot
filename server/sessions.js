@@ -348,6 +348,8 @@ class SessionManager {
     this.settingsManager = settingsManager;
     this.sessions = new Map(); // id -> session
     this.waiters = new Set(); // active waitFor promises
+    this.cursors = new Map(); // `${cursorId}:${sessionId}` -> lastSeq
+    this.triggers = new Map(); // id -> trigger config
     this.controlMode = 'collaborative'; // 'manual' | 'collaborative' | 'autopilot'
   }
 
@@ -624,6 +626,9 @@ class SessionManager {
     this._appendDiskLog(s, entry);
     this.eventBus.emit('session_data', { sessionId: s.id, entry });
     this._checkWaiters(s.id, entry);
+    if (source === 'device') {
+      this._runTriggers(s, entry);
+    }
     return entry;
   }
 
@@ -908,15 +913,83 @@ class SessionManager {
   read(id, options = {}) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
-    const sinceSeq = Number(options.sinceSeq || 0);
-    const maxEntries = Number(options.maxEntries || 200);
-    const filtered = sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer;
-    const entries = filtered.slice(-maxEntries);
-    const text = entries.map((e) => stripAnsi(e.text)).join('');
+
+    const cursorId = options.cursorId || options.cursor_id || null;
+    const cursorKey = cursorId ? `${cursorId}:${id}` : null;
+    const explicitSeq = options.after_seq ?? options.afterSeq ?? options.sinceSeq;
+    const sinceSeq = explicitSeq !== undefined
+      ? Number(explicitSeq)
+      : (cursorKey && this.cursors.has(cursorKey) ? this.cursors.get(cursorKey) : 0);
+
+    const maxEntries = Number(options.limit || options.maxEntries || 200);
+    const maxBytes = Number(options.max_bytes || options.maxBytes || 0);
+    const sinceTs = Number(options.since_ts || options.sinceTs || 0);
+    const untilTs = Number(options.until_ts || options.untilTs || 0);
+    const dedupe = Boolean(options.dedupe);
+    const patternStr = options.pattern ? String(options.pattern) : '';
+    let filterRe = null;
+    if (patternStr) {
+      try {
+        filterRe = new RegExp(patternStr, 'i');
+      } catch {
+        filterRe = null;
+      }
+    }
+
+    let droppedLines = 0;
+    if (sinceSeq > 0 && s.buffer.length > 0 && s.buffer[0].seq > sinceSeq + 1) {
+      droppedLines = s.buffer[0].seq - sinceSeq - 1;
+    }
+
+    let filtered = sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer;
+    if (sinceTs > 0) filtered = filtered.filter((e) => e.ts >= sinceTs);
+    if (untilTs > 0) filtered = filtered.filter((e) => e.ts <= untilTs);
+    if (filterRe) {
+      filtered = filtered.filter((e) => filterRe.test(stripAnsi(e.text)));
+    } else if (patternStr) {
+      const needle = patternStr.toLowerCase();
+      filtered = filtered.filter((e) => stripAnsi(e.text).toLowerCase().includes(needle));
+    }
+
+    let entries = filtered.slice(-maxEntries);
+    if (dedupe && entries.length > 1) {
+      const merged = [];
+      for (const e of entries) {
+        const clean = stripAnsi(e.text).trim();
+        const prev = merged[merged.length - 1];
+        if (prev && prev._clean === clean && clean.length > 0) {
+          prev._repeat = (prev._repeat || 1) + 1;
+          prev.seq = e.seq;
+          prev.ts = e.ts;
+          prev.tsStr = e.tsStr;
+          prev.text = `${e.text.replace(/[\r\n]+$/, '')} (x${prev._repeat})\r\n`;
+        } else {
+          merged.push({ ...e, _clean: clean, _repeat: 1 });
+        }
+      }
+      entries = merged.map(({ _clean, _repeat, ...rest }) => rest);
+    }
+
+    let text = entries.map((e) => stripAnsi(e.text)).join('');
+    if (maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
+      const buf = Buffer.from(text, 'utf8');
+      text = buf.subarray(buf.length - maxBytes).toString('utf8');
+    }
+
+    const firstSeq = entries.length > 0 ? entries[0].seq : s.seq;
+    const lastSeq = entries.length > 0 ? entries[entries.length - 1].seq : s.seq;
+    if (cursorKey) {
+      this.cursors.set(cursorKey, lastSeq);
+    }
+
     return {
       sessionId: id,
       status: s.status,
+      first_seq: firstSeq,
+      last_seq: lastSeq,
       lastSeq: s.seq,
+      new_lines: entries.length,
+      dropped_lines: droppedLines,
       entries,
       text,
     };
@@ -1224,6 +1297,206 @@ class SessionManager {
         }
       }
     });
+  }
+
+  exec(id, options = {}) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    const command = String(options.command ?? '');
+    const timeoutMs = Number(options.timeout_ms ?? options.timeoutMs ?? 3000);
+    const idleMs = Number(options.idle_ms ?? options.idleMs ?? 250);
+    const waitPrompt = options.wait_prompt !== false && options.waitPrompt !== false;
+    const lineEnding = options.lineEnding !== undefined ? options.lineEnding : '\r\n';
+    const promptStr = options.promptPattern ||
+      '(?:^|\\r|\\n)\\s*(?:[\\w.-]+@[\\w.-]+:[^#$\\r\\n]*[#$]|root@[^#\\r\\n]*#|#|\\$|=>|U-Boot>|uboot>|boot>|msh\\s*/?>|mcu>)\\s*$';
+    const promptRe = new RegExp(promptStr);
+
+    return new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const startSeq = s.seq;
+      let acc = '';
+      let idleTimer = null;
+      let done = false;
+
+      const cleanOutput = (raw) => {
+        let out = stripAnsi(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        const trimmedCmd = command.trim();
+        if (trimmedCmd && out.startsWith(trimmedCmd)) {
+          const idx = out.indexOf('\n');
+          out = idx >= 0 ? out.slice(idx + 1) : '';
+        }
+        const lines = out.split('\n');
+        if (lines.length > 0 && promptRe.test(lines[lines.length - 1])) {
+          lines.pop();
+        }
+        return lines.join('\n').trim();
+      };
+
+      const finish = (timedOut) => {
+        if (done) return;
+        done = true;
+        clearTimeout(hardTimer);
+        clearTimeout(idleTimer);
+        this.waiters.delete(waiter);
+        resolve({
+          success: !timedOut,
+          command,
+          exit_code: null,
+          elapsed_ms: Date.now() - t0,
+          stdout: cleanOutput(acc),
+          timed_out: timedOut,
+          session: id,
+          startSeq,
+          lastSeq: s.seq,
+        });
+      };
+
+      const waiter = {
+        sessionId: id,
+        onEntry: (entry) => {
+          if (entry.source !== 'device') return;
+          acc += stripAnsi(entry.text);
+          if (waitPrompt && promptRe.test(acc)) {
+            finish(false);
+            return;
+          }
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            if (!waitPrompt) finish(false);
+          }, idleMs);
+        },
+      };
+
+      const hardTimer = setTimeout(() => finish(true), timeoutMs);
+      this.waiters.add(waiter);
+
+      try {
+        this.send(id, command, {
+          source: options.source || 'ai',
+          lineEnding,
+        });
+      } catch (err) {
+        done = true;
+        clearTimeout(hardTimer);
+        clearTimeout(idleTimer);
+        this.waiters.delete(waiter);
+        reject(err);
+      }
+    });
+  }
+
+  async execBatch(id, commands = [], options = {}) {
+    const stopOnError = Boolean(options.stop_on_error ?? options.stopOnError);
+    const results = [];
+    const t0 = Date.now();
+    for (const cmd of commands) {
+      const res = await this.exec(id, { ...options, command: String(cmd) });
+      results.push(res);
+      if (stopOnError && !res.success) break;
+    }
+    return {
+      success: results.every((r) => r.success),
+      session: id,
+      count: results.length,
+      elapsed_ms: Date.now() - t0,
+      results,
+    };
+  }
+
+  addTrigger(config = {}) {
+    const id = config.id || `trig-${crypto.randomBytes(3).toString('hex')}`;
+    const patternStr = String(config.pattern || '').trim();
+    if (!patternStr) throw new Error('pattern is required for trigger');
+    // Validate regex
+    new RegExp(patternStr, config.flags || 'i');
+    const trig = {
+      id,
+      name: String(config.name || patternStr.slice(0, 32)),
+      sessionId: config.sessionId || config.session || '*',
+      pattern: patternStr,
+      flags: config.flags || 'i',
+      action: ['send', 'notify', 'lock', 'snapshot'].includes(config.action) ? config.action : 'send',
+      payload: config.payload !== undefined ? String(config.payload) : '',
+      lineEnding: config.lineEnding !== undefined ? String(config.lineEnding) : '\r\n',
+      cooldownMs: Number(config.cooldownMs ?? config.cooldown_ms ?? 1000),
+      once: Boolean(config.once),
+      enabled: config.enabled !== false,
+      hitCount: 0,
+      lastHitAt: null,
+      lastMatch: null,
+      snapshots: [],
+    };
+    this.triggers.set(id, trig);
+    this.eventBus.emit('trigger_updated', { triggers: this.listTriggers() });
+    return trig;
+  }
+
+  removeTrigger(id) {
+    const ok = this.triggers.delete(id);
+    if (ok) {
+      this.eventBus.emit('trigger_updated', { triggers: this.listTriggers() });
+    }
+    return { ok, id };
+  }
+
+  listTriggers() {
+    return Array.from(this.triggers.values()).map(({ snapshots, ...rest }) => ({
+      ...rest,
+      snapshotCount: snapshots.length,
+    }));
+  }
+
+  _runTriggers(s, entry) {
+    if (this.triggers.size === 0) return;
+    const clean = stripAnsi(entry.text);
+    const now = Date.now();
+    for (const trig of this.triggers.values()) {
+      if (!trig.enabled) continue;
+      if (trig.sessionId !== '*' && trig.sessionId !== s.id) continue;
+      if (trig.lastHitAt && now - trig.lastHitAt < trig.cooldownMs) continue;
+
+      let re;
+      try {
+        re = new RegExp(trig.pattern, trig.flags);
+      } catch {
+        continue;
+      }
+      const m = clean.match(re);
+      if (!m) continue;
+
+      trig.hitCount += 1;
+      trig.lastHitAt = now;
+      trig.lastMatch = m[0];
+      if (trig.once) trig.enabled = false;
+
+      if (trig.action === 'send') {
+        try {
+          this.send(s.id, trig.payload, { source: 'ai', lineEnding: trig.lineEnding });
+        } catch {
+          // ignore if locked/manual
+        }
+      } else if (trig.action === 'lock') {
+        try {
+          this.takeControl(s.id, { owner: 'ai', reason: `Trigger: ${trig.name}`, force: true });
+        } catch {
+          // ignore
+        }
+      } else if (trig.action === 'snapshot') {
+        const snap = s.buffer.slice(-100).map((e) => `[${e.tsStr}] ${stripAnsi(e.text)}`).join('');
+        trig.snapshots.push({ ts: now, match: m[0], sessionId: s.id, log: snap });
+        if (trig.snapshots.length > 10) trig.snapshots.shift();
+      }
+
+      this._pushEntry(s, 'system', `[TRIGGER:${trig.name}] matched "${m[0]}" -> ${trig.action}\r\n`);
+      this.eventBus.emit('trigger_fired', {
+        triggerId: trig.id,
+        name: trig.name,
+        sessionId: s.id,
+        match: m[0],
+        action: trig.action,
+        ts: now,
+      });
+    }
   }
 
   _checkWaiters(sessionId, entry) {

@@ -231,6 +231,18 @@ function createBoardPilotServer(options = {}) {
     owner: req.body?.owner,
     force: req.body?.force,
   })));
+  app.post('/api/sessions/:id/exec', wrap((req) => {
+    const body = req.body || {};
+    if (Array.isArray(body.commands)) {
+      return sessionManager.execBatch(req.params.id, body.commands, body);
+    }
+    return sessionManager.exec(req.params.id, body);
+  }));
+
+  // Local event triggers
+  app.get('/api/triggers', wrap(() => ({ triggers: sessionManager.listTriggers() })));
+  app.post('/api/triggers', wrap((req) => sessionManager.addTrigger(req.body || {})));
+  app.delete('/api/triggers/:id', wrap((req) => sessionManager.removeTrigger(req.params.id)));
 
   // Log analyzer & Crash Symbolizer (addr2line)
   app.get('/api/sessions/:id/analyze', wrap((req) => {
@@ -386,10 +398,16 @@ function createBoardPilotServer(options = {}) {
     'chat_done',
     'chat_stopped',
     'control_mode_changed',
+    'trigger_updated',
+    'trigger_fired',
   ];
   for (const ev of events) {
     eventBus.on(ev, (payload) => broadcast(ev, payload));
   }
+
+  const runtimeMode = (options.mode || process.env.BOARDPILOT_MODE || 'standalone').toLowerCase() === 'plugin'
+    ? 'plugin'
+    : 'standalone';
 
   wss.on('connection', (ws, req) => {
     const requiredToken = settingsManager.getEffectiveToken();
@@ -411,11 +429,13 @@ function createBoardPilotServer(options = {}) {
       JSON.stringify({
         type: 'snapshot',
         payload: {
+          mode: runtimeMode,
           projects: projectManager.list(),
           settings: settingsManager.get(),
           chat: chatManager.getOverview(),
           sessions: sessionManager.list(),
           controlMode: sessionManager.getControlMode().mode,
+          triggers: sessionManager.listTriggers(),
           prompts: prompts.list(),
           guardApprovals: guard.list(),
           audit: guard.getAudit(60),
@@ -447,7 +467,11 @@ function createBoardPilotServer(options = {}) {
     });
   });
 
-  if (process.env.NO_DEMO_SESSION !== '1' && !options.noDemoSession) {
+  const shouldOpenDemo =
+    process.env.NO_DEMO_SESSION !== '1' &&
+    !options.noDemoSession &&
+    (runtimeMode !== 'plugin' || process.env.DEMO_SESSION === '1');
+  if (shouldOpenDemo) {
     sessionManager.openSerial({
       id: 'demo-uart0',
       name: 'UART0 Console',

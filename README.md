@@ -106,7 +106,9 @@ npm run setup:codex
    npm start
    ```
 2. 在 Codex Desktop 中使用内置浏览器面板打开 `http://127.0.0.1:3456`（或对 Codex 说：`使用内置浏览器打开 http://127.0.0.1:3456，保持调试面板可见，通过 BoardPilot MCP 操作开发板`）。
-3. **三种人机控制模式**（顶部栏可随时切换）：
+3. **两种运行模式（`Standalone` 独立版 vs `Plugin` 插件精简版）**：
+   - `BOARDPILOT_MODE=plugin`（`.mcp.json` / `mcp.json` 默认启用）：MCP 工具集收敛为约 14 个核心工具（兼容旧工具调用），前端隐藏与 IDE 重复的 `Files` / `AI Chat` / `MCP` 面板，且默认不自动打开虚拟串口（需演示时可加 `DEMO_SESSION=1`）。
+4. **三种人机控制模式**（顶部栏可随时切换）：
    - **Manual**：用户读写，AI 只读观察
    - **Collaborative（默认）**：人机共享会话，烧录/重启/交互命令期间通过会话锁防输入干扰
    - **Autopilot**：AI 自动执行闭环，用户可随时点击切换回 Manual 接管
@@ -117,17 +119,14 @@ npm run setup:codex
 
 | 工具名 | 说明 |
 | --- | --- |
-| `boardpilot_start` / `boardpilot_open_panel` / `boardpilot_open_workbench` | 确保后台服务启动、获取调试面板地址、打开交互工作台 |
-| `boardpilot_set_control_mode` / `boardpilot_take_control` / `boardpilot_release_control` | 切换 `Manual` / `Collaborative` / `Autopilot` 模式，申请与释放会话锁 |
-| `boardpilot_list_projects` / `boardpilot_select_project` / `boardpilot_update_project` | 查看/切换/更新项目配置 |
-| `boardpilot_list_ports` / `boardpilot_list_sessions` | 扫描串口、列出活跃会话 |
-| `boardpilot_open_serial` / `boardpilot_open_telnet` / `boardpilot_close_session` | 打开/关闭串口与 Telnet |
-| `boardpilot_pause_serial` / `boardpilot_resume_serial` | 烧录前释放串口（保留终端标签页）、烧录后自动重连 |
-| `boardpilot_send` / `boardpilot_read` / `boardpilot_wait_for` / `boardpilot_watch_log` | 发送命令（实时同步显示 `[AI]` 标签）、读取与持续监听日志 |
+| `boardpilot_open` / `boardpilot_open_workbench` | 确保后台服务启动、获取调试面板地址或打开交互工作台 |
+| `boardpilot_status` / `boardpilot_connect` / `boardpilot_disconnect` | 统一查询端口与会话状态、打开/关闭/暂停/重连串口与 Telnet |
+| `boardpilot_control` | 切换 `Manual` / `Collaborative` / `Autopilot` 模式，申请与释放会话锁 |
+| `boardpilot_exec` | **原子/批量命令执行**：一次调用完成发送、等待提示符（Linux/U-Boot/MSH）并提取干净 `stdout` 与耗时 |
+| `boardpilot_send` / `boardpilot_read` / `boardpilot_wait` | 发送命令、**增量游标读取**（`after_seq`/`cursor_id`/`pattern`/`max_bytes`/`dedupe`）、持续监听日志 |
+| `boardpilot_trigger` | **本地事件触发器**：数据到达时零轮询即时匹配（如遇到 `Hit any key` 自动发空格、`Kernel panic` 自动抓现场） |
 | `boardpilot_analyze_logs` | 自动诊断异常、崩溃与外设错误 |
-| `boardpilot_list_files` / `boardpilot_read_file` / `boardpilot_write_file` | 读取并修改项目源码 |
-| `boardpilot_run_command` | 按当前板型执行任意编译/烧录命令（支持 `releaseSerial=true`） |
-| `boardpilot_build` / `boardpilot_flash` / `boardpilot_build_flash_verify` / `boardpilot_run_workflow` | 编译、烧录与一键闭环调试验证 |
+| `boardpilot_workflow` / `boardpilot_build_flash_verify` | 编译、烧录与一键闭环调试验证 |
 | `boardpilot_request_user_action` | 提醒用户在板子/串口上执行人工操作并等待继续 |
 
 ---

@@ -264,6 +264,12 @@ html, body {
   color: #2ea8a0;
 }
 
+body.mode-plugin .itab[data-tab="chat"],
+body.mode-plugin .itab[data-tab="files"],
+body.mode-plugin .itab[data-tab="mcp"] {
+  display: none !important;
+}
+
 .conn-pill {
   display: inline-flex;
   align-items: center;

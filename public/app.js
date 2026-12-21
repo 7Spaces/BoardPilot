@@ -196,6 +196,13 @@
       if (payload.testRuns) state.testRuns = payload.testRuns;
       if (payload.audit) state.audit = payload.audit;
       if (payload.controlMode) state.controlMode = payload.controlMode;
+      const urlMode = new URLSearchParams(window.location.search).get('mode');
+      const isPluginMode = (urlMode || payload.mode || 'standalone') === 'plugin';
+      state.uiMode = isPluginMode ? 'plugin' : 'standalone';
+      document.body.classList.toggle('mode-plugin', isPluginMode);
+      if (isPluginMode && $('.itab.active')?.dataset?.tab === 'chat') {
+        switchInspectorTab('diag');
+      }
 
       state.sessions.clear();
       for (const s of payload.sessions || []) {
