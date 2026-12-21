@@ -659,9 +659,13 @@ class McpDispatcher {
             result = { ok: false, ...gate };
             break;
           }
+          const rawLineEnding = args.lineEnding !== undefined ? String(args.lineEnding) : '\r\n';
+          const normalizedLineEnding = rawLineEnding
+            .replace(/\\r/g, '\r')
+            .replace(/\\n/g, '\n');
           result = this.sessionManager.send(args.sessionId, args.data || '', {
             source: 'ai',
-            lineEnding: args.lineEnding !== undefined ? args.lineEnding : '\r\n',
+            lineEnding: normalizedLineEnding,
             hex: args.hex,
             control: args.control,
           });

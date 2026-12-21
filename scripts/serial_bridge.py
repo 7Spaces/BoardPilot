@@ -66,14 +66,25 @@ def list_ports():
 
 
 def open_pyserial(port, baudrate, databits=8, parity="N", stopbits=1):
-    ser = serial.Serial(
-        port=port,
-        baudrate=int(baudrate),
-        bytesize=int(databits),
-        parity=parity.upper(),
-        stopbits=float(stopbits),
-        timeout=0.05,
-    )
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = int(baudrate)
+    ser.bytesize = int(databits)
+    ser.parity = parity.upper()
+    ser.stopbits = float(stopbits)
+    ser.timeout = 0.05
+    ser.rtscts = False
+    ser.dsrdtr = False
+    ser.xonxoff = False
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
     stop = threading.Event()
 
     def reader():
