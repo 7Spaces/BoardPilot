@@ -527,6 +527,87 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'boardpilot_start',
+    description: 'Ensure the BoardPilot backend service is running (auto-started via MCP bridge if needed) and return its local URL, control mode, active project, and open sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'boardpilot_open_panel',
+    description: 'Return the BoardPilot Web Workbench URL (and optional focused session query) for opening inside Codex Desktop built-in browser panel or external browser.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Optional session ID to focus in the panel' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_set_control_mode',
+    description: 'Set the collaborative control mode between User and AI: "manual" (user read/write, AI read-only), "collaborative" (shared with session locks), or "autopilot" (AI automated closed-loop, user can take over anytime).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['manual', 'collaborative', 'autopilot'], description: 'Target control mode' },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    name: 'boardpilot_take_control',
+    description: 'Acquire an exclusive AI control lock on a session (or "*" for all active sessions) during flashing, rebooting, or interactive command sequences to prevent concurrent user/AI input collisions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID, or "*" (default) for all active sessions' },
+        reason: { type: 'string', description: 'Short reason shown in the UI (e.g. "Flashing firmware" or "Interactive U-Boot")' },
+        ttlMs: { type: 'number', description: 'Auto-release timeout in ms (default 120000)' },
+        force: { type: 'boolean', description: 'Override existing lock if true' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_release_control',
+    description: 'Release the AI control lock on a session (or "*" for all sessions) so the user can type freely.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID, or "*" (default) for all active sessions' },
+        force: { type: 'boolean', description: 'Force release even if held by another owner' },
+      },
+    },
+  },
+  {
+    name: 'boardpilot_watch_log',
+    description: 'Continuously watch a serial/Telnet session log until a regex pattern matches or timeout expires (auto-selects first connected session if sessionId is omitted).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID (omit to use first connected session)' },
+        pattern: { type: 'string', description: 'Regex pattern to watch for (e.g. "SYSTEM_READY|ERROR|Kernel panic")' },
+        timeoutMs: { type: 'number', description: 'Timeout in ms (default 15000)' },
+        sinceSeq: { type: 'number', description: 'Optional sequence number to start watching from' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'boardpilot_run_workflow',
+    description: 'Execute a complete closed-loop embedded debugging workflow in one call: optionally acquire AI control lock, build, pause serial, flash, resume serial, verify output pattern, analyze logs, and release lock.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: 'Project ID (defaults to active project)' },
+        sessionId: { type: 'string', description: 'Target session ID for verification (omit for first connected session)' },
+        verifyPattern: { type: 'string', description: 'Regex pattern expected after flash/reboot' },
+        timeoutMs: { type: 'number', description: 'Verification timeout in ms (default 20000)' },
+        lockSession: { type: 'boolean', description: 'Acquire AI control lock during workflow (default true)' },
+      },
+    },
+  },
 ];
 
 function buildMcpConfigs(serverUrl) {
@@ -982,6 +1063,114 @@ class McpDispatcher {
             suite: args.suite,
             sessionId: args.sessionId,
           });
+          break;
+        }
+        case 'boardpilot_start': {
+          const baseUrl = (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+          const ports = await this.sessionManager.listPorts();
+          result = {
+            ok: true,
+            url: baseUrl,
+            controlMode: this.sessionManager.getControlMode().mode,
+            activeProject: this.projectManager.getActive(),
+            sessions: this.sessionManager.list(),
+            ports,
+          };
+          break;
+        }
+        case 'boardpilot_open_panel': {
+          const baseUrl = (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+          const sessions = this.sessionManager.list();
+          const activeId = args.sessionId || sessions[0]?.id || null;
+          const url = activeId ? `${baseUrl}/?session=${encodeURIComponent(activeId)}` : baseUrl;
+          result = {
+            ok: true,
+            url,
+            panelUrl: baseUrl,
+            activeSessionId: activeId,
+            controlMode: this.sessionManager.getControlMode().mode,
+            sessions,
+            instruction: 'Open url in Codex Desktop built-in browser panel (or your local browser) to view and interact with the live BoardPilot workbench.',
+          };
+          break;
+        }
+        case 'boardpilot_set_control_mode': {
+          result = this.sessionManager.setControlMode(args.mode);
+          break;
+        }
+        case 'boardpilot_take_control': {
+          result = this.sessionManager.takeControl(args.sessionId || '*', {
+            owner: 'ai',
+            reason: args.reason || 'AI debugging operation',
+            ttlMs: args.ttlMs !== undefined ? args.ttlMs : 120000,
+            force: Boolean(args.force),
+          });
+          break;
+        }
+        case 'boardpilot_release_control': {
+          result = this.sessionManager.releaseControl(args.sessionId || '*', {
+            owner: 'ai',
+            force: Boolean(args.force),
+          });
+          break;
+        }
+        case 'boardpilot_watch_log': {
+          const sessions = this.sessionManager.list();
+          const targetId = args.sessionId || sessions.find((s) => s.status === 'connected')?.id || sessions[0]?.id;
+          if (!targetId) throw new Error('No active session available to watch.');
+          result = await this.sessionManager.waitFor(targetId, args.pattern, {
+            timeoutMs: args.timeoutMs || 15000,
+            sinceSeq: args.sinceSeq,
+          });
+          break;
+        }
+        case 'boardpilot_run_workflow': {
+          const proj = args.projectId ? this.projectManager.getById(args.projectId) : this.projectManager.getActive();
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: 'flashFirmware',
+            command: proj?.flashCmd || 'run_workflow',
+            sessionId: args.sessionId || null,
+            channel: 'flash',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
+          const shouldLock = args.lockSession !== false && this.sessionManager.list().length > 0;
+          const lockTarget = args.sessionId || '*';
+          if (shouldLock) {
+            this.sessionManager.takeControl(lockTarget, {
+              owner: 'ai',
+              reason: 'Closed-loop build/flash/verify workflow',
+              ttlMs: Math.max(120000, (args.timeoutMs || 20000) + 60000),
+              force: true,
+            });
+          }
+          try {
+            const wfResult = await this.builder.buildFlashVerify({
+              projectId: args.projectId,
+              sessionId: args.sessionId,
+              verifyPattern: args.verifyPattern,
+              timeoutMs: args.timeoutMs || 20000,
+            });
+            const sessions = this.sessionManager.list();
+            const diagId = args.sessionId || sessions[0]?.id;
+            let diagnostics = null;
+            if (diagId) {
+              const rd = this.sessionManager.read(diagId, { maxEntries: 300 });
+              diagnostics = analyzeLogs(rd.entries, { maxLines: 300 });
+            }
+            result = { ...wfResult, diagnostics };
+          } finally {
+            if (shouldLock) {
+              try {
+                this.sessionManager.releaseControl(lockTarget, { owner: 'ai', force: true });
+              } catch {
+                // ignore
+              }
+            }
+          }
           break;
         }
         default:

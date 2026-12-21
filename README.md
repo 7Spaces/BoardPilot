@@ -95,19 +95,39 @@ npm run setup:codex
 - **方案 A（推荐）**：BoardPilot 直接跑在 WSL 内，Windows 浏览器访问 `http://127.0.0.1:3456`，用 Windows `usbipd-win` 把 USB 串口透传到 WSL（`usbipd attach --wsl --busid <BUSID>`）。
 - **方案 B（串口留 Windows）**：Windows 运行 `HOST=0.0.0.0 npm start` 管 `COM` 口；WSL 里运行 `npm run setup:antigravity -- --url http://<Windows宿主机IP>:3456`。
 
-### 提供的 MCP 工具一览（22 个）
+## 接入 Codex Desktop（Codex Plugin + 内置浏览器面板）
+
+仓库已内置标准 Codex Plugin 与本地市场清单（[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)、[`.codex-plugin/plugin.json`](.codex-plugin/plugin.json)、[`.mcp.json`](.mcp.json)、[`mcp.json`](mcp.json)）：
+
+1. 在本地执行：
+   ```bash
+   npm install
+   npm run setup:codex
+   npm start
+   ```
+2. 在 Codex Desktop 中使用内置浏览器面板打开 `http://127.0.0.1:3456`（或对 Codex 说：`使用内置浏览器打开 http://127.0.0.1:3456，保持调试面板可见，通过 BoardPilot MCP 操作开发板`）。
+3. **三种人机控制模式**（顶部栏可随时切换）：
+   - **Manual**：用户读写，AI 只读观察
+   - **Collaborative（默认）**：人机共享会话，烧录/重启/交互命令期间通过会话锁防输入干扰
+   - **Autopilot**：AI 自动执行闭环，用户可随时点击切换回 Manual 接管
+
+---
+
+### 提供的 MCP 工具一览
 
 | 工具名 | 说明 |
 | --- | --- |
+| `boardpilot_start` / `boardpilot_open_panel` / `boardpilot_open_workbench` | 确保后台服务启动、获取调试面板地址、打开交互工作台 |
+| `boardpilot_set_control_mode` / `boardpilot_take_control` / `boardpilot_release_control` | 切换 `Manual` / `Collaborative` / `Autopilot` 模式，申请与释放会话锁 |
 | `boardpilot_list_projects` / `boardpilot_select_project` / `boardpilot_update_project` | 查看/切换/更新项目配置 |
 | `boardpilot_list_ports` / `boardpilot_list_sessions` | 扫描串口、列出活跃会话 |
 | `boardpilot_open_serial` / `boardpilot_open_telnet` / `boardpilot_close_session` | 打开/关闭串口与 Telnet |
 | `boardpilot_pause_serial` / `boardpilot_resume_serial` | 烧录前释放串口（保留终端标签页）、烧录后自动重连 |
-| `boardpilot_send` / `boardpilot_read` / `boardpilot_wait_for` | 发送命令（实时同步显示 `[AI]` 标签）、读取日志、等待正则 |
+| `boardpilot_send` / `boardpilot_read` / `boardpilot_wait_for` / `boardpilot_watch_log` | 发送命令（实时同步显示 `[AI]` 标签）、读取与持续监听日志 |
 | `boardpilot_analyze_logs` | 自动诊断异常、崩溃与外设错误 |
 | `boardpilot_list_files` / `boardpilot_read_file` / `boardpilot_write_file` | 读取并修改项目源码 |
 | `boardpilot_run_command` | 按当前板型执行任意编译/烧录命令（支持 `releaseSerial=true`） |
-| `boardpilot_build` / `boardpilot_flash` / `boardpilot_build_flash_verify` | 快捷编译、烧录与闭环验证 |
+| `boardpilot_build` / `boardpilot_flash` / `boardpilot_build_flash_verify` / `boardpilot_run_workflow` | 编译、烧录与一键闭环调试验证 |
 | `boardpilot_request_user_action` | 提醒用户在板子/串口上执行人工操作并等待继续 |
 
 ---

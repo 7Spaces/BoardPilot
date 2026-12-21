@@ -218,6 +218,20 @@ function createBoardPilotServer(options = {}) {
   app.post('/api/sessions/:id/clear', wrap((req) => sessionManager.clear(req.params.id)));
   app.delete('/api/sessions/:id', wrap((req) => sessionManager.close(req.params.id)));
 
+  // Control mode & session locks (Manual / Collaborative / Autopilot)
+  app.get('/api/control-mode', wrap(() => sessionManager.getControlMode()));
+  app.post('/api/control-mode', wrap((req) => sessionManager.setControlMode(req.body?.mode)));
+  app.post('/api/sessions/:id/take-control', wrap((req) => sessionManager.takeControl(req.params.id, {
+    owner: req.body?.owner || 'user',
+    reason: req.body?.reason,
+    ttlMs: req.body?.ttlMs,
+    force: req.body?.force,
+  })));
+  app.post('/api/sessions/:id/release-control', wrap((req) => sessionManager.releaseControl(req.params.id, {
+    owner: req.body?.owner,
+    force: req.body?.force,
+  })));
+
   // Log analyzer & Crash Symbolizer (addr2line)
   app.get('/api/sessions/:id/analyze', wrap((req) => {
     const read = sessionManager.read(req.params.id, { maxEntries: Number(req.query.maxLines || 500) });
@@ -371,6 +385,7 @@ function createBoardPilotServer(options = {}) {
     'chat_tool',
     'chat_done',
     'chat_stopped',
+    'control_mode_changed',
   ];
   for (const ev of events) {
     eventBus.on(ev, (payload) => broadcast(ev, payload));
@@ -400,6 +415,7 @@ function createBoardPilotServer(options = {}) {
           settings: settingsManager.get(),
           chat: chatManager.getOverview(),
           sessions: sessionManager.list(),
+          controlMode: sessionManager.getControlMode().mode,
           prompts: prompts.list(),
           guardApprovals: guard.list(),
           audit: guard.getAudit(60),

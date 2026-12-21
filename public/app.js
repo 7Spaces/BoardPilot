@@ -195,6 +195,7 @@
       if (payload.profiles) state.profiles = payload.profiles;
       if (payload.testRuns) state.testRuns = payload.testRuns;
       if (payload.audit) state.audit = payload.audit;
+      if (payload.controlMode) state.controlMode = payload.controlMode;
 
       state.sessions.clear();
       for (const s of payload.sessions || []) {
@@ -205,6 +206,7 @@
         state.activeSessionId = Array.from(state.sessions.keys())[0];
       }
 
+      renderControlMode();
       renderSettingsMeta();
       renderProjects();
       renderSessions();
@@ -232,6 +234,12 @@
 
       loadFiles();
       loadMcpInfo();
+      return;
+    }
+
+    if (type === 'control_mode_changed') {
+      state.controlMode = payload.mode || 'collaborative';
+      renderControlMode();
       return;
     }
 
@@ -1034,6 +1042,13 @@
         </form>
       </section>
     `;
+  }
+
+  function renderControlMode() {
+    const mode = state.controlMode || 'collaborative';
+    $$('.ctrl-mode-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.ctrlMode === mode);
+    });
   }
 
   function updatePaneHeaderStatus(sessionId) {
@@ -1905,6 +1920,23 @@
         state.layout = btn.dataset.layout;
         $$('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
         renderWorkspace();
+      });
+    });
+
+    $$('.ctrl-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mode = btn.dataset.ctrlMode;
+        try {
+          const res = await api('/api/control-mode', {
+            method: 'POST',
+            body: JSON.stringify({ mode }),
+          });
+          state.controlMode = res.mode || mode;
+          renderControlMode();
+          toast(`Control mode: ${state.controlMode}`);
+        } catch (err) {
+          toast(err.message, true);
+        }
       });
     });
 

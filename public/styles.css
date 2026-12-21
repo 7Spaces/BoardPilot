@@ -238,7 +238,8 @@ html, body {
   padding: 2px;
 }
 
-.seg-btn {
+.seg-btn,
+.ctrl-mode-btn {
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -249,9 +250,18 @@ html, body {
   cursor: pointer;
 }
 
-.seg-btn.active {
+.seg-btn.active,
+.ctrl-mode-btn.active {
   background: var(--bg-3);
   color: var(--text);
+}
+
+.ctrl-mode-btn.active[data-ctrl-mode="manual"] {
+  color: #f59e0b;
+}
+
+.ctrl-mode-btn.active[data-ctrl-mode="autopilot"] {
+  color: #2ea8a0;
 }
 
 .conn-pill {

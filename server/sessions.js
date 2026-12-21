@@ -348,6 +348,7 @@ class SessionManager {
     this.settingsManager = settingsManager;
     this.sessions = new Map(); // id -> session
     this.waiters = new Set(); // active waitFor promises
+    this.controlMode = 'collaborative'; // 'manual' | 'collaborative' | 'autopilot'
   }
 
   _getSettings() {
@@ -473,6 +474,105 @@ class SessionManager {
     return s ? this._publicView(s) : null;
   }
 
+  _getActiveLock(s) {
+    if (!s || !s.controlLock) return null;
+    if (s.controlLock.expiresAt && Date.now() > s.controlLock.expiresAt) {
+      s.controlLock = null;
+      return null;
+    }
+    return s.controlLock;
+  }
+
+  getControlMode() {
+    return { mode: this.controlMode };
+  }
+
+  setControlMode(mode) {
+    const normalized = String(mode || '').toLowerCase();
+    if (!['manual', 'collaborative', 'autopilot'].includes(normalized)) {
+      throw new Error(`Invalid control mode: ${mode}. Expected manual, collaborative, or autopilot.`);
+    }
+    this.controlMode = normalized;
+    if (normalized === 'manual') {
+      for (const s of this.sessions.values()) {
+        if (s.controlLock && s.controlLock.owner === 'ai') {
+          s.controlLock = null;
+          this._pushEntry(s, 'system', '[SYS] Switched to Manual mode: released AI session lock.\r\n');
+          this._emitSessionUpdate(s);
+        }
+      }
+    }
+    this.eventBus.emit('control_mode_changed', { mode: this.controlMode });
+    return { ok: true, mode: this.controlMode };
+  }
+
+  takeControl(id, options = {}) {
+    const owner = options.owner === 'user' ? 'user' : 'ai';
+    const reason = String(options.reason || (owner === 'ai' ? 'AI debugging operation' : 'User manual override'));
+    const ttlMs = options.ttlMs !== undefined ? Number(options.ttlMs) : 120000;
+    const force = Boolean(options.force);
+
+    if (owner === 'ai' && this.controlMode === 'manual') {
+      throw new Error('Cannot acquire AI control in Manual mode. Switch to Collaborative or Autopilot first.');
+    }
+
+    const targets = (!id || id === '*')
+      ? Array.from(this.sessions.values())
+      : [this.sessions.get(id)].filter(Boolean);
+
+    if (targets.length === 0) {
+      throw new Error(id && id !== '*' ? `Session not found: ${id}` : 'No active sessions available to lock.');
+    }
+
+    const results = [];
+    for (const s of targets) {
+      const existing = this._getActiveLock(s);
+      if (existing && existing.owner !== owner && !force) {
+        throw new Error(`Session ${s.id} is already locked by ${existing.owner} (${existing.reason}).`);
+      }
+      const now = Date.now();
+      s.controlLock = {
+        owner,
+        reason,
+        acquiredAt: now,
+        expiresAt: ttlMs > 0 ? now + ttlMs : null,
+      };
+      this._pushEntry(s, 'system', `[SYS] Control lock acquired by ${owner.toUpperCase()}: ${reason}\r\n`);
+      this._emitSessionUpdate(s);
+      results.push({ sessionId: s.id, lock: s.controlLock });
+    }
+
+    return { ok: true, mode: this.controlMode, locks: results };
+  }
+
+  releaseControl(id, options = {}) {
+    const owner = options.owner;
+    const force = Boolean(options.force);
+    const targets = (!id || id === '*')
+      ? Array.from(this.sessions.values())
+      : [this.sessions.get(id)].filter(Boolean);
+
+    if (targets.length === 0) {
+      throw new Error(id && id !== '*' ? `Session not found: ${id}` : 'No active sessions.');
+    }
+
+    const released = [];
+    for (const s of targets) {
+      const existing = this._getActiveLock(s);
+      if (existing && owner && existing.owner !== owner && !force) {
+        throw new Error(`Cannot release lock held by ${existing.owner} without force.`);
+      }
+      if (existing) {
+        s.controlLock = null;
+        this._pushEntry(s, 'system', `[SYS] Control lock released.\r\n`);
+        this._emitSessionUpdate(s);
+        released.push(s.id);
+      }
+    }
+
+    return { ok: true, mode: this.controlMode, released };
+  }
+
   _publicView(s) {
     return {
       id: s.id,
@@ -489,6 +589,7 @@ class SessionManager {
       lastActivityAt: s.lastActivityAt,
       lastError: s.lastError,
       pausedForFlash: s.pausedForFlash,
+      controlLock: this._getActiveLock(s),
     };
   }
 
@@ -751,6 +852,19 @@ class SessionManager {
     }
 
     const source = options.source || 'user';
+    const activeLock = this._getActiveLock(s);
+    if (source === 'ai') {
+      if (this.controlMode === 'manual') {
+        throw new Error('Control mode is Manual (AI is read-only). Switch to Collaborative or Autopilot to allow AI writes.');
+      }
+      if (activeLock && activeLock.owner === 'user') {
+        throw new Error(`Session ${id} is currently locked by user (${activeLock.reason}).`);
+      }
+    } else if (source === 'user') {
+      if (activeLock && activeLock.owner === 'ai' && this.controlMode === 'collaborative') {
+        throw new Error(`Session ${id} is temporarily locked by AI (${activeLock.reason}). Release lock or switch to Manual to take over.`);
+      }
+    }
     const lineEnding = options.lineEnding !== undefined ? options.lineEnding : '\r\n';
     const rawHex = Boolean(options.hex);
 

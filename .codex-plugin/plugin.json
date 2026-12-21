@@ -1,0 +1,35 @@
+{
+  "name": "boardpilot",
+  "version": "0.6.0",
+  "description": "Collaborative embedded debugging workbench & MCP server for Codex Desktop, Antigravity, and generic MCP clients: multi-Serial/Telnet, control modes (Manual/Collaborative/Autopilot), session locks, and closed-loop build/flash/verify.",
+  "author": {
+    "name": "7Spaces",
+    "url": "https://github.com/7Spaces/BoardPilot"
+  },
+  "homepage": "https://github.com/7Spaces/BoardPilot",
+  "repository": "https://github.com/7Spaces/BoardPilot",
+  "license": "MIT",
+  "keywords": [
+    "embedded",
+    "serial",
+    "uart",
+    "telnet",
+    "firmware",
+    "debugging",
+    "codex",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "BoardPilot",
+    "shortDescription": "Collaborative Multi-Serial & Telnet Embedded Debugger",
+    "longDescription": "Share real hardware UART/Serial and Telnet sessions between Codex AI and your live browser workbench, with Manual/Collaborative/Autopilot control modes, flash-safe session locks, and closed-loop firmware debugging.",
+    "developerName": "7Spaces",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ]
+  }
+}

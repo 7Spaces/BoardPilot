@@ -20,7 +20,7 @@
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">BP</span>
           <span class="brand-name">BoardPilot</span>
-          <span class="brand-ver">v0.5</span>
+          <span class="brand-ver">v0.6</span>
         </div>
         <div class="divider-v"></div>
         <label class="sr-only" for="project-select">Project</label>
@@ -34,6 +34,11 @@
           <button id="layout-split" class="seg-btn" data-layout="split">Split 2</button>
           <button id="layout-grid" class="seg-btn" data-layout="grid">Grid 2×2</button>
           <button id="layout-timeline" class="seg-btn" data-layout="timeline" title="Unified millisecond-aligned multi-core log timeline">Timeline</button>
+        </div>
+        <div class="segmented" id="control-mode-bar" role="group" aria-label="AI Control Mode" title="User vs AI Terminal Control Mode">
+          <button class="ctrl-mode-btn" data-ctrl-mode="manual" title="Manual: User read/write, AI read-only">Manual</button>
+          <button class="ctrl-mode-btn active" data-ctrl-mode="collaborative" title="Collaborative: Shared I/O with session locks during flash/reboot">Collab</button>
+          <button class="ctrl-mode-btn" data-ctrl-mode="autopilot" title="Autopilot: AI closed-loop execution, user can take over anytime">Autopilot</button>
         </div>
       </div>
 
