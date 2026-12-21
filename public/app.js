@@ -1165,13 +1165,45 @@
 
     pane.querySelector(`[data-export="${sessionId}"]`)?.addEventListener('click', () => {
       const entries = state.buffers.get(sessionId) || [];
-      const text = entries
-        .map((e) => `[${new Date(e.ts).toISOString()}] [${e.source.toUpperCase()}] ${stripAnsi(e.text)}`)
-        .join('');
+      const fmtLocal = (ts) => {
+        const d = new Date(ts || Date.now());
+        const p2 = (n) => String(n).padStart(2, '0');
+        const p3 = (n) => String(n).padStart(3, '0');
+        return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${p3(d.getMilliseconds())}`;
+      };
+      const outLines = [];
+      let atLineStart = true;
+      for (const e of entries) {
+        const stamp = fmtLocal(e.ts);
+        const tag = String(e.source || 'device').toUpperCase();
+        const clean = stripAnsi(e.text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        const parts = clean.split('\n');
+        for (let i = 0; i < parts.length; i++) {
+          const seg = parts[i];
+          const isLast = i === parts.length - 1;
+          if (seg.length > 0) {
+            if (atLineStart) {
+              outLines.push(`[${stamp}] [${tag}] ${seg}`);
+              atLineStart = false;
+            } else {
+              outLines[outLines.length - 1] += seg;
+            }
+          }
+          if (!isLast) {
+            atLineStart = true;
+          }
+        }
+      }
+      const text = outLines.join('\n') + (outLines.length ? '\n' : '');
+      const now = new Date();
+      const p2 = (n) => String(n).padStart(2, '0');
+      const fileStamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}-${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
+      const sess = state.sessions.get(sessionId);
+      const safeName = String(sess?.name || sessionId).replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
       const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `boardpilot-${sessionId}.log`;
+      a.download = `boardpilot-${safeName || sessionId}-${fileStamp}.log`;
       a.click();
       URL.revokeObjectURL(a.href);
     });
