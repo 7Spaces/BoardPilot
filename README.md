@@ -120,6 +120,7 @@ npm run setup:codex
 | 工具名 | 说明 |
 | --- | --- |
 | `boardpilot_open` / `boardpilot_open_workbench` | 确保后台服务启动、获取调试面板地址或打开交互工作台 |
+| `boardpilot_snapshot` | **AI 调试现场快照**：一键获取项目、会话、控制锁、近期日志、诊断结果与工作流状态 |
 | `boardpilot_status` / `boardpilot_connect` / `boardpilot_disconnect` | 统一查询端口与会话状态、打开/关闭/暂停/重连串口与 Telnet |
 | `boardpilot_control` | 切换 `Manual` / `Collaborative` / `Autopilot` 模式，申请与释放会话锁 |
 | `boardpilot_exec` | **原子/批量命令执行**：一次调用完成发送、等待提示符（Linux/U-Boot/MSH）并提取干净 `stdout` 与耗时 |

@@ -361,6 +361,100 @@ class VirtualBoardRuntime {
   }
 }
 
+class RingBuffer {
+  constructor(capacity = DEFAULT_MAX_BUFFER) {
+    this.capacity = Math.max(16, Number(capacity) || DEFAULT_MAX_BUFFER);
+    this._buf = new Array(this.capacity);
+    this._head = 0;
+    this._size = 0;
+  }
+
+  get length() {
+    return this._size;
+  }
+
+  setCapacity(cap) {
+    const nextCap = Math.max(16, Number(cap) || DEFAULT_MAX_BUFFER);
+    if (nextCap === this.capacity) return;
+    const all = this.toArray();
+    const keep = all.length > nextCap ? all.slice(all.length - nextCap) : all;
+    this.capacity = nextCap;
+    this._buf = new Array(nextCap);
+    for (let i = 0; i < keep.length; i++) this._buf[i] = keep[i];
+    this._head = 0;
+    this._size = keep.length;
+  }
+
+  push(item) {
+    const idx = (this._head + this._size) % this.capacity;
+    this._buf[idx] = item;
+    if (this._size < this.capacity) {
+      this._size += 1;
+    } else {
+      this._head = (this._head + 1) % this.capacity;
+    }
+  }
+
+  get(i) {
+    if (i < 0 || i >= this._size) return undefined;
+    return this._buf[(this._head + i) % this.capacity];
+  }
+
+  first() {
+    return this._size > 0 ? this._buf[this._head] : undefined;
+  }
+
+  last() {
+    return this._size > 0 ? this._buf[(this._head + this._size - 1) % this.capacity] : undefined;
+  }
+
+  clear() {
+    this._buf = new Array(this.capacity);
+    this._head = 0;
+    this._size = 0;
+  }
+
+  slice(start = 0, end = this._size) {
+    const len = this._size;
+    const s = start < 0 ? Math.max(0, len + start) : Math.min(len, start);
+    const e = end === undefined ? len : (end < 0 ? Math.max(0, len + end) : Math.min(len, end));
+    if (e <= s) return [];
+    const out = new Array(e - s);
+    for (let i = s; i < e; i++) {
+      out[i - s] = this._buf[(this._head + i) % this.capacity];
+    }
+    return out;
+  }
+
+  toArray() {
+    return this.slice(0, this._size);
+  }
+
+  sliceAfterSeq(sinceSeq) {
+    if (this._size === 0) return [];
+    if (!sinceSeq || sinceSeq <= 0) return this.toArray();
+    const firstSeq = this.first().seq;
+    const lastSeq = this.last().seq;
+    if (sinceSeq >= lastSeq) return [];
+    const approxIdx = Math.max(0, sinceSeq - firstSeq + 1);
+    if (
+      approxIdx < this._size &&
+      this.get(approxIdx).seq > sinceSeq &&
+      (approxIdx === 0 || this.get(approxIdx - 1).seq <= sinceSeq)
+    ) {
+      return this.slice(approxIdx, this._size);
+    }
+    let lo = 0;
+    let hi = this._size;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.get(mid).seq <= sinceSeq) lo = mid + 1;
+      else hi = mid;
+    }
+    return this.slice(lo, this._size);
+  }
+}
+
 class SessionManager {
   constructor(eventBus, projectManager, settingsManager = null) {
     this.eventBus = eventBus;
@@ -635,10 +729,16 @@ class SessionManager {
     };
     Object.defineProperty(entry, '_bytes', { value: cleanLen, enumerable: false });
     const maxBuf = this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER;
-    s.buffer.push(entry);
-    if (s.buffer.length > maxBuf) {
-      s.buffer.splice(0, s.buffer.length - maxBuf);
+    if (!(s.buffer instanceof RingBuffer)) {
+      const rb = new RingBuffer(maxBuf);
+      if (Array.isArray(s.buffer)) {
+        for (const item of s.buffer) rb.push(item);
+      }
+      s.buffer = rb;
+    } else if (s.buffer.capacity !== maxBuf) {
+      s.buffer.setCapacity(maxBuf);
     }
+    s.buffer.push(entry);
     if (source === 'device') {
       s.rxBytes += Buffer.byteLength(entry.text, 'utf8');
     } else if (source === 'user' || source === 'ai') {
@@ -693,7 +793,7 @@ class SessionManager {
       type: isVirtual ? 'virtual-serial' : 'serial',
       status: 'connecting',
       config: { port, baudRate, dataBits, parity, stopBits },
-      buffer: [],
+      buffer: new RingBuffer(this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER),
       seq: 0,
       txBytes: 0,
       rxBytes: 0,
@@ -797,7 +897,7 @@ class SessionManager {
       type: isVirtual ? 'virtual-telnet' : 'telnet',
       status: 'connecting',
       config: { host, port, virtual: isVirtual },
-      buffer: [],
+      buffer: new RingBuffer(this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER),
       seq: 0,
       txBytes: 0,
       rxBytes: 0,
@@ -984,11 +1084,15 @@ class SessionManager {
     }
 
     let droppedLines = 0;
-    if (sinceSeq > 0 && s.buffer.length > 0 && s.buffer[0].seq > sinceSeq + 1) {
-      droppedLines = s.buffer[0].seq - sinceSeq - 1;
+    const isRb = s.buffer instanceof RingBuffer;
+    const firstEntry = isRb ? s.buffer.first() : s.buffer[0];
+    if (sinceSeq > 0 && s.buffer.length > 0 && firstEntry && firstEntry.seq > sinceSeq + 1) {
+      droppedLines = firstEntry.seq - sinceSeq - 1;
     }
 
-    let filtered = sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer;
+    let filtered = isRb
+      ? (sinceSeq > 0 ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.toArray())
+      : (sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer);
     if (sinceTs > 0) filtered = filtered.filter((e) => e.ts >= sinceTs);
     if (untilTs > 0) filtered = filtered.filter((e) => e.ts <= untilTs);
     if (filterRe) {
@@ -1150,7 +1254,8 @@ class SessionManager {
   clear(id) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
-    s.buffer = [];
+    if (s.buffer instanceof RingBuffer) s.buffer.clear();
+    else s.buffer = new RingBuffer(this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER);
     this.eventBus.emit('session_cleared', { sessionId: id });
     return { ok: true, sessionId: id };
   }
@@ -1739,4 +1844,4 @@ class SessionManager {
   }
 }
 
-module.exports = { SessionManager };
+module.exports = { SessionManager, RingBuffer };

@@ -1,6 +1,6 @@
 {
   "name": "boardpilot",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "description": "Open-source collaborative embedded debugging workbench with multi-serial, multi-Telnet, unified multi-core timeline, AI closed-loop state machine, hardware security governance, Board Profiles & HIL tests, built-in Antigravity/Codex Chat, and Electron desktop app.",
   "main": "electron/main.js",
   "bin": {
@@ -37,6 +37,7 @@
     "dist:desktop": "npx --yes electron-builder@25 --publish never",
     "mcp": "node mcp/server.js",
     "test": "node test/smoke.js",
+    "benchmark": "node scripts/benchmark.js",
     "setup:antigravity": "node scripts/setup-mcp.js antigravity",
     "setup:codex": "node scripts/setup-mcp.js codex",
     "pack:release": "node scripts/pack-release.js"

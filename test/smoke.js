@@ -571,6 +571,25 @@ async function main() {
     }
     console.log('[PASS] v0.7.3 Real /bin/sh PTY exec (true/false/echo false/exit 127/UTF-8) OK');
 
+    // 23. v0.8.0 boardpilot_snapshot & RingBuffer wraparound
+    const snap = await mcpCall('boardpilot_snapshot', { sessionId: 'demo-uart0', logLines: 30 });
+    assert.strictEqual(snap.ok, true);
+    assert.ok(snap.activeProject, 'Expected activeProject in snapshot');
+    assert.ok(Array.isArray(snap.sessions) && snap.sessions.length >= 1);
+    assert.ok(snap.diagnostics && snap.diagnostics.health, 'Expected diagnostics in snapshot');
+    assert.ok(typeof snap.recentLogs === 'string');
+
+    const { RingBuffer } = require('../server/sessions');
+    const rb = new RingBuffer(100);
+    for (let i = 1; i <= 500; i++) rb.push({ seq: i, text: `msg-${i}\n` });
+    assert.strictEqual(rb.length, 100);
+    assert.strictEqual(rb.first().seq, 401);
+    assert.strictEqual(rb.last().seq, 500);
+    const sliced = rb.sliceAfterSeq(495);
+    assert.strictEqual(sliced.length, 5);
+    assert.strictEqual(sliced[0].seq, 496);
+    console.log('[PASS] v0.8.0 boardpilot_snapshot & RingBuffer O(1) wraparound/sliceAfterSeq OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

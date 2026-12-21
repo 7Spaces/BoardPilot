@@ -741,11 +741,23 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'boardpilot_snapshot',
+    description: 'Capture a complete AI debugging context snapshot in one call: active project, all serial/Telnet sessions, control mode & locks, recent logs, diagnostics, triggers, workflow state, last build/flash job, and pending prompts/guards.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Optional session ID for recent logs and diagnostics (omit for first active session)' },
+        logLines: { type: 'number', description: 'Number of recent log entries to include (default 80)' },
+      },
+    },
+  },
 ];
 
 const PLUGIN_CORE_TOOLS = new Set([
   'boardpilot_open',
   'boardpilot_open_workbench',
+  'boardpilot_snapshot',
   'boardpilot_status',
   'boardpilot_connect',
   'boardpilot_disconnect',
@@ -1462,6 +1474,34 @@ class McpDispatcher {
         }
         case 'boardpilot_workflow':
           return this.callTool('boardpilot_run_workflow', args);
+        case 'boardpilot_snapshot': {
+          const sessions = this.sessionManager.list();
+          const targetId = args.sessionId || sessions.find((s) => s.status === 'connected')?.id || sessions[0]?.id || null;
+          const logLines = Number(args.logLines || 80);
+          let recentLogs = '';
+          let diagnostics = null;
+          if (targetId) {
+            const rd = this.sessionManager.read(targetId, { mode: 'tail', limit: logLines, format: 'full' });
+            recentLogs = rd.text || '';
+            diagnostics = analyzeLogs(rd.entries || [], { maxLines: logLines });
+          }
+          const jobs = this.builder ? this.builder.getHistory() : [];
+          result = {
+            ok: true,
+            activeProject: this.projectManager.getActive(),
+            controlMode: this.sessionManager.getControlMode().mode,
+            sessions,
+            activeSessionId: targetId,
+            recentLogs,
+            diagnostics,
+            triggers: this.sessionManager.listTriggers(),
+            workflow: this.workflow ? this.workflow.getStatus() : null,
+            lastBuildJob: jobs[0] || null,
+            pendingGuards: this.guard ? this.guard.getPending() : [],
+            pendingPrompts: this.prompts ? this.prompts.getPending() : [],
+          };
+          break;
+        }
         default:
           throw new Error(`Unknown MCP tool: ${name}`);
       }
