@@ -232,8 +232,10 @@ const MCP_TOOLS = [
         limit: { type: 'number', description: 'Maximum entries to return (default 200)' },
         maxEntries: { type: 'number', description: 'Alias for limit' },
         pattern: { type: 'string', description: 'Optional regex or substring filter' },
-        max_bytes: { type: 'number', description: 'Optional UTF-8 byte cap for returned text' },
+        max_bytes: { type: 'number', description: 'Optional UTF-8 byte cap for returned payload' },
         dedupe: { type: 'boolean', description: 'Merge consecutive identical lines with (xN)' },
+        mode: { type: 'string', enum: ['incremental', 'tail'], description: 'incremental (read forward from cursor without skipping) or tail (latest lines)' },
+        format: { type: 'string', enum: ['text', 'entries', 'full'], description: 'Return format: text (default, lowest token), entries (structured timestamps), or full' },
       },
     },
   },
@@ -914,6 +916,8 @@ class McpDispatcher {
             pattern: args.pattern,
             max_bytes: args.max_bytes,
             dedupe: args.dedupe,
+            mode: args.mode,
+            format: args.format || 'text',
           });
           break;
         }
@@ -1357,6 +1361,7 @@ class McpDispatcher {
               timeout_ms: args.timeout_ms,
               wait_prompt: args.wait_prompt,
               stop_on_error: args.stop_on_error,
+              promptPattern: args.promptPattern,
               lineEnding: normalizedEol,
               source: 'ai',
             });
@@ -1365,6 +1370,7 @@ class McpDispatcher {
               command: args.command || '',
               timeout_ms: args.timeout_ms,
               wait_prompt: args.wait_prompt,
+              promptPattern: args.promptPattern,
               lineEnding: normalizedEol,
               source: 'ai',
             });

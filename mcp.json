@@ -3,6 +3,7 @@
     "boardpilot": {
       "command": "node",
       "args": ["./mcp/server.js"],
+      "cwd": "./",
       "env": {
         "BOARDPILOT_URL": "http://127.0.0.1:3456",
         "BOARDPILOT_MODE": "plugin"

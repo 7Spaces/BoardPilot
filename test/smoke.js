@@ -332,6 +332,86 @@ async function main() {
     assert.strictEqual(testRun.passed, 3);
     console.log(`[PASS] Board Profiles (${profList.profiles.length} presets) & Automated HIL Tests (${testRun.passed}/${testRun.total} passed) OK`);
 
+    // 18. v0.7.1 Atomic exec (exit_code 0/1, batch stop_on_error, timeout, mcu null)
+    const execOk = await mcpCall('boardpilot_exec', { sessionId: tel.id, command: 'status' });
+    assert.strictEqual(execOk.completed, true);
+    assert.strictEqual(execOk.success, true);
+    assert.strictEqual(execOk.exit_code, 0, `Expected exit_code 0 on Linux shell, got ${JSON.stringify(execOk)}`);
+
+    const execFail = await mcpCall('boardpilot_exec', { sessionId: tel.id, command: 'cat /proc/not_exist' });
+    assert.strictEqual(execFail.completed, true);
+    assert.strictEqual(execFail.success, false, `Expected success=false for failed Linux command, got ${JSON.stringify(execFail)}`);
+    assert.strictEqual(execFail.exit_code, 1);
+
+    const execBatchStop = await mcpCall('boardpilot_exec', {
+      sessionId: tel.id,
+      commands: ['status', 'cat /proc/not_exist', 'version'],
+      stop_on_error: true,
+    });
+    assert.strictEqual(execBatchStop.success, false);
+    assert.strictEqual(execBatchStop.count, 2, `Expected stop_on_error to halt at command 2, got count=${execBatchStop.count}`);
+
+    const execMcu = await mcpCall('boardpilot_exec', { sessionId: 'demo-uart0', command: 'version' });
+    assert.strictEqual(execMcu.completed, true);
+    assert.strictEqual(execMcu.success, true);
+    assert.strictEqual(execMcu.exit_code, null);
+
+    const execTimeout = await mcpCall('boardpilot_exec', {
+      sessionId: 'demo-uart0',
+      command: 'version',
+      promptPattern: 'NEVER_MATCH_PROMPT_XYZ',
+      timeout_ms: 120,
+    });
+    assert.strictEqual(execTimeout.timed_out, true);
+    assert.strictEqual(execTimeout.completed, false);
+    assert.strictEqual(execTimeout.success, false);
+    console.log('[PASS] v0.7.1 boardpilot_exec (exit_code 0/1, stop_on_error, mcu null, timeout) OK');
+
+    // 19. v0.7.1 Incremental read pagination, independent cursors, format=text & max_bytes
+    const p1 = await mcpCall('boardpilot_read', { sessionId: 'demo-uart0', cursor_id: 'agent-a', limit: 2, format: 'text' });
+    assert.strictEqual(p1.mode, 'incremental');
+    assert.strictEqual(p1.entries, undefined, 'Expected format=text to omit entries');
+    assert.strictEqual(p1.has_more, true, `Expected has_more=true on small limit, got ${JSON.stringify(p1)}`);
+    assert.ok(p1.remaining > 0);
+    const p2 = await mcpCall('boardpilot_read', { sessionId: 'demo-uart0', cursor_id: 'agent-a', limit: 2, format: 'text' });
+    assert.ok(p2.first_seq > p1.last_seq, `Expected page 2 first_seq (${p2.first_seq}) > page 1 last_seq (${p1.last_seq})`);
+    const pB = await mcpCall('boardpilot_read', { sessionId: 'demo-uart0', cursor_id: 'agent-b', limit: 2, format: 'text' });
+    assert.strictEqual(pB.first_seq, p1.first_seq, 'Independent cursor_id should start from beginning');
+    const pCapped = await mcpCall('boardpilot_read', { sessionId: 'demo-uart0', after_seq: 0, limit: 50, max_bytes: 32, format: 'text' });
+    assert.ok(Buffer.byteLength(pCapped.text, 'utf8') <= 32, 'Expected max_bytes to cap text length');
+    console.log('[PASS] v0.7.1 Incremental read pagination, cursors & max_bytes OK');
+
+    // 20. v0.7.1 Triggers & Control Mode (Manual blocks AI, Collaborative take/release)
+    const trig = await mcpCall('boardpilot_trigger', {
+      action: 'add',
+      name: 'test-echo-trig',
+      sessionId: 'demo-uart0',
+      pattern: 'TRIG_PING',
+      triggerAction: 'snapshot',
+      cooldown_ms: 100,
+    });
+    assert.ok(trig.id);
+    await mcpCall('boardpilot_send', { sessionId: 'demo-uart0', data: 'TRIG_PING' });
+    await new Promise((r) => setTimeout(r, 150));
+    const trigList = await mcpCall('boardpilot_trigger', { action: 'list' });
+    const foundTrig = trigList.triggers.find((t) => t.id === trig.id);
+    assert.ok(foundTrig && foundTrig.hitCount >= 1, `Expected trigger hitCount >= 1, got ${JSON.stringify(foundTrig)}`);
+
+    await mcpCall('boardpilot_control', { action: 'set_mode', mode: 'manual' });
+    let manualBlocked = false;
+    try {
+      await mcpCall('boardpilot_send', { sessionId: 'demo-uart0', data: 'status' });
+    } catch (e) {
+      manualBlocked = /Manual/i.test(e.message);
+    }
+    assert.strictEqual(manualBlocked, true, 'Expected Manual mode to block AI send');
+    await mcpCall('boardpilot_control', { action: 'set_mode', mode: 'collaborative' });
+    const locked = await mcpCall('boardpilot_control', { action: 'take', sessionId: 'demo-uart0', reason: 'smoke lock' });
+    assert.strictEqual(locked.ok, true);
+    const unlocked = await mcpCall('boardpilot_control', { action: 'release', sessionId: 'demo-uart0' });
+    assert.strictEqual(unlocked.ok, true);
+    console.log('[PASS] v0.7.1 Triggers & Control Mode (Manual/Collaborative/Lock) OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

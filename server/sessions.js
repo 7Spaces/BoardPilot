@@ -217,10 +217,29 @@ class VirtualBoardRuntime {
   }
 
   _prompt() {
+    if (this._suppressPromptOnce) return;
     this._send(this.mode === 'telnet' ? 'root@edge-node:~# ' : 'mcu> ');
   }
 
   _handleCommand(cmd) {
+    const markerMatch = cmd.match(/^([\s\S]*?);\s*printf\s+'[^']*(__BP_END_[a-z0-9]+__)[^']*'\s+.*$/i);
+    if (markerMatch) {
+      const inner = markerMatch[1].trim();
+      const token = markerMatch[2];
+      let rc = 0;
+      if (/not_exist|nonexistent|false/i.test(inner)) {
+        this._send(`cat: /proc/not_exist: No such file or directory\r\n`);
+        rc = 1;
+      } else {
+        this._suppressPromptOnce = true;
+        this._handleCommand(inner);
+        this._suppressPromptOnce = false;
+      }
+      this._send(`\r\n${token}:${rc}\r\n`);
+      this._prompt();
+      return;
+    }
+
     const fw = this._getFirmwareState();
     const low = cmd.toLowerCase();
 
@@ -624,6 +643,18 @@ class SessionManager {
     s.lastActivityAt = ts;
 
     this._appendDiskLog(s, entry);
+    if (source === 'device') {
+      const clean = stripAnsi(entry.text);
+      if (/(?:^|\r|\n)\s*(?:[\w.-]+@[\w.-]+:[^#$\r\n]*[#$]|root@[^#\r\n]*#|~?#)\s*$/.test(clean)) {
+        s.detectedShell = 'linux';
+      } else if (/(?:^|\r|\n)\s*(?:=>|U-Boot>|uboot>|boot>)\s*$/.test(clean)) {
+        s.detectedShell = 'uboot';
+      } else if (/(?:^|\r|\n)\s*msh\s*\/?>\s*$/.test(clean)) {
+        s.detectedShell = 'msh';
+      } else if (/(?:^|\r|\n)\s*mcu>\s*$/.test(clean)) {
+        s.detectedShell = 'mcu';
+      }
+    }
     this.eventBus.emit('session_data', { sessionId: s.id, entry });
     this._checkWaiters(s.id, entry);
     if (source === 'device') {
@@ -951,7 +982,20 @@ class SessionManager {
       filtered = filtered.filter((e) => stripAnsi(e.text).toLowerCase().includes(needle));
     }
 
-    let entries = filtered.slice(-maxEntries);
+    const mode = options.mode === 'tail'
+      ? 'tail'
+      : (options.mode === 'incremental' || explicitSeq !== undefined || cursorKey ? 'incremental' : 'tail');
+    const format = ['text', 'entries', 'full'].includes(options.format) ? options.format : 'full';
+
+    let entries = mode === 'incremental'
+      ? filtered.slice(0, maxEntries)
+      : filtered.slice(-maxEntries);
+    const remaining = mode === 'incremental' ? Math.max(0, filtered.length - entries.length) : 0;
+    const hasMore = remaining > 0;
+
+    const firstSeq = entries.length > 0 ? entries[0].seq : sinceSeq;
+    const lastSeq = entries.length > 0 ? entries[entries.length - 1].seq : sinceSeq;
+
     if (dedupe && entries.length > 1) {
       const merged = [];
       for (const e of entries) {
@@ -971,28 +1015,47 @@ class SessionManager {
     }
 
     let text = entries.map((e) => stripAnsi(e.text)).join('');
-    if (maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
-      const buf = Buffer.from(text, 'utf8');
-      text = buf.subarray(buf.length - maxBytes).toString('utf8');
+    if (maxBytes > 0) {
+      if (format === 'text') {
+        if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+          const buf = Buffer.from(text, 'utf8');
+          text = buf.subarray(buf.length - maxBytes).toString('utf8');
+        }
+      } else {
+        while (entries.length > 1 && Buffer.byteLength(JSON.stringify(entries), 'utf8') > maxBytes) {
+          if (mode === 'incremental') entries.pop();
+          else entries.shift();
+        }
+        text = entries.map((e) => stripAnsi(e.text)).join('');
+        if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+          const buf = Buffer.from(text, 'utf8');
+          text = buf.subarray(buf.length - maxBytes).toString('utf8');
+        }
+      }
     }
 
-    const firstSeq = entries.length > 0 ? entries[0].seq : s.seq;
-    const lastSeq = entries.length > 0 ? entries[entries.length - 1].seq : s.seq;
-    if (cursorKey) {
-      this.cursors.set(cursorKey, lastSeq);
+    const effectiveLastSeq = entries.length > 0 ? entries[entries.length - 1].seq : lastSeq;
+    if (cursorKey && (entries.length > 0 || !this.cursors.has(cursorKey))) {
+      this.cursors.set(cursorKey, effectiveLastSeq);
     }
 
-    return {
+    const out = {
       sessionId: id,
       status: s.status,
+      mode,
+      format,
       first_seq: firstSeq,
-      last_seq: lastSeq,
+      last_seq: effectiveLastSeq,
+      latest_seq: s.seq,
       lastSeq: s.seq,
       new_lines: entries.length,
+      remaining,
+      has_more: hasMore,
       dropped_lines: droppedLines,
-      entries,
-      text,
     };
+    if (format === 'entries' || format === 'full') out.entries = entries;
+    if (format === 'text' || format === 'full') out.text = text;
+    return out;
   }
 
   clear(id) {
@@ -1307,6 +1370,16 @@ class SessionManager {
     const idleMs = Number(options.idle_ms ?? options.idleMs ?? 250);
     const waitPrompt = options.wait_prompt !== false && options.waitPrompt !== false;
     const lineEnding = options.lineEnding !== undefined ? options.lineEnding : '\r\n';
+    const shellType = String(options.shell_type || options.shellType || 'auto').toLowerCase();
+    const isLinux =
+      shellType === 'linux' ||
+      (shellType === 'auto' && (s.detectedShell === 'linux' || s.type === 'telnet' || s.type === 'virtual-telnet'));
+    const captureExitCode = isLinux && options.capture_exit_code !== false && command.trim().length > 0;
+    const markerToken = captureExitCode ? `__BP_END_${crypto.randomBytes(2).toString('hex')}__` : null;
+    const wireCommand = captureExitCode
+      ? `${command}; printf '\\n${markerToken}:%d\\n' "$?"`
+      : command;
+
     const promptStr = options.promptPattern ||
       '(?:^|\\r|\\n)\\s*(?:[\\w.-]+@[\\w.-]+:[^#$\\r\\n]*[#$]|root@[^#\\r\\n]*#|#|\\$|=>|U-Boot>|uboot>|boot>|msh\\s*/?>|mcu>)\\s*$';
     const promptRe = new RegExp(promptStr);
@@ -1318,10 +1391,23 @@ class SessionManager {
       let idleTimer = null;
       let done = false;
 
-      const cleanOutput = (raw) => {
+      const parseResult = (raw, timedOut) => {
         let out = stripAnsi(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        let exitCode = null;
+        if (markerToken) {
+          const markerRe = new RegExp(`(?:^|\\n)${markerToken}:(\\d+)\\s*(?:\\n|$)`);
+          const m = out.match(markerRe);
+          if (m) {
+            exitCode = Number(m[1]);
+            out = out.replace(markerRe, '\n');
+          }
+        }
+        const trimmedWire = wireCommand.trim();
         const trimmedCmd = command.trim();
-        if (trimmedCmd && out.startsWith(trimmedCmd)) {
+        if (trimmedWire && out.startsWith(trimmedWire)) {
+          const idx = out.indexOf('\n');
+          out = idx >= 0 ? out.slice(idx + 1) : '';
+        } else if (trimmedCmd && out.startsWith(trimmedCmd)) {
           const idx = out.indexOf('\n');
           out = idx >= 0 ? out.slice(idx + 1) : '';
         }
@@ -1329,7 +1415,14 @@ class SessionManager {
         if (lines.length > 0 && promptRe.test(lines[lines.length - 1])) {
           lines.pop();
         }
-        return lines.join('\n').trim();
+        const completed = !timedOut;
+        const success = completed && (exitCode === null || exitCode === 0);
+        return {
+          completed,
+          success,
+          exit_code: exitCode,
+          stdout: lines.join('\n').trim(),
+        };
       };
 
       const finish = (timedOut) => {
@@ -1338,13 +1431,16 @@ class SessionManager {
         clearTimeout(hardTimer);
         clearTimeout(idleTimer);
         this.waiters.delete(waiter);
+        const parsed = parseResult(acc, timedOut);
         resolve({
-          success: !timedOut,
+          completed: parsed.completed,
+          success: parsed.success,
           command,
-          exit_code: null,
+          exit_code: parsed.exit_code,
           elapsed_ms: Date.now() - t0,
-          stdout: cleanOutput(acc),
+          stdout: parsed.stdout,
           timed_out: timedOut,
+          shell_type: shellType === 'auto' ? (s.detectedShell || (isLinux ? 'linux' : 'unknown')) : shellType,
           session: id,
           startSeq,
           lastSeq: s.seq,
@@ -1357,8 +1453,10 @@ class SessionManager {
           if (entry.source !== 'device') return;
           acc += stripAnsi(entry.text);
           if (waitPrompt && promptRe.test(acc)) {
-            finish(false);
-            return;
+            if (!markerToken || acc.includes(`${markerToken}:`)) {
+              finish(false);
+              return;
+            }
           }
           clearTimeout(idleTimer);
           idleTimer = setTimeout(() => {
@@ -1371,7 +1469,7 @@ class SessionManager {
       this.waiters.add(waiter);
 
       try {
-        this.send(id, command, {
+        this.send(id, wireCommand, {
           source: options.source || 'ai',
           lineEnding,
         });
@@ -1449,6 +1547,7 @@ class SessionManager {
   _runTriggers(s, entry) {
     if (this.triggers.size === 0) return;
     const clean = stripAnsi(entry.text);
+    s.triggerTail = ((s.triggerTail || '') + clean).slice(-1024);
     const now = Date.now();
     for (const trig of this.triggers.values()) {
       if (!trig.enabled) continue;
@@ -1461,9 +1560,10 @@ class SessionManager {
       } catch {
         continue;
       }
-      const m = clean.match(re);
+      const m = s.triggerTail.match(re);
       if (!m) continue;
 
+      s.triggerTail = '';
       trig.hitCount += 1;
       trig.lastHitAt = now;
       trig.lastMatch = m[0];
