@@ -17,11 +17,12 @@ BoardPilot runs as a shared live visual terminal (`http://127.0.0.1:3456`) along
   - Use your **native workspace file/search/edit tools** to inspect and modify firmware code (you already have full access to the codebase!).
   - Discover the board type, SDK, build command, and flash command directly from the project files (`CMakeLists.txt`, `Makefile`, `platformio.ini`, `sdkconfig`, `west.yml`, `Cargo.toml`, `README.md`, `scripts/`). Never assume a single hardcoded build/flash command.
   - Use **BoardPilot MCP** for all live hardware I/O:
-    - Call `boardpilot_open_workbench` when running in Antigravity App to pop open the live interactive BoardPilot Terminal right in the side panel beside the conversation!
-    - Inspect sessions (`boardpilot_list_sessions`) or scan/open ports (`boardpilot_list_ports`, `boardpilot_open_serial`, `boardpilot_open_telnet`).
-    - Read & diagnose device logs (`boardpilot_read`, `boardpilot_analyze_logs`).
-    - Send commands (`boardpilot_send` — automatically tagged `[AI]` in the user's live terminal) and wait for boot/test markers (`boardpilot_wait_for`).
-    - **Before flashing from your own workspace terminal**: call `boardpilot_pause_serial` so BoardPilot cleanly releases the serial port (without closing the user's terminal tab). Run the flash command in your workspace terminal, then immediately call `boardpilot_resume_serial` and `boardpilot_wait_for` to verify the new firmware!
+    - Call `boardpilot_open` (or `boardpilot_open_workbench` in Antigravity App) to ensure the backend is running and open the interactive workbench panel.
+    - Inspect ports/sessions (`boardpilot_status` / `boardpilot_list_sessions`) and connect (`boardpilot_connect` / `boardpilot_open_serial` / `boardpilot_open_telnet`).
+    - **Prefer `boardpilot_exec` over separate send+wait+read**: execute single or batch `commands` in one MCP call (`shell_type: "auto" | "linux" | "uboot" | "msh"`).
+    - **Always use incremental `boardpilot_read`** with `cursor_id` and `format: "text"` (check `has_more` when `remaining > 0`) to avoid re-reading old logs and wasting tokens.
+    - **Use `boardpilot_trigger`** for time-critical boot/panic reactions (e.g., `Hit any key` -> send space, `Kernel panic` -> snapshot) instead of polling.
+    - **Use `boardpilot_control`** (`take` / `release`) before interactive sequences or flashing, and `boardpilot_disconnect` (`action: "pause"` / `"resume"`) when flashing from your workspace terminal.
 - **When operating directly on a project registered in BoardPilot**:
   - You can also use `boardpilot_list_files`, `boardpilot_read_file`, `boardpilot_write_file`, and `boardpilot_run_command` (set `releaseSerial: true` when flashing).
 

@@ -5,6 +5,7 @@ const net = require('net');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const { stripAnsi } = require('./analyzer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -633,10 +634,6 @@ class SessionManager {
       text: strText,
     };
     Object.defineProperty(entry, '_bytes', { value: cleanLen, enumerable: false });
-    Object.defineProperty(entry, '_jsonBytes', {
-      value: Buffer.byteLength(JSON.stringify(entry), 'utf8'),
-      enumerable: false,
-    });
     const maxBuf = this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER;
     s.buffer.push(entry);
     if (s.buffer.length > maxBuf) {
@@ -746,13 +743,15 @@ class SessionManager {
       { stdio: ['pipe', 'pipe', 'pipe'] }
     );
     session.handle = proc;
+    session.decoder = new StringDecoder('utf8');
     session.status = 'connected';
     session.lastError = null;
     this._pushEntry(session, 'system', `[SYS] Opened serial ${port} @ ${baudRate} ${dataBits}${parity}${stopBits}\r\n`);
     this._emitSessionUpdate(session);
 
     proc.stdout.on('data', (chunk) => {
-      this._pushEntry(session, 'device', chunk.toString('utf8'));
+      const text = session.decoder.write(chunk);
+      if (text) this._pushEntry(session, 'device', text);
     });
 
     proc.stderr.on('data', (chunk) => {
@@ -765,6 +764,10 @@ class SessionManager {
 
     proc.on('close', (code) => {
       if (session.handle !== proc) return;
+      if (session.decoder) {
+        const rem = session.decoder.end();
+        if (rem) this._pushEntry(session, 'device', rem);
+      }
       session.handle = null;
       if (!session.pausedForFlash && session.status !== 'closed') {
         session.status = 'disconnected';
@@ -840,6 +843,7 @@ class SessionManager {
     const { host, port } = session.config;
     const socket = net.createConnection({ host, port });
     session.handle = socket;
+    session.decoder = new StringDecoder('utf8');
     this._pushEntry(session, 'system', `[SYS] Connecting Telnet ${host}:${port}...\r\n`);
     this._emitSessionUpdate(session);
 
@@ -862,7 +866,8 @@ class SessionManager {
     socket.on('data', (chunk) => {
       const cleaned = processTelnetBytes(chunk, socket);
       if (cleaned.length > 0) {
-        this._pushEntry(session, 'device', cleaned.toString('utf8'));
+        const text = session.decoder.write(cleaned);
+        if (text) this._pushEntry(session, 'device', text);
       }
     });
 
@@ -875,6 +880,10 @@ class SessionManager {
 
     socket.on('close', () => {
       if (session.handle !== socket) return;
+      if (session.decoder) {
+        const rem = session.decoder.end();
+        if (rem) this._pushEntry(session, 'device', rem);
+      }
       session.handle = null;
       if (session.status !== 'closed') {
         session.status = 'disconnected';
@@ -1013,8 +1022,13 @@ class SessionManager {
       if (format === 'text') {
         return e._bytes !== undefined ? e._bytes : Buffer.byteLength(stripAnsi(e.text), 'utf8');
       }
-      const jb = e._jsonBytes !== undefined ? e._jsonBytes : Buffer.byteLength(JSON.stringify(e), 'utf8');
-      return jb + (format === 'full' ? (e._bytes || 0) : 0) + 1;
+      if (e._jsonBytes === undefined) {
+        Object.defineProperty(e, '_jsonBytes', {
+          value: Buffer.byteLength(JSON.stringify(e), 'utf8'),
+          enumerable: false,
+        });
+      }
+      return e._jsonBytes + (format === 'full' ? (e._bytes || 0) : 0) + 1;
     };
 
     let entries = [];
@@ -1038,6 +1052,9 @@ class SessionManager {
           while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
           let end = Math.min(buf.length, start + maxBytes);
           while (end > start && end < buf.length && (buf[end] & 0xc0) === 0x80) end--;
+          if (end === start && start < buf.length) {
+            throw new Error('max_bytes is too small for the next UTF-8 character');
+          }
           const chunk = buf.subarray(start, end).toString('utf8');
           entries.push({ ...e, text: chunk });
           if (end < buf.length) {
@@ -1597,14 +1614,14 @@ class SessionManager {
     const id = config.id || `trig-${crypto.randomBytes(3).toString('hex')}`;
     const patternStr = String(config.pattern || '').trim();
     if (!patternStr) throw new Error('pattern is required for trigger');
-    // Validate regex
-    new RegExp(patternStr, config.flags || 'i');
+    const baseFlags = String(config.flags || 'i').replace(/[gy]/g, '');
+    const compiledRe = new RegExp(patternStr, `${baseFlags}g`);
     const trig = {
       id,
       name: String(config.name || patternStr.slice(0, 32)),
       sessionId: config.sessionId || config.session || '*',
       pattern: patternStr,
-      flags: config.flags || 'i',
+      flags: baseFlags,
       action: ['send', 'notify', 'lock', 'snapshot'].includes(config.action) ? config.action : 'send',
       payload: config.payload !== undefined ? String(config.payload) : '',
       lineEnding: config.lineEnding !== undefined ? String(config.lineEnding) : '\r\n',
@@ -1616,6 +1633,8 @@ class SessionManager {
       lastMatch: null,
       snapshots: [],
     };
+    Object.defineProperty(trig, '_re', { value: compiledRe, enumerable: false });
+    Object.defineProperty(trig, '_lastMatchEndBySession', { value: new Map(), enumerable: false });
     this.triggers.set(id, trig);
     this.eventBus.emit('trigger_updated', { triggers: this.listTriggers() });
     return trig;
@@ -1648,56 +1667,59 @@ class SessionManager {
     for (const trig of this.triggers.values()) {
       if (!trig.enabled) continue;
       if (trig.sessionId !== '*' && trig.sessionId !== s.id) continue;
-      if (trig.lastHitAt && now - trig.lastHitAt < trig.cooldownMs) continue;
 
-      let re;
-      try {
-        re = new RegExp(trig.pattern, trig.flags);
-      } catch {
-        continue;
-      }
-      const m = combined.match(re);
-      if (!m) continue;
+      const re = trig._re || new RegExp(trig.pattern, `${String(trig.flags || 'i').replace(/[gy]/g, '')}g`);
+      re.lastIndex = 0;
+      const lastEnd = trig._lastMatchEndBySession ? (trig._lastMatchEndBySession.get(s.id) || 0) : 0;
 
-      const matchAbsEnd = baseOffset + (m.index || 0) + m[0].length;
-      if (trig._lastMatchEndBySession && trig._lastMatchEndBySession.get(s.id) >= matchAbsEnd) {
-        continue;
-      }
-      if (!trig._lastMatchEndBySession) trig._lastMatchEndBySession = new Map();
-      trig._lastMatchEndBySession.set(s.id, matchAbsEnd);
+      for (const m of combined.matchAll(re)) {
+        if (!trig.enabled) break;
+        const matchText = m[0];
+        if (!matchText) continue;
+        const matchAbsEnd = baseOffset + m.index + matchText.length;
+        if (matchAbsEnd <= lastEnd) continue;
 
-      trig.hitCount += 1;
-      trig.lastHitAt = now;
-      trig.lastMatch = m[0];
-      if (trig.once) trig.enabled = false;
-
-      if (trig.action === 'send') {
-        try {
-          this.send(s.id, trig.payload, { source: 'ai', lineEnding: trig.lineEnding });
-        } catch {
-          // ignore if locked/manual
+        if (!trig._lastMatchEndBySession) {
+          Object.defineProperty(trig, '_lastMatchEndBySession', { value: new Map(), enumerable: false });
         }
-      } else if (trig.action === 'lock') {
-        try {
-          this.takeControl(s.id, { owner: 'ai', reason: `Trigger: ${trig.name}`, force: true });
-        } catch {
-          // ignore
-        }
-      } else if (trig.action === 'snapshot') {
-        const snap = s.buffer.slice(-100).map((e) => `[${e.tsStr}] ${stripAnsi(e.text)}`).join('');
-        trig.snapshots.push({ ts: now, match: m[0], sessionId: s.id, log: snap });
-        if (trig.snapshots.length > 10) trig.snapshots.shift();
-      }
+        trig._lastMatchEndBySession.set(s.id, matchAbsEnd);
 
-      this._pushEntry(s, 'system', `[TRIGGER:${trig.name}] matched "${m[0]}" -> ${trig.action}\r\n`);
-      this.eventBus.emit('trigger_fired', {
-        triggerId: trig.id,
-        name: trig.name,
-        sessionId: s.id,
-        match: m[0],
-        action: trig.action,
-        ts: now,
-      });
+        const hitTs = Date.now();
+        if (trig.lastHitAt && hitTs - trig.lastHitAt < trig.cooldownMs) continue;
+
+        trig.hitCount += 1;
+        trig.lastHitAt = hitTs;
+        trig.lastMatch = matchText;
+        if (trig.once) trig.enabled = false;
+
+        if (trig.action === 'send') {
+          try {
+            this.send(s.id, trig.payload, { source: 'ai', lineEnding: trig.lineEnding });
+          } catch {
+            // ignore if locked/manual
+          }
+        } else if (trig.action === 'lock') {
+          try {
+            this.takeControl(s.id, { owner: 'ai', reason: `Trigger: ${trig.name}`, force: true });
+          } catch {
+            // ignore
+          }
+        } else if (trig.action === 'snapshot') {
+          const snap = s.buffer.slice(-100).map((e) => `[${e.tsStr}] ${stripAnsi(e.text)}`).join('');
+          trig.snapshots.push({ ts: hitTs, match: matchText, sessionId: s.id, log: snap });
+          if (trig.snapshots.length > 10) trig.snapshots.shift();
+        }
+
+        this._pushEntry(s, 'system', `[TRIGGER:${trig.name}] matched "${matchText}" -> ${trig.action}\r\n`);
+        this.eventBus.emit('trigger_fired', {
+          triggerId: trig.id,
+          name: trig.name,
+          sessionId: s.id,
+          match: matchText,
+          action: trig.action,
+          ts: hitTs,
+        });
+      }
     }
     s.triggerTail = combined.slice(-1024);
   }

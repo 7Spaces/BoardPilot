@@ -481,10 +481,36 @@ async function main() {
       sm._pushEntry(sObj, 'device', 'Kernel panic\n' + 'X'.repeat(1300) + 'TAIL_END\n');
       assert.strictEqual(t1.hitCount, 1, 'Expected Kernel panic at start of >1024 char packet to match');
       assert.strictEqual(t2.hitCount, 1, 'Expected second trigger in same packet to also match');
-    }
-    console.log('[PASS] v0.7.2 Boundary tests (UTF-8 max_bytes, 1000-line pagination, large-packet multi-trigger) OK');
 
-    // 22. v0.7.2 Real /bin/sh PTY exec tests (true, false, echo false, exit 127, UTF-8)
+      // 21e. v0.7.3 Repeated trigger matches (ERR\nERR and consecutive ERR packets with cooldown_ms=0)
+      const tRep = sm.addTrigger({ name: 'rep-err', sessionId: 'unit-utf8', pattern: 'ERR', triggerAction: 'notify', cooldown_ms: 0 });
+      sm._pushEntry(sObj, 'device', 'ERR\nERR\n');
+      sm._pushEntry(sObj, 'device', 'ERR\n');
+      assert.strictEqual(tRep.hitCount, 3, `Expected 3 hits for 3 ERR occurrences, got ${tRep.hitCount}`);
+
+      // 21f. v0.7.3 UTF-8 max_bytes too small guard (must throw instead of infinite next_offset=0 loop)
+      let smallBudgetErr = false;
+      try {
+        sm.read('unit-utf8', { after_seq: 0, mode: 'incremental', max_bytes: 2, offset: 5, format: 'text' });
+      } catch (e) {
+        smallBudgetErr = /too small/i.test(e.message);
+      }
+      assert.strictEqual(smallBudgetErr, true, 'Expected max_bytes=2 on 3-byte UTF-8 char to throw progress error');
+
+      // 21g. v0.7.3 StringDecoder split-byte UTF-8 stream test (no replacement chars)
+      const { StringDecoder } = require('string_decoder');
+      const dec = new StringDecoder('utf8');
+      const rawUtf8 = Buffer.from('中文测试ABC\n', 'utf8');
+      let decoded = '';
+      for (let i = 0; i < rawUtf8.length; i += 2) {
+        decoded += dec.write(rawUtf8.subarray(i, i + 2));
+      }
+      decoded += dec.end();
+      assert.strictEqual(decoded, '中文测试ABC\n');
+    }
+    console.log('[PASS] v0.7.3 Boundary tests (repeated triggers, UTF-8 min-budget guard, StringDecoder stream) OK');
+
+    // 22. v0.7.3 Real /bin/sh PTY exec tests (explicit promptPattern, true, false, echo false, exit 127, UTF-8)
     {
       const { EventEmitter } = require('events');
       const { spawn } = require('child_process');
@@ -513,34 +539,37 @@ async function main() {
       };
       sm.sessions.set('real-sh', shSess);
       ptyProc.stdout.on('data', (d) => sm._pushEntry(shSess, 'device', d.toString('utf8')));
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, 200));
+      ptyProc.stdin.write('PS1="sh-test# "\n');
+      await new Promise((r) => setTimeout(r, 200));
+      const ptyOpts = { shell_type: 'linux', promptPattern: 'sh-test#\\s*$', lineEnding: '\n', timeout_ms: 2000 };
       try {
-        const rTrue = await sm.exec('real-sh', { command: 'true', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        const rTrue = await sm.exec('real-sh', { command: 'true', ...ptyOpts });
         assert.strictEqual(rTrue.success, true, `rTrue failed: ${JSON.stringify(rTrue)}`);
         assert.strictEqual(rTrue.exit_code, 0);
         assert.strictEqual(rTrue.verified, true);
 
-        const rFalse = await sm.exec('real-sh', { command: 'false', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        const rFalse = await sm.exec('real-sh', { command: 'false', ...ptyOpts });
         assert.strictEqual(rFalse.completed, true);
         assert.strictEqual(rFalse.success, false);
         assert.strictEqual(rFalse.exit_code, 1);
 
-        const rEchoFalse = await sm.exec('real-sh', { command: 'echo false', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        const rEchoFalse = await sm.exec('real-sh', { command: 'echo false', ...ptyOpts });
         assert.strictEqual(rEchoFalse.success, true);
         assert.strictEqual(rEchoFalse.exit_code, 0);
 
-        const r127 = await sm.exec('real-sh', { command: "sh -c 'exit 127'", shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        const r127 = await sm.exec('real-sh', { command: "sh -c 'exit 127'", ...ptyOpts });
         assert.strictEqual(r127.success, false);
         assert.strictEqual(r127.exit_code, 127);
 
-        const rZh = await sm.exec('real-sh', { command: 'echo "中文测试"', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        const rZh = await sm.exec('real-sh', { command: 'echo "中文测试"', ...ptyOpts });
         assert.strictEqual(rZh.success, true);
         assert.ok(rZh.stdout.includes('中文测试'), `Expected 中文测试 in stdout, got: ${rZh.stdout}`);
       } finally {
         ptyProc.kill('SIGKILL');
       }
     }
-    console.log('[PASS] v0.7.2 Real /bin/sh PTY exec (true/false/echo false/exit 127/UTF-8) OK');
+    console.log('[PASS] v0.7.3 Real /bin/sh PTY exec (true/false/echo false/exit 127/UTF-8) OK');
 
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
