@@ -242,10 +242,10 @@
 
     <form id="input-form" class="input-bar">
       <select id="eol" class="mono">
-        <option value="\r\n">CRLF</option>
-        <option value="\n">LF</option>
-        <option value="\r">CR</option>
-        <option value="">None</option>
+        <option value="crlf">CRLF</option>
+        <option value="lf">LF</option>
+        <option value="cr">CR</option>
+        <option value="none">None</option>
       </select>
       <button id="btn-ctrlc" class="btn" type="button" title="Send Ctrl+C">^C</button>
       <input id="cmd-input" class="input-cmd" type="text" placeholder="Type command directly in terminal above or here (Enter to reconnect if disconnected)…" autocomplete="off" />
@@ -564,6 +564,14 @@
         }
       }
 
+      function getEolValue() {
+        const v = $('#eol')?.value;
+        if (v === 'lf') return '\n';
+        if (v === 'cr') return '\r';
+        if (v === 'none') return '';
+        return '\r\n';
+      }
+
       // ===== User Interaction =====
       async function sendCommand(text, opts = {}) {
         const active = getActiveSession();
@@ -578,7 +586,7 @@
           await callTool('boardpilot_ui_send', {
             sessionId: active.id,
             data: text,
-            lineEnding: opts.lineEnding !== undefined ? opts.lineEnding : $('#eol').value,
+            lineEnding: opts.lineEnding !== undefined ? opts.lineEnding : getEolValue(),
             control: opts.control,
           });
           setTimeout(pollNow, 80);
@@ -643,7 +651,7 @@
             return;
           }
           if (state.rawMode) {
-            if (e.key === 'Enter') { e.preventDefault(); sendCommand('', { lineEnding: $('#eol').value || '\r' }); }
+            if (e.key === 'Enter') { e.preventDefault(); sendCommand('', { lineEnding: getEolValue() || '\r' }); }
             else if (e.key === 'Backspace') { e.preventDefault(); sendCommand('\x7f', { lineEnding: '' }); }
             else if (e.key.length === 1 && !e.ctrlKey && !e.altKey) { e.preventDefault(); sendCommand(e.key, { lineEnding: '' }); }
             return;

@@ -955,13 +955,15 @@ class McpDispatcher {
           };
           break;
         }
-        case 'boardpilot_ui_send':
+        case 'boardpilot_ui_send': {
+          const rawUiEol = args.lineEnding !== undefined ? String(args.lineEnding) : '\r\n';
           result = this.sessionManager.send(args.sessionId, args.data || '', {
             source: 'user',
-            lineEnding: args.lineEnding !== undefined ? args.lineEnding : '\r\n',
+            lineEnding: rawUiEol.replace(/\\r/g, '\r').replace(/\\n/g, '\n'),
             control: args.control,
           });
           break;
+        }
         case 'boardpilot_ui_resolve_guard':
           result = this.guard.resolveApproval(args.id, {
             approved: Boolean(args.approved),
