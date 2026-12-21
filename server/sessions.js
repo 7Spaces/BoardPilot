@@ -430,19 +430,19 @@ class RingBuffer {
     return this.slice(0, this._size);
   }
 
-  sliceAfterSeq(sinceSeq) {
-    if (this._size === 0) return [];
-    if (!sinceSeq || sinceSeq <= 0) return this.toArray();
+  findIndexAfterSeq(sinceSeq) {
+    if (this._size === 0) return 0;
+    if (!sinceSeq || sinceSeq <= 0) return 0;
     const firstSeq = this.first().seq;
     const lastSeq = this.last().seq;
-    if (sinceSeq >= lastSeq) return [];
+    if (sinceSeq >= lastSeq) return this._size;
     const approxIdx = Math.max(0, sinceSeq - firstSeq + 1);
     if (
       approxIdx < this._size &&
       this.get(approxIdx).seq > sinceSeq &&
       (approxIdx === 0 || this.get(approxIdx - 1).seq <= sinceSeq)
     ) {
-      return this.slice(approxIdx, this._size);
+      return approxIdx;
     }
     let lo = 0;
     let hi = this._size;
@@ -451,7 +451,19 @@ class RingBuffer {
       if (this.get(mid).seq <= sinceSeq) lo = mid + 1;
       else hi = mid;
     }
-    return this.slice(lo, this._size);
+    return lo;
+  }
+
+  countAfterSeq(sinceSeq) {
+    return Math.max(0, this._size - this.findIndexAfterSeq(sinceSeq));
+  }
+
+  sliceAfterSeq(sinceSeq, limit = Infinity) {
+    if (this._size === 0) return [];
+    const start = this.findIndexAfterSeq(sinceSeq);
+    if (start >= this._size) return [];
+    const end = Number.isFinite(limit) ? Math.min(this._size, start + Math.max(0, limit)) : this._size;
+    return this.slice(start, end);
   }
 }
 
@@ -1090,23 +1102,38 @@ class SessionManager {
       droppedLines = firstEntry.seq - sinceSeq - 1;
     }
 
-    let filtered = isRb
-      ? (sinceSeq > 0 ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.toArray())
-      : (sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer);
-    if (sinceTs > 0) filtered = filtered.filter((e) => e.ts >= sinceTs);
-    if (untilTs > 0) filtered = filtered.filter((e) => e.ts <= untilTs);
-    if (filterRe) {
-      filtered = filtered.filter((e) => filterRe.test(stripAnsi(e.text)));
-    } else if (patternStr) {
-      const needle = patternStr.toLowerCase();
-      filtered = filtered.filter((e) => stripAnsi(e.text).toLowerCase().includes(needle));
-    }
-
     const mode = options.mode === 'tail'
       ? 'tail'
       : (options.mode === 'incremental' || explicitSeq !== undefined || cursorKey ? 'incremental' : 'tail');
     const format = ['text', 'entries', 'full'].includes(options.format) ? options.format : 'full';
     const offset = Math.max(0, Number(options.offset || 0));
+
+    const hasPostFilter = sinceTs > 0 || untilTs > 0 || Boolean(filterRe) || Boolean(patternStr);
+    let totalMatchingCount = null;
+    let filtered;
+    if (isRb && !hasPostFilter) {
+      totalMatchingCount = s.buffer.countAfterSeq(sinceSeq);
+      if (mode === 'incremental') {
+        filtered = s.buffer.sliceAfterSeq(sinceSeq, maxEntries);
+      } else {
+        const minIdx = s.buffer.findIndexAfterSeq(sinceSeq);
+        const startIdx = Math.max(minIdx, s.buffer.length - maxEntries);
+        filtered = s.buffer.slice(startIdx, s.buffer.length);
+      }
+    } else {
+      filtered = isRb
+        ? (sinceSeq > 0 ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.toArray())
+        : (sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer);
+      if (sinceTs > 0) filtered = filtered.filter((e) => e.ts >= sinceTs);
+      if (untilTs > 0) filtered = filtered.filter((e) => e.ts <= untilTs);
+      if (filterRe) {
+        filtered = filtered.filter((e) => filterRe.test(stripAnsi(e.text)));
+      } else if (patternStr) {
+        const needle = patternStr.toLowerCase();
+        filtered = filtered.filter((e) => stripAnsi(e.text).toLowerCase().includes(needle));
+      }
+      totalMatchingCount = filtered.length;
+    }
 
     const sliceUtf8Safe = (str, budget, fromEnd = false) => {
       if (!budget || budget <= 0) return '';
@@ -1197,7 +1224,7 @@ class SessionManager {
     }
 
     const remaining = mode === 'incremental'
-      ? Math.max(0, filtered.length - consumedCount)
+      ? Math.max(0, totalMatchingCount - consumedCount)
       : 0;
     const hasMore = remaining > 0 || truncated;
 
@@ -1721,16 +1748,20 @@ class SessionManager {
     if (!patternStr) throw new Error('pattern is required for trigger');
     const baseFlags = String(config.flags || 'i').replace(/[gy]/g, '');
     const compiledRe = new RegExp(patternStr, `${baseFlags}g`);
+    const requestedAction = config.action ?? config.triggerAction;
+    const action = ['send', 'notify', 'lock', 'snapshot'].includes(requestedAction) ? requestedAction : 'send';
+    const cooldownScope = (config.cooldown_scope || config.cooldownScope) === 'global' ? 'global' : 'session';
     const trig = {
       id,
       name: String(config.name || patternStr.slice(0, 32)),
       sessionId: config.sessionId || config.session || '*',
       pattern: patternStr,
       flags: baseFlags,
-      action: ['send', 'notify', 'lock', 'snapshot'].includes(config.action) ? config.action : 'send',
+      action,
       payload: config.payload !== undefined ? String(config.payload) : '',
       lineEnding: config.lineEnding !== undefined ? String(config.lineEnding) : '\r\n',
       cooldownMs: Number(config.cooldownMs ?? config.cooldown_ms ?? 1000),
+      cooldownScope,
       once: Boolean(config.once),
       enabled: config.enabled !== false,
       hitCount: 0,
@@ -1740,6 +1771,7 @@ class SessionManager {
     };
     Object.defineProperty(trig, '_re', { value: compiledRe, enumerable: false });
     Object.defineProperty(trig, '_lastMatchEndBySession', { value: new Map(), enumerable: false });
+    Object.defineProperty(trig, '_lastHitAtBySession', { value: new Map(), enumerable: false });
     this.triggers.set(id, trig);
     this.eventBus.emit('trigger_updated', { triggers: this.listTriggers() });
     return trig;
@@ -1767,7 +1799,6 @@ class SessionManager {
     const combined = prevTail + clean;
     const baseOffset = (s.triggerTotalChars || 0) - prevTail.length;
     s.triggerTotalChars = (s.triggerTotalChars || 0) + clean.length;
-    const now = Date.now();
 
     for (const trig of this.triggers.values()) {
       if (!trig.enabled) continue;
@@ -1790,24 +1821,35 @@ class SessionManager {
         trig._lastMatchEndBySession.set(s.id, matchAbsEnd);
 
         const hitTs = Date.now();
-        if (trig.lastHitAt && hitTs - trig.lastHitAt < trig.cooldownMs) continue;
+        if (!trig._lastHitAtBySession) {
+          Object.defineProperty(trig, '_lastHitAtBySession', { value: new Map(), enumerable: false });
+        }
+        const prevHitAt = trig.cooldownScope === 'global'
+          ? trig.lastHitAt
+          : (trig._lastHitAtBySession.get(s.id) || null);
+        if (prevHitAt && hitTs - prevHitAt < trig.cooldownMs) continue;
 
         trig.hitCount += 1;
         trig.lastHitAt = hitTs;
+        trig._lastHitAtBySession.set(s.id, hitTs);
         trig.lastMatch = matchText;
         if (trig.once) trig.enabled = false;
 
+        let executed = true;
+        let reason = null;
         if (trig.action === 'send') {
           try {
             this.send(s.id, trig.payload, { source: 'ai', lineEnding: trig.lineEnding });
-          } catch {
-            // ignore if locked/manual
+          } catch (err) {
+            executed = false;
+            reason = /Manual/i.test(err.message) ? 'manual_mode' : (/locked by user/i.test(err.message) ? 'session_locked_by_user' : err.message);
           }
         } else if (trig.action === 'lock') {
           try {
-            this.takeControl(s.id, { owner: 'ai', reason: `Trigger: ${trig.name}`, force: true });
-          } catch {
-            // ignore
+            this.takeControl(s.id, { owner: 'ai', reason: `Trigger: ${trig.name}`, force: false });
+          } catch (err) {
+            executed = false;
+            reason = /Manual/i.test(err.message) ? 'manual_mode' : (/locked by user/i.test(err.message) ? 'session_locked_by_user' : err.message);
           }
         } else if (trig.action === 'snapshot') {
           const snap = s.buffer.slice(-100).map((e) => `[${e.tsStr}] ${stripAnsi(e.text)}`).join('');
@@ -1815,13 +1857,17 @@ class SessionManager {
           if (trig.snapshots.length > 10) trig.snapshots.shift();
         }
 
-        this._pushEntry(s, 'system', `[TRIGGER:${trig.name}] matched "${matchText}" -> ${trig.action}\r\n`);
+        const statusSuffix = executed ? '' : ` (skipped: ${reason})`;
+        this._pushEntry(s, 'system', `[TRIGGER:${trig.name}] matched "${matchText}" -> ${trig.action}${statusSuffix}\r\n`);
         this.eventBus.emit('trigger_fired', {
           triggerId: trig.id,
           name: trig.name,
           sessionId: s.id,
           match: matchText,
           action: trig.action,
+          matched: true,
+          executed,
+          reason,
           ts: hitTs,
         });
       }

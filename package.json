@@ -1,6 +1,6 @@
 {
   "name": "boardpilot",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Open-source collaborative embedded debugging workbench with multi-serial, multi-Telnet, unified multi-core timeline, AI closed-loop state machine, hardware security governance, Board Profiles & HIL tests, built-in Antigravity/Codex Chat, and Electron desktop app.",
   "main": "electron/main.js",
   "bin": {

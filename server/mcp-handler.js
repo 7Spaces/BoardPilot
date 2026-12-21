@@ -650,6 +650,7 @@ const MCP_TOOLS = [
         payload: { type: 'string', description: 'Payload to send when triggerAction is "send"' },
         lineEnding: { type: 'string', description: 'Line ending for "send" action (default \\r\\n)' },
         cooldown_ms: { type: 'number', description: 'Minimum ms between triggers (default 1000)' },
+        cooldown_scope: { type: 'string', enum: ['session', 'global'], description: 'Cooldown scope: session (independent per serial port, default) or global' },
         once: { type: 'boolean', description: 'Disable trigger after firing once' },
       },
     },
@@ -743,12 +744,15 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_snapshot',
-    description: 'Capture a complete AI debugging context snapshot in one call: active project, all serial/Telnet sessions, control mode & locks, recent logs, diagnostics, triggers, workflow state, last build/flash job, and pending prompts/guards.',
+    description: 'Capture an AI debugging context snapshot in one call (brief/normal/full) across one or multiple serial/Telnet sessions.',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: 'Optional session ID for recent logs and diagnostics (omit for first active session)' },
-        logLines: { type: 'number', description: 'Number of recent log entries to include (default 80)' },
+        level: { type: 'string', enum: ['brief', 'normal', 'full'], description: 'Detail level: brief (summary only), normal (default, sessions + recent logs), or full (full context + jobs)' },
+        sessionId: { type: 'string', description: 'Optional single session ID' },
+        sessions: { type: 'array', items: { type: 'string' }, description: 'Optional list of session IDs (omit for all active sessions in normal/full mode)' },
+        logLines: { type: 'number', description: 'Number of recent log entries per session (default 40 for normal, 80 for full)' },
+        max_bytes: { type: 'number', description: 'Optional max UTF-8 bytes for recentLogs per session' },
       },
     },
   },
@@ -1411,6 +1415,7 @@ class McpDispatcher {
               payload: args.payload,
               lineEnding: rawEol.replace(/\\r/g, '\r').replace(/\\n/g, '\n'),
               cooldown_ms: args.cooldown_ms,
+              cooldown_scope: args.cooldown_scope,
               once: args.once,
             });
           } else if (act === 'remove') {
@@ -1475,31 +1480,66 @@ class McpDispatcher {
         case 'boardpilot_workflow':
           return this.callTool('boardpilot_run_workflow', args);
         case 'boardpilot_snapshot': {
-          const sessions = this.sessionManager.list();
-          const targetId = args.sessionId || sessions.find((s) => s.status === 'connected')?.id || sessions[0]?.id || null;
-          const logLines = Number(args.logLines || 80);
+          const allSessions = this.sessionManager.list();
+          const level = ['brief', 'normal', 'full'].includes(args.level) ? args.level : 'normal';
+          const logLines = Number(args.logLines || (level === 'full' ? 80 : 40));
+          const maxBytes = Number(args.max_bytes || (level === 'full' ? 16384 : 8192));
+
+          let targetIds = [];
+          if (Array.isArray(args.sessions) && args.sessions.length > 0) {
+            targetIds = args.sessions.filter((id) => allSessions.some((s) => s.id === id));
+          } else if (args.sessionId) {
+            targetIds = [args.sessionId];
+          } else {
+            targetIds = allSessions.filter((s) => s.status === 'connected').map((s) => s.id);
+            if (targetIds.length === 0 && allSessions[0]) targetIds = [allSessions[0].id];
+          }
+
+          const targetId = targetIds[0] || null;
           let recentLogs = '';
           let diagnostics = null;
-          if (targetId) {
-            const rd = this.sessionManager.read(targetId, { mode: 'tail', limit: logLines, format: 'full' });
-            recentLogs = rd.text || '';
-            diagnostics = analyzeLogs(rd.entries || [], { maxLines: logLines });
+          const sessionSnapshots = {};
+
+          if (level !== 'brief') {
+            for (const sid of targetIds) {
+              const rd = this.sessionManager.read(sid, { mode: 'tail', limit: logLines, max_bytes: maxBytes, format: 'full' });
+              const diag = analyzeLogs(rd.entries || [], { maxLines: logLines });
+              sessionSnapshots[sid] = {
+                recentLogs: rd.text || '',
+                diagnostics: diag,
+              };
+              if (sid === targetId) {
+                recentLogs = rd.text || '';
+                diagnostics = diag;
+              }
+            }
+          } else if (targetId) {
+            const rd = this.sessionManager.read(targetId, { mode: 'tail', limit: 30, format: 'entries' });
+            diagnostics = analyzeLogs(rd.entries || [], { maxLines: 30 });
           }
-          const jobs = this.builder ? this.builder.getHistory() : [];
-          result = {
+
+          const base = {
             ok: true,
+            level,
             activeProject: this.projectManager.getActive(),
             controlMode: this.sessionManager.getControlMode().mode,
-            sessions,
+            sessions: allSessions,
             activeSessionId: targetId,
-            recentLogs,
             diagnostics,
-            triggers: this.sessionManager.listTriggers(),
-            workflow: this.workflow ? this.workflow.getStatus() : null,
-            lastBuildJob: jobs[0] || null,
             pendingGuards: this.guard ? this.guard.getPending() : [],
             pendingPrompts: this.prompts ? this.prompts.getPending() : [],
           };
+          if (level !== 'brief') {
+            base.recentLogs = recentLogs;
+            base.sessionSnapshots = sessionSnapshots;
+            base.triggers = this.sessionManager.listTriggers();
+          }
+          if (level === 'full') {
+            const jobs = this.builder ? this.builder.getHistory() : [];
+            base.workflow = this.workflow ? this.workflow.getStatus() : null;
+            base.lastBuildJob = jobs[0] || null;
+          }
+          result = base;
           break;
         }
         default:
@@ -1540,7 +1580,7 @@ class McpDispatcher {
             },
             serverInfo: {
               name: 'BoardPilot MCP',
-              version: '0.7.0',
+              version: '0.8.1',
             },
           },
         };
@@ -1607,7 +1647,7 @@ class McpDispatcher {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+              content: [{ type: 'text', text: JSON.stringify(result) }],
               structuredContent: result && typeof result === 'object' ? result : { value: result },
               isError: false,
             },

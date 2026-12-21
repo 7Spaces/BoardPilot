@@ -415,7 +415,7 @@ async function main() {
     // 21. v0.7.2 Boundary tests: UTF-8 safe max_bytes, non-skipping incremental byte budget, 1000-line pagination, large-packet multi-trigger
     {
       const { EventEmitter } = require('events');
-      const { SessionManager } = require('../server/sessions');
+      const { SessionManager, RingBuffer } = require('../server/sessions');
       const sm = new SessionManager(new EventEmitter(), null, null);
       const sObj = {
         id: 'unit-utf8',
@@ -476,17 +476,39 @@ async function main() {
       assert.strictEqual(collected, 1000);
 
       // 21d. Large packet (>1024 chars) with Kernel panic at start + second trigger in same packet
-      const t1 = sm.addTrigger({ name: 'panic-trig', sessionId: 'unit-utf8', pattern: 'Kernel panic', triggerAction: 'snapshot', cooldown_ms: 0 });
-      const t2 = sm.addTrigger({ name: 'tail-trig', sessionId: 'unit-utf8', pattern: 'TAIL_END', triggerAction: 'notify', cooldown_ms: 0 });
+      const t1 = sm.addTrigger({ name: 'panic-trig', sessionId: 'unit-utf8', pattern: 'Kernel panic', action: 'snapshot', cooldown_ms: 0 });
+      const t2 = sm.addTrigger({ name: 'tail-trig', sessionId: 'unit-utf8', pattern: 'TAIL_END', action: 'notify', cooldown_ms: 0 });
+      assert.strictEqual(t1.action, 'snapshot');
+      assert.strictEqual(t2.action, 'notify');
       sm._pushEntry(sObj, 'device', 'Kernel panic\n' + 'X'.repeat(1300) + 'TAIL_END\n');
       assert.strictEqual(t1.hitCount, 1, 'Expected Kernel panic at start of >1024 char packet to match');
+      assert.strictEqual(t1.snapshots.length, 1, 'Expected snapshot action to save 1 snapshot');
+      assert.ok(t1.snapshots[0].log.includes('Kernel panic'), 'Expected saved snapshot to contain Kernel panic');
       assert.strictEqual(t2.hitCount, 1, 'Expected second trigger in same packet to also match');
 
       // 21e. v0.7.3 Repeated trigger matches (ERR\nERR and consecutive ERR packets with cooldown_ms=0)
-      const tRep = sm.addTrigger({ name: 'rep-err', sessionId: 'unit-utf8', pattern: 'ERR', triggerAction: 'notify', cooldown_ms: 0 });
+      const tRep = sm.addTrigger({ name: 'rep-err', sessionId: 'unit-utf8', pattern: 'ERR', action: 'notify', cooldown_ms: 0 });
       sm._pushEntry(sObj, 'device', 'ERR\nERR\n');
       sm._pushEntry(sObj, 'device', 'ERR\n');
       assert.strictEqual(tRep.hitCount, 3, `Expected 3 hits for 3 ERR occurrences, got ${tRep.hitCount}`);
+
+      // 21h. v0.8.1 Per-session independent cooldown_scope='session'
+      const sB = { ...sObj, id: 'unit-sess-b', buffer: new RingBuffer(100), seq: 0, triggerTail: '', triggerTotalChars: 0 };
+      sm.sessions.set(sB.id, sB);
+      const tGlobal = sm.addTrigger({ name: 'multi-err', sessionId: '*', pattern: 'MULTI_ERR', action: 'notify', cooldown_ms: 5000, cooldown_scope: 'session' });
+      sm._pushEntry(sObj, 'device', 'MULTI_ERR\n');
+      sm._pushEntry(sB, 'device', 'MULTI_ERR\n');
+      assert.strictEqual(tGlobal.hitCount, 2, `Expected independent per-session cooldown to fire on both sessions, got ${tGlobal.hitCount}`);
+
+      // 21i. v0.8.1 Lock trigger must NOT force-preempt existing user lock
+      sm.takeControl(sB.id, { owner: 'user', reason: 'user typing in uboot' });
+      const firedEvents = [];
+      sm.eventBus.on('trigger_fired', (ev) => firedEvents.push(ev));
+      sm.addTrigger({ name: 'lock-trig', sessionId: sB.id, pattern: 'AUTO_LOCK', action: 'lock', cooldown_ms: 0 });
+      sm._pushEntry(sB, 'device', 'AUTO_LOCK\n');
+      const lockEv = firedEvents.find((e) => e.name === 'lock-trig');
+      assert.ok(lockEv && lockEv.matched === true && lockEv.executed === false && lockEv.reason === 'session_locked_by_user', `Expected lock trigger to be skipped when user holds lock, got ${JSON.stringify(lockEv)}`);
+      assert.strictEqual(sm.get(sB.id).controlLock.owner, 'user', 'User lock must remain intact');
 
       // 21f. v0.7.3 UTF-8 max_bytes too small guard (must throw instead of infinite next_offset=0 loop)
       let smallBudgetErr = false;

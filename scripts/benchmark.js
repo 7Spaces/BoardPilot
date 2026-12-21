@@ -43,27 +43,31 @@ function makeDummySession(id, capacity = 10000) {
 async function benchRingBufferAndRead() {
   const total = 100000;
   const cap = 20000;
-  const rb = new RingBuffer(cap);
+  const sm = new SessionManager(new EventEmitter(), null, {
+    get: () => ({ maxBufferLines: cap, autoSaveLogs: false }),
+  });
+  const s = makeDummySession('bench-rb', cap);
+  sm.sessions.set(s.id, s);
+
   const t0 = performance.now();
   for (let i = 1; i <= total; i++) {
-    rb.push({ seq: i, ts: Date.now(), tsStr: '00:00:00.000', source: 'device', text: `line-${i}\n` });
+    sm._pushEntry(s, 'device', `line-${i}\n`);
   }
   const pushMs = performance.now() - t0;
 
   const readSamples = [];
-  let cursor = total - cap;
   let readCount = 0;
-  while (cursor < total) {
+  let prevSeq = total - cap;
+  while (true) {
     const r0 = performance.now();
-    const slice = rb.sliceAfterSeq(cursor);
-    const batch = slice.slice(0, 100);
+    const page = sm.read(s.id, { cursor_id: 'bench', after_seq: prevSeq === total - cap ? prevSeq : undefined, limit: 100, format: 'entries' });
     readSamples.push(performance.now() - r0);
-    if (batch.length === 0) break;
-    for (const item of batch) {
-      assert.strictEqual(item.seq, cursor + 1);
-      cursor = item.seq;
+    for (const e of page.entries) {
+      assert.strictEqual(e.seq, prevSeq + 1);
+      prevSeq = e.seq;
       readCount += 1;
     }
+    if (!page.has_more) break;
   }
   assert.strictEqual(readCount, cap);
   return {
@@ -83,9 +87,10 @@ async function benchTriggers() {
     name: 'bench-err',
     sessionId: s.id,
     pattern: 'ERR',
-    triggerAction: 'notify',
+    action: 'notify',
     cooldown_ms: 0,
   });
+  assert.strictEqual(trig.action, 'notify');
 
   const N = 10000;
   const samples = [];
@@ -98,6 +103,7 @@ async function benchTriggers() {
   return {
     events: N,
     hits: trig.hitCount,
+    action: trig.action,
     hitRate: '100%',
     ...stats(samples),
   };
@@ -105,11 +111,11 @@ async function benchTriggers() {
 
 async function benchUtf8Stream() {
   const dec = new StringDecoder('utf8');
-  const unit = Buffer.from('中文串口实时日志测试_1234\n', 'utf8');
+  const unitStr = '中文串口实时日志测试_1234\n';
+  const unit = Buffer.from(unitStr, 'utf8');
   const repeat = 5000;
-  const chunks = [];
-  for (let i = 0; i < repeat; i++) chunks.push(unit);
-  const full = Buffer.concat(chunks);
+  const expected = unitStr.repeat(repeat);
+  const full = Buffer.concat(Array(repeat).fill(unit));
 
   const t0 = performance.now();
   let out = '';
@@ -119,9 +125,11 @@ async function benchUtf8Stream() {
   out += dec.end();
   const elapsedMs = performance.now() - t0;
   assert.strictEqual(out.includes('\uFFFD'), false, 'Detected UTF-8 replacement char');
+  assert.strictEqual(out, expected, 'Decoded UTF-8 stream must match original input exactly');
   return {
     bytes: full.length,
     elapsedMs: Number(elapsedMs.toFixed(2)),
+    exactMatch: true,
     corruptedChars: 0,
   };
 }
@@ -156,7 +164,7 @@ async function benchPtyExec() {
   await new Promise((r) => setTimeout(r, 200));
 
   const samples = [];
-  const N = 50;
+  const N = 100;
   try {
     for (let i = 0; i < N; i++) {
       const cmd = i % 2 === 0 ? 'true' : 'false';
@@ -182,6 +190,7 @@ async function benchMcpHttp() {
   const bp = createBoardPilotServer({ port, host: '127.0.0.1', quiet: true, noDemoSession: false });
   await bp.start();
   const samples = [];
+  let totalRespBytes = 0;
   const N = 200;
   try {
     for (let i = 0; i < N; i++) {
@@ -193,27 +202,47 @@ async function benchMcpHttp() {
           jsonrpc: '2.0',
           id: i + 1,
           method: 'tools/call',
-          params: { name: 'boardpilot_snapshot', arguments: { logLines: 20 } },
+          params: { name: 'boardpilot_snapshot', arguments: { level: 'normal', logLines: 20 } },
         }),
       });
       assert.strictEqual(res.ok, true);
-      await res.json();
+      const raw = await res.text();
+      totalRespBytes += Buffer.byteLength(raw, 'utf8');
+      const body = JSON.parse(raw);
+      assert.ok(!body.error, `Unexpected JSON-RPC error: ${JSON.stringify(body.error)}`);
+      assert.ok(body.result);
+      assert.strictEqual(body.result.isError, false);
+      assert.strictEqual(body.result.structuredContent.ok, true);
       samples.push(performance.now() - t0);
     }
   } finally {
     bp.stop();
   }
-  return { calls: N, ...stats(samples) };
+  return {
+    calls: N,
+    avgResponseBytes: Math.round(totalRespBytes / N),
+    ...stats(samples),
+  };
 }
 
 async function main() {
-  console.log('Running BoardPilot v0.8.0 Benchmarks...\n');
+  console.log('Running BoardPilot v0.8.1 Benchmarks...\n');
+  const ringBuffer = await benchRingBufferAndRead();
+  const triggers = await benchTriggers();
+  const utf8Stream = await benchUtf8Stream();
+  const ptyExec = await benchPtyExec();
+  const mcpHttpSnapshot = await benchMcpHttp();
+  const mem = process.memoryUsage();
   const report = {
-    ringBuffer: await benchRingBufferAndRead(),
-    triggers: await benchTriggers(),
-    utf8Stream: await benchUtf8Stream(),
-    ptyExec: await benchPtyExec(),
-    mcpHttpSnapshot: await benchMcpHttp(),
+    ringBuffer,
+    triggers,
+    utf8Stream,
+    ptyExec,
+    mcpHttpSnapshot,
+    memory: {
+      rssMB: Number((mem.rss / 1024 / 1024).toFixed(1)),
+      heapUsedMB: Number((mem.heapUsed / 1024 / 1024).toFixed(1)),
+    },
   };
   console.log(JSON.stringify(report, null, 2));
 }
