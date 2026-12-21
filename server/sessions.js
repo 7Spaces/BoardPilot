@@ -623,13 +623,20 @@ class SessionManager {
     if (!text) return null;
     s.seq += 1;
     const ts = Date.now();
+    const strText = String(text);
+    const cleanLen = Buffer.byteLength(stripAnsi(strText), 'utf8');
     const entry = {
       seq: s.seq,
       ts,
       tsStr: formatTimeMs(ts),
       source, // 'device' | 'user' | 'ai' | 'system'
-      text: String(text),
+      text: strText,
     };
+    Object.defineProperty(entry, '_bytes', { value: cleanLen, enumerable: false });
+    Object.defineProperty(entry, '_jsonBytes', {
+      value: Buffer.byteLength(JSON.stringify(entry), 'utf8'),
+      enumerable: false,
+    });
     const maxBuf = this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER;
     s.buffer.push(entry);
     if (s.buffer.length > maxBuf) {
@@ -986,15 +993,97 @@ class SessionManager {
       ? 'tail'
       : (options.mode === 'incremental' || explicitSeq !== undefined || cursorKey ? 'incremental' : 'tail');
     const format = ['text', 'entries', 'full'].includes(options.format) ? options.format : 'full';
+    const offset = Math.max(0, Number(options.offset || 0));
 
-    let entries = mode === 'incremental'
-      ? filtered.slice(0, maxEntries)
-      : filtered.slice(-maxEntries);
-    const remaining = mode === 'incremental' ? Math.max(0, filtered.length - entries.length) : 0;
-    const hasMore = remaining > 0;
+    const sliceUtf8Safe = (str, budget, fromEnd = false) => {
+      if (!budget || budget <= 0) return '';
+      const buf = Buffer.from(String(str || ''), 'utf8');
+      if (buf.length <= budget) return str;
+      if (!fromEnd) {
+        let end = budget;
+        while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+        return buf.subarray(0, end).toString('utf8');
+      }
+      let start = buf.length - budget;
+      while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+      return buf.subarray(start).toString('utf8');
+    };
+
+    const entryCost = (e) => {
+      if (format === 'text') {
+        return e._bytes !== undefined ? e._bytes : Buffer.byteLength(stripAnsi(e.text), 'utf8');
+      }
+      const jb = e._jsonBytes !== undefined ? e._jsonBytes : Buffer.byteLength(JSON.stringify(e), 'utf8');
+      return jb + (format === 'full' ? (e._bytes || 0) : 0) + 1;
+    };
+
+    let entries = [];
+    let truncated = false;
+    let nextOffset = null;
+    let consumedCount = 0;
+
+    if (mode === 'incremental') {
+      const cap = Math.min(filtered.length, maxEntries);
+      let used = 0;
+      for (let i = 0; i < cap; i++) {
+        const e = filtered[i];
+        const cost = entryCost(e);
+        if (maxBytes > 0 && entries.length > 0 && used + cost > maxBytes) {
+          break;
+        }
+        if (maxBytes > 0 && entries.length === 0 && (offset > 0 || cost > maxBytes)) {
+          const clean = stripAnsi(e.text);
+          const buf = Buffer.from(clean, 'utf8');
+          let start = Math.min(offset, buf.length);
+          while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+          let end = Math.min(buf.length, start + maxBytes);
+          while (end > start && end < buf.length && (buf[end] & 0xc0) === 0x80) end--;
+          const chunk = buf.subarray(start, end).toString('utf8');
+          entries.push({ ...e, text: chunk });
+          if (end < buf.length) {
+            truncated = true;
+            nextOffset = end;
+          } else {
+            consumedCount = 1;
+          }
+          break;
+        }
+        entries.push(e);
+        used += cost;
+        consumedCount += 1;
+      }
+    } else {
+      const startIdx = Math.max(0, filtered.length - maxEntries);
+      let used = 0;
+      const picked = [];
+      for (let i = filtered.length - 1; i >= startIdx; i--) {
+        const e = filtered[i];
+        const cost = entryCost(e);
+        if (maxBytes > 0 && picked.length > 0 && used + cost > maxBytes) {
+          break;
+        }
+        if (maxBytes > 0 && picked.length === 0 && cost > maxBytes) {
+          const chunk = sliceUtf8Safe(stripAnsi(e.text), maxBytes, true);
+          picked.push({ ...e, text: chunk });
+          truncated = true;
+          break;
+        }
+        picked.push(e);
+        used += cost;
+      }
+      entries = picked.reverse();
+      consumedCount = entries.length;
+    }
+
+    const remaining = mode === 'incremental'
+      ? Math.max(0, filtered.length - consumedCount)
+      : 0;
+    const hasMore = remaining > 0 || truncated;
 
     const firstSeq = entries.length > 0 ? entries[0].seq : sinceSeq;
-    const lastSeq = entries.length > 0 ? entries[entries.length - 1].seq : sinceSeq;
+    const lastDeliveredSeq = truncated && entries.length === 1
+      ? sinceSeq
+      : (entries.length > 0 ? entries[entries.length - 1].seq : sinceSeq);
 
     if (dedupe && entries.length > 1) {
       const merged = [];
@@ -1014,29 +1103,10 @@ class SessionManager {
       entries = merged.map(({ _clean, _repeat, ...rest }) => rest);
     }
 
-    let text = entries.map((e) => stripAnsi(e.text)).join('');
-    if (maxBytes > 0) {
-      if (format === 'text') {
-        if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-          const buf = Buffer.from(text, 'utf8');
-          text = buf.subarray(buf.length - maxBytes).toString('utf8');
-        }
-      } else {
-        while (entries.length > 1 && Buffer.byteLength(JSON.stringify(entries), 'utf8') > maxBytes) {
-          if (mode === 'incremental') entries.pop();
-          else entries.shift();
-        }
-        text = entries.map((e) => stripAnsi(e.text)).join('');
-        if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-          const buf = Buffer.from(text, 'utf8');
-          text = buf.subarray(buf.length - maxBytes).toString('utf8');
-        }
-      }
-    }
+    const text = entries.map((e) => stripAnsi(e.text)).join('');
 
-    const effectiveLastSeq = entries.length > 0 ? entries[entries.length - 1].seq : lastSeq;
-    if (cursorKey && (entries.length > 0 || !this.cursors.has(cursorKey))) {
-      this.cursors.set(cursorKey, effectiveLastSeq);
+    if (cursorKey && (consumedCount > 0 || !this.cursors.has(cursorKey))) {
+      this.cursors.set(cursorKey, lastDeliveredSeq);
     }
 
     const out = {
@@ -1045,14 +1115,16 @@ class SessionManager {
       mode,
       format,
       first_seq: firstSeq,
-      last_seq: effectiveLastSeq,
+      last_seq: lastDeliveredSeq,
       latest_seq: s.seq,
       lastSeq: s.seq,
       new_lines: entries.length,
       remaining,
       has_more: hasMore,
+      truncated,
       dropped_lines: droppedLines,
     };
+    if (nextOffset !== null) out.next_offset = nextOffset;
     if (format === 'entries' || format === 'full') out.entries = entries;
     if (format === 'text' || format === 'full') out.text = text;
     return out;
@@ -1371,11 +1443,12 @@ class SessionManager {
     const waitPrompt = options.wait_prompt !== false && options.waitPrompt !== false;
     const lineEnding = options.lineEnding !== undefined ? options.lineEnding : '\r\n';
     const shellType = String(options.shell_type || options.shellType || 'auto').toLowerCase();
-    const isLinux =
-      shellType === 'linux' ||
-      (shellType === 'auto' && (s.detectedShell === 'linux' || s.type === 'telnet' || s.type === 'virtual-telnet'));
+    const isLinux = shellType === 'linux' || (shellType === 'auto' && s.detectedShell === 'linux');
     const captureExitCode = isLinux && options.capture_exit_code !== false && command.trim().length > 0;
     const markerToken = captureExitCode ? `__BP_END_${crypto.randomBytes(2).toString('hex')}__` : null;
+    const markerRe = markerToken
+      ? new RegExp(`(?:^|\\r|\\n)${markerToken}:(\\d+)\\r?(?:\\n|$)`)
+      : null;
     const wireCommand = captureExitCode
       ? `${command}; printf '\\n${markerToken}:%d\\n' "$?"`
       : command;
@@ -1394,8 +1467,7 @@ class SessionManager {
       const parseResult = (raw, timedOut) => {
         let out = stripAnsi(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         let exitCode = null;
-        if (markerToken) {
-          const markerRe = new RegExp(`(?:^|\\n)${markerToken}:(\\d+)\\s*(?:\\n|$)`);
+        if (markerRe) {
           const m = out.match(markerRe);
           if (m) {
             exitCode = Number(m[1]);
@@ -1416,10 +1488,27 @@ class SessionManager {
           lines.pop();
         }
         const completed = !timedOut;
-        const success = completed && (exitCode === null || exitCode === 0);
+        let success = completed;
+        let verified = true;
+        let reason = null;
+        if (captureExitCode) {
+          if (exitCode === null) {
+            success = false;
+            verified = false;
+            reason = timedOut ? 'timeout' : 'missing_exit_marker';
+          } else {
+            success = completed && exitCode === 0;
+            verified = true;
+          }
+        } else {
+          verified = false;
+          if (timedOut) reason = 'timeout';
+        }
         return {
           completed,
           success,
+          verified,
+          reason,
           exit_code: exitCode,
           stdout: lines.join('\n').trim(),
         };
@@ -1432,19 +1521,22 @@ class SessionManager {
         clearTimeout(idleTimer);
         this.waiters.delete(waiter);
         const parsed = parseResult(acc, timedOut);
-        resolve({
+        const res = {
           completed: parsed.completed,
           success: parsed.success,
+          verified: parsed.verified,
           command,
           exit_code: parsed.exit_code,
           elapsed_ms: Date.now() - t0,
           stdout: parsed.stdout,
           timed_out: timedOut,
-          shell_type: shellType === 'auto' ? (s.detectedShell || (isLinux ? 'linux' : 'unknown')) : shellType,
+          shell_type: shellType === 'auto' ? (s.detectedShell || 'unknown') : shellType,
           session: id,
           startSeq,
           lastSeq: s.seq,
-        });
+        };
+        if (parsed.reason) res.reason = parsed.reason;
+        resolve(res);
       };
 
       const waiter = {
@@ -1453,7 +1545,7 @@ class SessionManager {
           if (entry.source !== 'device') return;
           acc += stripAnsi(entry.text);
           if (waitPrompt && promptRe.test(acc)) {
-            if (!markerToken || acc.includes(`${markerToken}:`)) {
+            if (!markerRe || markerRe.test(acc)) {
               finish(false);
               return;
             }
@@ -1547,8 +1639,12 @@ class SessionManager {
   _runTriggers(s, entry) {
     if (this.triggers.size === 0) return;
     const clean = stripAnsi(entry.text);
-    s.triggerTail = ((s.triggerTail || '') + clean).slice(-1024);
+    const prevTail = s.triggerTail || '';
+    const combined = prevTail + clean;
+    const baseOffset = (s.triggerTotalChars || 0) - prevTail.length;
+    s.triggerTotalChars = (s.triggerTotalChars || 0) + clean.length;
     const now = Date.now();
+
     for (const trig of this.triggers.values()) {
       if (!trig.enabled) continue;
       if (trig.sessionId !== '*' && trig.sessionId !== s.id) continue;
@@ -1560,10 +1656,16 @@ class SessionManager {
       } catch {
         continue;
       }
-      const m = s.triggerTail.match(re);
+      const m = combined.match(re);
       if (!m) continue;
 
-      s.triggerTail = '';
+      const matchAbsEnd = baseOffset + (m.index || 0) + m[0].length;
+      if (trig._lastMatchEndBySession && trig._lastMatchEndBySession.get(s.id) >= matchAbsEnd) {
+        continue;
+      }
+      if (!trig._lastMatchEndBySession) trig._lastMatchEndBySession = new Map();
+      trig._lastMatchEndBySession.set(s.id, matchAbsEnd);
+
       trig.hitCount += 1;
       trig.lastHitAt = now;
       trig.lastMatch = m[0];
@@ -1597,6 +1699,7 @@ class SessionManager {
         ts: now,
       });
     }
+    s.triggerTail = combined.slice(-1024);
   }
 
   _checkWaiters(sessionId, entry) {

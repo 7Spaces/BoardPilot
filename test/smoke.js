@@ -412,6 +412,136 @@ async function main() {
     assert.strictEqual(unlocked.ok, true);
     console.log('[PASS] v0.7.1 Triggers & Control Mode (Manual/Collaborative/Lock) OK');
 
+    // 21. v0.7.2 Boundary tests: UTF-8 safe max_bytes, non-skipping incremental byte budget, 1000-line pagination, large-packet multi-trigger
+    {
+      const { EventEmitter } = require('events');
+      const { SessionManager } = require('../server/sessions');
+      const sm = new SessionManager(new EventEmitter(), null, null);
+      const sObj = {
+        id: 'unit-utf8',
+        name: 'unit-utf8',
+        type: 'virtual-serial',
+        status: 'connected',
+        config: {},
+        buffer: [],
+        seq: 0,
+        txBytes: 0,
+        rxBytes: 0,
+        createdAt: Date.now(),
+        lastActivityAt: Date.now(),
+        lastError: null,
+        pausedForFlash: false,
+      };
+      sm.sessions.set(sObj.id, sObj);
+
+      // 21a. Incremental max_bytes=12 on three 12-byte entries ("0001:正常\n" = 5 + 6 + 1 = 12 bytes)
+      sm._pushEntry(sObj, 'device', '0001:正常\n');
+      sm._pushEntry(sObj, 'device', '0002:正常\n');
+      sm._pushEntry(sObj, 'device', '0003:正常\n');
+      const r1 = sm.read('unit-utf8', { cursor_id: 'c1', mode: 'incremental', max_bytes: 12, format: 'text' });
+      assert.strictEqual(r1.text, '0001:正常\n');
+      assert.strictEqual(r1.last_seq, 1);
+      assert.strictEqual(r1.remaining, 2);
+      assert.strictEqual(r1.has_more, true);
+      const r2 = sm.read('unit-utf8', { cursor_id: 'c1', mode: 'incremental', max_bytes: 12, format: 'text' });
+      assert.strictEqual(r2.text, '0002:正常\n');
+      assert.strictEqual(r2.last_seq, 2);
+      assert.strictEqual(r2.remaining, 1);
+
+      // 21b. UTF-8 boundary truncation max_bytes=5 on "0001:正常\n" -> must not split multi-byte char or exceed 5 bytes
+      const rUtf8 = sm.read('unit-utf8', { after_seq: 0, mode: 'incremental', max_bytes: 5, format: 'text' });
+      assert.strictEqual(rUtf8.text, '0001:');
+      assert.ok(Buffer.byteLength(rUtf8.text, 'utf8') <= 5);
+      assert.strictEqual(rUtf8.truncated, true);
+      assert.strictEqual(rUtf8.next_offset, 5);
+      const rUtf8Next = sm.read('unit-utf8', { after_seq: 0, mode: 'incremental', max_bytes: 7, offset: rUtf8.next_offset, format: 'text' });
+      assert.strictEqual(rUtf8Next.text, '正常\n');
+      assert.strictEqual(rUtf8Next.truncated, false);
+
+      // 21c. 1000-line incremental pagination without any missing/duplicate seq
+      const sBig = { ...sObj, id: 'unit-1k', buffer: [], seq: 0 };
+      sm.sessions.set(sBig.id, sBig);
+      for (let i = 1; i <= 1000; i++) sm._pushEntry(sBig, 'device', `line-${i}\n`);
+      let collected = 0;
+      let prevSeq = 0;
+      while (true) {
+        const page = sm.read('unit-1k', { cursor_id: 'bulk', limit: 137, format: 'entries' });
+        for (const e of page.entries) {
+          assert.strictEqual(e.seq, prevSeq + 1, 'Expected strictly contiguous seq without gaps');
+          prevSeq = e.seq;
+          collected += 1;
+        }
+        if (!page.has_more) break;
+      }
+      assert.strictEqual(collected, 1000);
+
+      // 21d. Large packet (>1024 chars) with Kernel panic at start + second trigger in same packet
+      const t1 = sm.addTrigger({ name: 'panic-trig', sessionId: 'unit-utf8', pattern: 'Kernel panic', triggerAction: 'snapshot', cooldown_ms: 0 });
+      const t2 = sm.addTrigger({ name: 'tail-trig', sessionId: 'unit-utf8', pattern: 'TAIL_END', triggerAction: 'notify', cooldown_ms: 0 });
+      sm._pushEntry(sObj, 'device', 'Kernel panic\n' + 'X'.repeat(1300) + 'TAIL_END\n');
+      assert.strictEqual(t1.hitCount, 1, 'Expected Kernel panic at start of >1024 char packet to match');
+      assert.strictEqual(t2.hitCount, 1, 'Expected second trigger in same packet to also match');
+    }
+    console.log('[PASS] v0.7.2 Boundary tests (UTF-8 max_bytes, 1000-line pagination, large-packet multi-trigger) OK');
+
+    // 22. v0.7.2 Real /bin/sh PTY exec tests (true, false, echo false, exit 127, UTF-8)
+    {
+      const { EventEmitter } = require('events');
+      const { spawn } = require('child_process');
+      const { SessionManager } = require('../server/sessions');
+      const sm = new SessionManager(new EventEmitter(), null, null);
+      const ptyProc = spawn('python3', ['-c', 'import pty; pty.spawn(["/bin/sh", "-i"])'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, PS1: 'sh-test# ', TERM: 'dumb' },
+      });
+      const shSess = {
+        id: 'real-sh',
+        name: 'real-sh',
+        type: 'serial',
+        status: 'connected',
+        config: {},
+        handle: ptyProc,
+        buffer: [],
+        seq: 0,
+        txBytes: 0,
+        rxBytes: 0,
+        createdAt: Date.now(),
+        lastActivityAt: Date.now(),
+        lastError: null,
+        pausedForFlash: false,
+        detectedShell: 'linux',
+      };
+      sm.sessions.set('real-sh', shSess);
+      ptyProc.stdout.on('data', (d) => sm._pushEntry(shSess, 'device', d.toString('utf8')));
+      await new Promise((r) => setTimeout(r, 300));
+      try {
+        const rTrue = await sm.exec('real-sh', { command: 'true', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        assert.strictEqual(rTrue.success, true, `rTrue failed: ${JSON.stringify(rTrue)}`);
+        assert.strictEqual(rTrue.exit_code, 0);
+        assert.strictEqual(rTrue.verified, true);
+
+        const rFalse = await sm.exec('real-sh', { command: 'false', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        assert.strictEqual(rFalse.completed, true);
+        assert.strictEqual(rFalse.success, false);
+        assert.strictEqual(rFalse.exit_code, 1);
+
+        const rEchoFalse = await sm.exec('real-sh', { command: 'echo false', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        assert.strictEqual(rEchoFalse.success, true);
+        assert.strictEqual(rEchoFalse.exit_code, 0);
+
+        const r127 = await sm.exec('real-sh', { command: "sh -c 'exit 127'", shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        assert.strictEqual(r127.success, false);
+        assert.strictEqual(r127.exit_code, 127);
+
+        const rZh = await sm.exec('real-sh', { command: 'echo "中文测试"', shell_type: 'linux', lineEnding: '\n', timeout_ms: 2000 });
+        assert.strictEqual(rZh.success, true);
+        assert.ok(rZh.stdout.includes('中文测试'), `Expected 中文测试 in stdout, got: ${rZh.stdout}`);
+      } finally {
+        ptyProc.kill('SIGKILL');
+      }
+    }
+    console.log('[PASS] v0.7.2 Real /bin/sh PTY exec (true/false/echo false/exit 127/UTF-8) OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo
