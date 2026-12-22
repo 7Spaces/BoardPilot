@@ -366,6 +366,21 @@ const MCP_TOOLS = [
         buildCmd: { type: 'string' },
         flashCmd: { type: 'string' },
         verifyPattern: { type: 'string' },
+        macros: {
+          type: 'array',
+          description: 'Optional list of Quick Macros shown in the sidebar',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string' },
+              cmd: { type: 'string' },
+              lineEnding: { type: 'string' },
+              hex: { type: 'boolean' },
+              delayMs: { type: 'number' },
+            },
+            required: ['label', 'cmd'],
+          },
+        },
       },
     },
   },
@@ -1043,6 +1058,7 @@ class McpDispatcher {
           if (args.buildCmd !== undefined) patch.buildCmd = args.buildCmd;
           if (args.flashCmd !== undefined) patch.flashCmd = args.flashCmd;
           if (args.verifyPattern !== undefined) patch.verifyPattern = args.verifyPattern;
+          if (Array.isArray(args.macros)) patch.macros = args.macros;
           result = this.projectManager.update(targetId, patch);
           this.eventBus.emit('project_changed', result);
           break;

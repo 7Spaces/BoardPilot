@@ -612,6 +612,21 @@ async function main() {
     assert.strictEqual(sliced[0].seq, 496);
     console.log('[PASS] v0.8.0 boardpilot_snapshot & RingBuffer O(1) wraparound/sliceAfterSeq OK');
 
+    // Test Quick Macros add/edit/delete persistence
+    const origProj = (await req('/api/projects')).projects.find((p) => p.id === 'demo-mcu');
+    const origMacros = origProj.macros || [];
+    const customMacro = { label: 'Check Ver', cmd: 'version\nstatus', lineEnding: '\r\n', hex: false, delayMs: 100 };
+    const updatedProj = await req('/api/projects/demo-mcu', {
+      method: 'PUT',
+      body: JSON.stringify({ macros: [...origMacros, customMacro] }),
+    });
+    assert.ok(updatedProj.macros.some((m) => m.label === 'Check Ver' && m.cmd === 'version\nstatus'));
+    await req('/api/projects/demo-mcu', {
+      method: 'PUT',
+      body: JSON.stringify({ macros: origMacros }),
+    });
+    console.log('[PASS] Quick Macros add/edit/delete persistence OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

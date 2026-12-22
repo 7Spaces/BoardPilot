@@ -611,20 +611,25 @@ body.mode-plugin .itab[data-tab="mcp"] {
   gap: 5px;
 }
 
-.macro-item {
+.macro-chip {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  max-width: 100%;
   border-radius: 5px;
   border: 1px solid var(--border-strong);
   background: var(--bg-2);
   overflow: hidden;
+  transition: border-color 0.12s;
 }
 
-.macro-item:hover {
+.macro-chip:hover {
   border-color: var(--accent);
 }
 
 .macro-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 4px 8px;
   border: none;
   background: transparent;
@@ -632,24 +637,56 @@ body.mode-plugin .itab[data-tab="mcp"] {
   font-family: var(--font-mono);
   font-size: 11px;
   cursor: pointer;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .macro-btn:hover {
   color: var(--accent);
 }
 
-.macro-del {
-  padding: 3px 5px 3px 2px;
+.macro-tag {
+  font-size: 9px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(46, 168, 160, 0.16);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.macro-chip-actions {
+  display: inline-flex;
+  align-items: center;
+  border-left: 1px solid var(--border);
+  opacity: 0.45;
+  transition: opacity 0.12s;
+}
+
+.macro-chip:hover .macro-chip-actions {
+  opacity: 1;
+}
+
+.macro-icon-btn {
   border: none;
   background: transparent;
   color: var(--text-dim);
+  padding: 0 5px;
+  height: 100%;
   font-size: 11px;
   line-height: 1;
   cursor: pointer;
 }
 
-.macro-del:hover {
+.macro-icon-btn:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.macro-icon-btn.del:hover {
   color: var(--err-color);
+  background: var(--err-soft);
 }
 
 .meta-label {

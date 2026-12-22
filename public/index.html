@@ -96,14 +96,8 @@
         <section class="side-section">
           <div class="side-header">
             <h2>Quick Macros</h2>
-            <button id="btn-add-macro" class="btn btn-xs btn-secondary" title="Add custom quick command">+ Macro</button>
-          </div>
-          <div id="macro-add-form" class="macro-add-form hidden">
-            <input id="macro-new-label" type="text" placeholder="Name (e.g. Mem)" />
-            <input id="macro-new-cmd" type="text" placeholder="Command (e.g. free -m)" />
-            <div class="btn-row">
-              <button id="macro-save-btn" type="button" class="btn btn-xs btn-primary">Save</button>
-              <button id="macro-cancel-btn" type="button" class="btn btn-xs btn-ghost">Cancel</button>
+            <div class="side-actions">
+              <button id="btn-add-macro" class="btn btn-xs btn-secondary" title="Add a new Quick Macro command">+ Macro</button>
             </div>
           </div>
           <div id="macro-list" class="macro-grid"></div>
@@ -690,6 +684,51 @@
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" data-close="modal-settings">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Add / Edit Quick Macro -->
+  <div id="modal-macro" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-macro-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-macro-title">Add Quick Macro</h3>
+        <button class="btn-close" data-close="modal-macro">&times;</button>
+      </div>
+      <form id="form-macro" class="modal-body">
+        <input id="macro-edit-idx" type="hidden" value="-1" />
+        <label class="field">
+          <span>Label (optional — defaults to command)</span>
+          <input id="macro-label" type="text" placeholder="e.g. TFTP Flash / Reboot / AT Check" />
+        </label>
+        <label class="field">
+          <span>Command (supports multi-line sequence, one command per line)</span>
+          <textarea id="macro-cmd" rows="3" class="mono" placeholder="e.g.&#10;sf probe&#10;tftp 0x80000000 uImage" required></textarea>
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Line Ending</span>
+            <select id="macro-eol">
+              <option value="CRLF" selected>CRLF (\r\n)</option>
+              <option value="LF">LF (\n)</option>
+              <option value="CR">CR (\r)</option>
+              <option value="NONE">None</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Multi-line Delay (ms)</span>
+            <input id="macro-delay" type="number" min="0" max="10000" step="50" value="150" />
+          </label>
+        </div>
+        <label class="checkbox-field">
+          <input id="macro-hex" type="checkbox" />
+          <span>Send as raw HEX bytes (e.g. AA 55 01 0D 0A)</span>
+        </label>
+        <div class="modal-foot">
+          <button id="btn-macro-delete" type="button" class="btn btn-danger hidden" style="margin-right:auto;">Delete</button>
+          <button type="button" class="btn btn-ghost" data-close="modal-macro">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Macro</button>
         </div>
       </form>
     </div>

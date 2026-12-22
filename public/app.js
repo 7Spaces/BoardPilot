@@ -569,49 +569,183 @@
         ? `build: ${proj.buildCmd || '(AI auto)'}\nflash: ${proj.flashCmd || '(AI auto)'}`
         : 'AI Auto-Discovery Mode: AI inspects your project files and runs board-specific build/flash commands via boardpilot_run_command.';
 
-    const customKey = 'bp_custom_macros_v1';
-    const loadCustomMap = () => {
-      try {
-        return JSON.parse(localStorage.getItem(customKey) || '{}') || {};
-      } catch {
-        return {};
-      }
-    };
-    const allCustom = loadCustomMap();
-    const projCustom = Array.isArray(allCustom[proj.id]) ? allCustom[proj.id] : [];
-    const builtIn = (proj.macros || []).map((m) => ({ ...m, custom: false }));
-    const customList = projCustom.map((m) => ({ ...m, custom: true }));
-    const macros = [...builtIn, ...customList];
+    migrateLegacyLocalMacros(proj);
+    renderMacros(proj);
+  }
 
+  function migrateLegacyLocalMacros(proj) {
+    if (!proj || !proj.id) return;
+    const customKey = 'bp_custom_macros_v1';
+    let map;
+    try {
+      map = JSON.parse(localStorage.getItem(customKey) || '{}') || {};
+    } catch {
+      return;
+    }
+    const legacy = Array.isArray(map[proj.id]) ? map[proj.id] : [];
+    if (legacy.length === 0) return;
+    const existing = proj.macros || [];
+    const merged = [...existing];
+    for (const item of legacy) {
+      if (!item || !item.cmd) continue;
+      if (!merged.some((m) => m.label === item.label && m.cmd === item.cmd)) {
+        merged.push({ label: item.label || item.cmd, cmd: item.cmd });
+      }
+    }
+    delete map[proj.id];
+    try {
+      localStorage.setItem(customKey, JSON.stringify(map));
+    } catch {
+      // ignore
+    }
+    if (merged.length !== existing.length) {
+      proj.macros = merged;
+      saveProjectMacros(merged).catch(() => {});
+    }
+  }
+
+  function decodeMacroEol(code, sessionId) {
+    if (code === undefined || code === null) {
+      const isRaw = sessionId && state.paneRawMode.has(sessionId) ? state.paneRawMode.get(sessionId) : true;
+      return isRaw ? '\r' : '\r\n';
+    }
+    if (code === 'LF' || code === '\n') return '\n';
+    if (code === 'CR' || code === '\r') return '\r';
+    if (code === 'NONE' || code === '') return '';
+    return '\r\n';
+  }
+
+  function encodeMacroEol(eol) {
+    if (eol === '\n' || eol === 'LF') return 'LF';
+    if (eol === '\r' || eol === 'CR') return 'CR';
+    if (eol === '' || eol === 'NONE') return 'NONE';
+    return 'CRLF';
+  }
+
+  async function saveProjectMacros(macros) {
+    const proj = getActiveProject();
+    if (!proj) throw new Error('No active project');
+    const updated = await api(`/api/projects/${proj.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ macros }),
+    });
+    const idx = state.projects.findIndex((p) => p.id === updated.id);
+    if (idx >= 0) state.projects[idx] = updated;
+    renderMacros(updated);
+    return updated;
+  }
+
+  async function runQuickMacro(m) {
+    if (!state.activeSessionId) return toast('Open a session first', true);
+    const sid = state.activeSessionId;
+    const eol = decodeMacroEol(m.lineEnding, sid);
+    const hex = Boolean(m.hex);
+    const delayMs = Math.max(0, Math.min(Number(m.delayMs ?? 150), 10000));
+    const lines = String(m.cmd || '')
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l, i, arr) => l.length > 0 || arr.length === 1);
+
+    if (lines.length <= 1) {
+      sendToSession(sid, lines[0] || '', { lineEnding: eol, hex });
+      return;
+    }
+
+    toast(`Running macro "${m.label}" (${lines.length} lines)…`);
+    for (let i = 0; i < lines.length; i++) {
+      sendToSession(sid, lines[i], { lineEnding: eol, hex });
+      if (i < lines.length - 1 && delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+
+  function openMacroModal(editIdx = -1, prefill = null) {
+    const proj = getActiveProject();
+    if (!proj) return toast('No active project', true);
+    const macros = proj.macros || [];
+    const existing = editIdx >= 0 ? macros[editIdx] : null;
+    const src = existing || prefill || {};
+
+    $('#macro-edit-idx').value = String(existing ? editIdx : -1);
+    $('#modal-macro-title').textContent = existing ? 'Edit Quick Macro' : 'Add Quick Macro';
+    $('#macro-label').value = src.label || '';
+    $('#macro-cmd').value = src.cmd || '';
+    $('#macro-eol').value = encodeMacroEol(src.lineEnding !== undefined ? src.lineEnding : '\r\n');
+    $('#macro-delay').value = String(src.delayMs !== undefined ? src.delayMs : 150);
+    $('#macro-hex').checked = Boolean(src.hex);
+    $('#btn-macro-delete').classList.toggle('hidden', !existing);
+
+    openModal('modal-macro');
+    setTimeout(() => {
+      if (src.cmd && !src.label) $('#macro-label')?.focus();
+      else $('#macro-cmd')?.focus();
+    }, 30);
+  }
+
+  function renderMacros(proj) {
     const macroList = $('#macro-list');
+    if (!macroList) return;
+    const macros = proj?.macros || [];
+    if (macros.length === 0) {
+      macroList.innerHTML = '<div class="muted" style="font-size:11px;">No quick macros yet. Click <strong>+ Macro</strong> or ★ in terminal.</div>';
+      return;
+    }
     macroList.innerHTML = macros
-      .map(
-        (m) => `
-          <span class="macro-item">
-            <button class="macro-btn" data-cmd="${escapeHtml(m.cmd)}" title="${escapeHtml(m.cmd)}">${escapeHtml(m.label)}</button>
-            ${m.custom ? `<button class="macro-del" data-macro-del="${escapeHtml(m.id)}" title="Delete custom macro">×</button>` : ''}
-          </span>`
-      )
+      .map((m, i) => {
+        const lineCount = String(m.cmd || '').split(/\r?\n/).filter((l) => l.trim()).length;
+        const tagHtml = m.hex
+          ? '<span class="macro-tag">HEX</span>'
+          : lineCount > 1
+            ? `<span class="macro-tag">${lineCount}L</span>`
+            : '';
+        const eolLabel = m.lineEnding !== undefined ? encodeMacroEol(m.lineEnding) : 'AUTO';
+        const tip = `${m.cmd}\n[${m.hex ? 'HEX' : eolLabel}${lineCount > 1 ? ` · ${m.delayMs ?? 150}ms/line` : ''}] (right-click to edit)`;
+        return `
+          <div class="macro-chip">
+            <button class="macro-btn" data-macro-idx="${i}" title="${escapeHtml(tip)}">
+              <span>${escapeHtml(m.label || m.cmd)}</span>${tagHtml}
+            </button>
+            <span class="macro-chip-actions">
+              <button class="macro-icon-btn" data-macro-edit="${i}" title="Edit macro">✎</button>
+              <button class="macro-icon-btn del" data-macro-del="${i}" title="Delete macro">&times;</button>
+            </span>
+          </div>
+        `;
+      })
       .join('');
-    macroList.querySelectorAll('.macro-btn').forEach((btn) => {
+
+    macroList.querySelectorAll('[data-macro-idx]').forEach((btn) => {
+      const idx = Number(btn.dataset.macroIdx);
       btn.addEventListener('click', () => {
-        if (!state.activeSessionId) return toast('Open a session first', true);
-        const isRaw = state.paneRawMode.has(state.activeSessionId)
-          ? state.paneRawMode.get(state.activeSessionId)
-          : true;
-        sendToSession(state.activeSessionId, btn.dataset.cmd, {
-          lineEnding: isRaw ? '\r' : '\r\n',
-        });
+        const m = (getActiveProject()?.macros || [])[idx];
+        if (m) runQuickMacro(m);
+      });
+      btn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        openMacroModal(idx);
       });
     });
-    macroList.querySelectorAll('[data-macro-del]').forEach((delBtn) => {
-      delBtn.addEventListener('click', (e) => {
+
+    macroList.querySelectorAll('[data-macro-edit]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const id = delBtn.dataset.macroDel;
-        const map = loadCustomMap();
-        map[proj.id] = (map[proj.id] || []).filter((m) => m.id !== id);
-        localStorage.setItem(customKey, JSON.stringify(map));
-        renderProjectMeta();
+        openMacroModal(Number(btn.dataset.macroEdit));
+      });
+    });
+
+    macroList.querySelectorAll('[data-macro-del]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.macroDel);
+        const cur = [...(getActiveProject()?.macros || [])];
+        const removed = cur.splice(idx, 1)[0];
+        try {
+          await saveProjectMacros(cur);
+          toast(`Deleted macro "${removed?.label || ''}"`);
+        } catch (err) {
+          toast(err.message, true);
+        }
       });
     });
   }
@@ -1431,6 +1565,7 @@
           </label>
           <button type="button" class="btn btn-xs btn-secondary" data-ctrlc="${escapeHtml(s.id)}" title="Send Ctrl+C">^C</button>
           <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Click terminal above to type directly (Enter to reconnect if disconnected)..." autocomplete="off" />
+          <button type="button" class="btn btn-xs btn-ghost" data-save-macro="${escapeHtml(s.id)}" title="Save current (or last sent) command as a Quick Macro">★</button>
           <button type="submit" class="btn btn-xs btn-primary">Send</button>
         </form>
       </section>
@@ -1644,6 +1779,14 @@
         state.cmdHistIdx.set(sessionId, hist.length);
       }
       input.value = '';
+    });
+
+    pane.querySelector(`[data-save-macro="${sessionId}"]`)?.addEventListener('click', () => {
+      const hist = state.cmdHistory.get(sessionId) || [];
+      const cmd = (input?.value || '').trim() || hist[hist.length - 1] || '';
+      const eol = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
+      const hex = Boolean(pane.querySelector(`[data-hex="${sessionId}"]`)?.checked);
+      openMacroModal(-1, { cmd, lineEnding: eol, hex });
     });
   }
 
@@ -2401,44 +2544,6 @@
       state.gridRowRatio = next;
       localStorage.setItem('bp_grid_row_ratio', String(next));
       renderWorkspace();
-    });
-
-    $('#btn-add-macro')?.addEventListener('click', () => {
-      const form = $('#macro-add-form');
-      if (!form) return;
-      form.classList.toggle('hidden');
-      if (!form.classList.contains('hidden')) {
-        $('#macro-new-label')?.focus();
-      }
-    });
-
-    $('#macro-cancel-btn')?.addEventListener('click', () => {
-      $('#macro-add-form')?.classList.add('hidden');
-    });
-
-    $('#macro-save-btn')?.addEventListener('click', () => {
-      const proj = getActiveProject();
-      if (!proj) return toast('No active project', true);
-      const labelEl = $('#macro-new-label');
-      const cmdEl = $('#macro-new-cmd');
-      const cmd = (cmdEl?.value || '').trim();
-      const label = (labelEl?.value || '').trim() || cmd;
-      if (!cmd) return toast('Enter a command', true);
-      const customKey = 'bp_custom_macros_v1';
-      let map = {};
-      try {
-        map = JSON.parse(localStorage.getItem(customKey) || '{}') || {};
-      } catch {
-        map = {};
-      }
-      if (!Array.isArray(map[proj.id])) map[proj.id] = [];
-      map[proj.id].push({ id: `cm-${Date.now()}`, label, cmd });
-      localStorage.setItem(customKey, JSON.stringify(map));
-      if (labelEl) labelEl.value = '';
-      if (cmdEl) cmdEl.value = '';
-      $('#macro-add-form')?.classList.add('hidden');
-      renderProjectMeta();
-      toast(`Added macro: ${label}`);
     });
 
     $$('.ctrl-mode-btn').forEach((btn) => {
@@ -3306,6 +3411,49 @@
   }
 
   function initV05Events() {
+    $('#btn-add-macro')?.addEventListener('click', () => openMacroModal(-1));
+
+    $('#form-macro')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const cmd = $('#macro-cmd').value.trim();
+      if (!cmd) return toast('Command cannot be empty', true);
+      const firstLine = cmd.split(/\r?\n/).find((l) => l.trim()) || cmd;
+      const label = $('#macro-label').value.trim() || firstLine.slice(0, 28);
+      const eol = decodeMacroEol($('#macro-eol').value);
+      const delayMs = Math.max(0, Math.min(Number($('#macro-delay').value || 150), 10000));
+      const hex = Boolean($('#macro-hex').checked);
+      const editIdx = Number($('#macro-edit-idx').value);
+
+      const entry = { label, cmd, lineEnding: eol, hex, delayMs };
+      const macros = [...(getActiveProject()?.macros || [])];
+      if (editIdx >= 0 && editIdx < macros.length) {
+        macros[editIdx] = entry;
+      } else {
+        macros.push(entry);
+      }
+      try {
+        await saveProjectMacros(macros);
+        closeModal('modal-macro');
+        toast(editIdx >= 0 ? `Updated macro "${label}"` : `Added macro "${label}"`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-macro-delete')?.addEventListener('click', async () => {
+      const editIdx = Number($('#macro-edit-idx').value);
+      const macros = [...(getActiveProject()?.macros || [])];
+      if (editIdx < 0 || editIdx >= macros.length) return;
+      const removed = macros.splice(editIdx, 1)[0];
+      try {
+        await saveProjectMacros(macros);
+        closeModal('modal-macro');
+        toast(`Deleted macro "${removed?.label || ''}"`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
     $('#btn-sec-mode-pill')?.addEventListener('click', () => {
       $('#inspector-drawer')?.classList.remove('collapsed');
       switchInspectorTab('security');
