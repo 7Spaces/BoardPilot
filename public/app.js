@@ -1681,6 +1681,9 @@
           </span>
         </div>
         <div class="global-alert-actions">
+          <label class="guard-always-label" title="勾选后，后续同类烧录/验证指令将自动允许，不再重复弹窗确认">
+            <input id="guard-always-allow" type="checkbox" /> 默认允许此类操作
+          </label>
           <input id="guard-reply-note" type="text" placeholder="Optional note..." />
           <button id="btn-guard-allow" class="btn btn-sm btn-danger">Allow &amp; Execute</button>
           <button id="btn-guard-reject" class="btn btn-sm btn-secondary">Reject</button>
@@ -1688,11 +1691,12 @@
       `;
       $('#btn-guard-allow').addEventListener('click', async () => {
         const note = $('#guard-reply-note').value;
+        const alwaysAllow = Boolean($('#guard-always-allow')?.checked);
         await api(`/api/guard/approvals/${g.id}/resolve`, {
           method: 'POST',
-          body: JSON.stringify({ approved: true, note }),
+          body: JSON.stringify({ approved: true, alwaysAllow, note }),
         });
-        toast('Command approved and executing');
+        toast(alwaysAllow ? '已允许并设为默认允许此类操作' : 'Command approved and executing');
       });
       $('#btn-guard-reject').addEventListener('click', async () => {
         const note = $('#guard-reply-note').value;

@@ -32,6 +32,7 @@ function defaultSettings() {
       mode: 'supervised', // 'read_only' | 'supervised' | 'autonomous'
       permissions: { ...DEFAULT_PERMISSIONS },
       protectedRegions: DEFAULT_PROTECTED_REGIONS.map((r) => ({ ...r })),
+      trustedRules: [],
       apiToken: '',
     },
   };

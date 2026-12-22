@@ -328,6 +328,17 @@ body.mode-plugin .itab[data-tab="mcp"] {
   font-size: 11px;
 }
 
+.guard-always-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #ffd5d5;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
 .global-alert-info {
   display: flex;
   flex-direction: column;

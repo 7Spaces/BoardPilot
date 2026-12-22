@@ -254,10 +254,15 @@ class CommandGuard {
     const effectiveCategory = inspection.dangerous ? 'destructiveCmd' : category;
 
     // Protected partition hits ALWAYS require approval (even in autonomous mode)
+    const ruleId = inspection.ruleId || `ask_${effectiveCategory}`;
+    const trustedRules = Array.isArray(sec.trustedRules) ? sec.trustedRules : [];
     let policy = perms[effectiveCategory] || (effectiveCategory === 'destructiveCmd' ? 'ask' : 'allow');
     if (inspection.protectedRegionHit) {
       policy = 'ask';
     } else if (mode === 'autonomous' && !inspection.dangerous && policy === 'ask') {
+      policy = 'allow';
+    }
+    if (policy === 'ask' && trustedRules.includes(ruleId)) {
       policy = 'allow';
     }
 
@@ -284,9 +289,10 @@ class CommandGuard {
       const decision = await this.requestApproval({
         sessionId,
         channel,
+        category: effectiveCategory,
         command: command || `${tool} (${effectiveCategory})`,
         reason,
-        ruleId: inspection.ruleId || `ask_${effectiveCategory}`,
+        ruleId,
       });
       this.recordAudit({
         tool,
@@ -325,12 +331,13 @@ class CommandGuard {
     return this.list().filter((a) => a.status === 'pending');
   }
 
-  requestApproval({ sessionId = null, channel = 'serial', command, reason, ruleId = 'guard', timeoutMs = 180000 }) {
+  requestApproval({ sessionId = null, channel = 'serial', category = 'destructiveCmd', command, reason, ruleId = 'guard', timeoutMs = 180000 }) {
     const id = `guard-${crypto.randomBytes(4).toString('hex')}`;
     const record = {
       id,
       sessionId,
       channel,
+      category,
       command: String(command || ''),
       reason: String(reason || 'Potentially destructive embedded command'),
       ruleId,
@@ -369,18 +376,29 @@ class CommandGuard {
     });
   }
 
-  resolveApproval(id, { approved = false, note = '' } = {}) {
+  resolveApproval(id, { approved = false, alwaysAllow = false, note = '' } = {}) {
     const record = this.approvals.get(id);
     if (!record) throw new Error(`Guard approval not found: ${id}`);
     if (record.status !== 'pending') return record;
 
     record.status = approved ? 'approved' : 'rejected';
+    record.alwaysAllow = Boolean(approved && alwaysAllow);
     record.note = String(note || '');
     record.resolvedAt = Date.now();
 
+    if (approved && alwaysAllow && this.settingsManager) {
+      const sec = this.settingsManager.get().security || {};
+      const nextRules = Array.from(new Set([...(sec.trustedRules || []), record.ruleId].filter(Boolean)));
+      const secPatch = { trustedRules: nextRules };
+      if (record.category && record.category !== 'destructiveCmd' && record.ruleId === `ask_${record.category}`) {
+        secPatch.permissions = { [record.category]: 'allow' };
+      }
+      this.settingsManager.update({ security: secPatch });
+    }
+
     if (record.sessionId && this.sessionManager) {
       try {
-        const tag = approved ? '[GUARD APPROVED]' : '[GUARD REJECTED]';
+        const tag = approved ? (alwaysAllow ? '[GUARD ALWAYS ALLOWED]' : '[GUARD APPROVED]') : '[GUARD REJECTED]';
         const suffix = record.note ? ` — "${record.note}"` : '';
         this.sessionManager.appendSystem(
           record.sessionId,
