@@ -182,6 +182,18 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'boardpilot_disconnect_session',
+    description: 'Temporarily disconnect a Serial or Telnet session to release the hardware port/socket while keeping the terminal tab and log history open (re-open anytime with boardpilot_reconnect_session).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Session ID to temporarily disconnect' },
+        reason: { type: 'string', description: 'Optional reason logged to the terminal' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  {
     name: 'boardpilot_reconnect_session',
     description: 'Reconnect a disconnected or errored Serial or Telnet session while preserving the same tab and log buffer.',
     inputSchema: {
@@ -703,12 +715,12 @@ const MCP_TOOLS = [
   },
   {
     name: 'boardpilot_disconnect',
-    description: 'Close, pause, resume, or reconnect a Serial/Telnet session.',
+    description: 'Temporarily disconnect (release port while keeping tab), close, pause, resume, or reconnect a Serial/Telnet session.',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'Target session ID' },
-        action: { type: 'string', enum: ['close', 'pause', 'resume', 'reconnect'], description: 'Action (default close)' },
+        action: { type: 'string', enum: ['disconnect', 'close', 'pause', 'resume', 'reconnect'], description: 'Action (default close; use disconnect to release port while keeping terminal tab open)' },
       },
       required: ['sessionId'],
     },
@@ -908,6 +920,9 @@ class McpDispatcher {
           result = { ok: true, resumedSessions: ids };
           break;
         }
+        case 'boardpilot_disconnect_session':
+          result = this.sessionManager.disconnect(args.sessionId, { reason: args.reason });
+          break;
         case 'boardpilot_reconnect_session':
           result = this.sessionManager.reconnect(args.sessionId);
           break;
@@ -1472,6 +1487,7 @@ class McpDispatcher {
         }
         case 'boardpilot_disconnect': {
           const act = args.action || 'close';
+          if (act === 'disconnect') return this.callTool('boardpilot_disconnect_session', { sessionId: args.sessionId });
           if (act === 'pause') return this.callTool('boardpilot_pause_serial', { sessionId: args.sessionId });
           if (act === 'resume') return this.callTool('boardpilot_resume_serial', { sessionId: args.sessionId });
           if (act === 'reconnect') return this.callTool('boardpilot_reconnect_session', { sessionId: args.sessionId });

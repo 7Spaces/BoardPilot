@@ -831,7 +831,7 @@ class SessionManager {
         (text) => this._pushEntry(session, 'device', text),
         'serial',
         () => {
-          if (session.status !== 'closed') {
+          if (session.status !== 'closed' && session.status !== 'disconnected' && !session.pausedForFlash) {
             session.handle = null;
             session.status = 'disconnected';
             this._pushEntry(session, 'system', '[SYS] Serial disconnected. Press Enter to reconnect...\r\n');
@@ -935,7 +935,7 @@ class SessionManager {
         (text) => this._pushEntry(session, 'device', text),
         'telnet',
         () => {
-          if (session.status !== 'closed') {
+          if (session.status !== 'closed' && session.status !== 'disconnected') {
             session.handle = null;
             session.status = 'disconnected';
             this._pushEntry(session, 'system', '[SYS] Telnet disconnected. Press Enter to reconnect...\r\n');
@@ -1299,6 +1299,27 @@ class SessionManager {
     return { ok: true, sessionId: id };
   }
 
+  disconnect(id, { reason = '' } = {}) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    if (s.status === 'disconnected' && !s.handle) {
+      return this._publicView(s);
+    }
+    s.pausedForFlash = false;
+    s.status = 'disconnected';
+    s.lastError = null;
+    this._destroyHandle(s);
+    const endpoint = s.type.includes('serial') ? s.config.port : `${s.config.host}:${s.config.port}`;
+    const note = reason ? ` (${reason})` : '';
+    this._pushEntry(
+      s,
+      'system',
+      `[SYS] Disconnected ${endpoint} — port released${note}. Click Connect or press Enter to reconnect...\r\n`
+    );
+    this._emitSessionUpdate(s);
+    return this._publicView(s);
+  }
+
   reconnect(id) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
@@ -1327,6 +1348,11 @@ class SessionManager {
       throw new Error(`Invalid baud rate: ${baudRate}`);
     }
     s.config.baudRate = Math.round(nextBaud);
+    if (s.status === 'disconnected' || s.status === 'paused') {
+      this._pushEntry(s, 'system', `[SYS] Baud rate set to ${s.config.baudRate} (will apply on Connect)\r\n`);
+      this._emitSessionUpdate(s);
+      return this._publicView(s);
+    }
     this._destroyHandle(s);
     s.pausedForFlash = false;
     s.status = 'connecting';
@@ -1377,19 +1403,20 @@ class SessionManager {
   }
 
   _destroyHandle(s) {
-    if (!s.handle) return;
+    const handle = s.handle;
+    s.handle = null;
+    if (!handle) return;
     try {
       if (s.type === 'virtual-serial' || s.type === 'virtual-telnet') {
-        s.handle.close();
+        handle.close();
       } else if (s.type === 'serial') {
-        s.handle.kill('SIGTERM');
+        handle.kill('SIGTERM');
       } else if (s.type === 'telnet') {
-        s.handle.destroy();
+        handle.destroy();
       }
     } catch {
       // ignore
     }
-    s.handle = null;
   }
 
   pauseSerialForFlash() {

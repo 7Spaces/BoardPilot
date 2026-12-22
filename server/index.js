@@ -192,6 +192,7 @@ function createBoardPilotServer(options = {}) {
   app.get('/api/sessions', wrap(() => ({ sessions: sessionManager.list() })));
   app.post('/api/sessions/serial', wrap((req) => sessionManager.openSerial(req.body || {})));
   app.post('/api/sessions/telnet', wrap((req) => sessionManager.openTelnet(req.body || {})));
+  app.post('/api/sessions/:id/disconnect', wrap((req) => sessionManager.disconnect(req.params.id, req.body || {})));
   app.post('/api/sessions/:id/reconnect', wrap((req) => sessionManager.reconnect(req.params.id)));
   app.post('/api/sessions/:id/baudrate', wrap((req) => sessionManager.setBaudRate(req.params.id, req.body?.baudRate)));
   app.post('/api/sessions/:id/send', wrap((req) => {
@@ -460,6 +461,8 @@ function createBoardPilotServer(options = {}) {
             raw: Boolean(msg.raw),
             control: msg.control,
           });
+        } else if (msg.type === 'disconnect' && msg.sessionId) {
+          sessionManager.disconnect(msg.sessionId);
         } else if (msg.type === 'reconnect' && msg.sessionId) {
           sessionManager.reconnect(msg.sessionId);
         }

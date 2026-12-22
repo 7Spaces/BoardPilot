@@ -502,6 +502,35 @@ body.mode-plugin .itab[data-tab="mcp"] {
   text-overflow: ellipsis;
 }
 
+.s-action {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  line-height: 1;
+}
+
+.s-action:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.s-action.is-connect {
+  color: var(--warn-color);
+}
+
+.s-action.is-connect:hover {
+  color: var(--accent);
+  background: rgba(46, 168, 160, 0.16);
+}
+
+.session-item.is-down .s-name {
+  color: var(--text-muted);
+}
+
 .s-close {
   background: transparent;
   border: none;
@@ -742,6 +771,39 @@ body.mode-plugin .itab[data-tab="mcp"] {
   background: var(--bg-term);
   color: var(--text);
   border-color: var(--border);
+}
+
+.term-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  border-radius: 3px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-dim);
+  opacity: 0.55;
+}
+
+.term-tab:hover .term-tab-close {
+  opacity: 1;
+}
+
+.term-tab-close:hover {
+  color: var(--err-color);
+  background: var(--err-soft);
+}
+
+.pane-close-btn {
+  font-size: 14px !important;
+  padding: 1px 6px !important;
+}
+
+.pane-close-btn:hover {
+  color: var(--err-color) !important;
+  background: var(--err-soft) !important;
 }
 
 .term-tab-add {

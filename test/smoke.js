@@ -627,6 +627,21 @@ async function main() {
     });
     console.log('[PASS] Quick Macros add/edit/delete persistence OK');
 
+    // Test temporary Disconnect (release port while keeping tab & logs) -> Reconnect
+    const discRes = await req('/api/sessions/demo-uart0/disconnect', { method: 'POST', body: JSON.stringify({ reason: 'flash tool' }) });
+    assert.strictEqual(discRes.status, 'disconnected');
+    const baudWhileDown = await req('/api/sessions/demo-uart0/baudrate', { method: 'POST', body: JSON.stringify({ baudRate: 921600 }) });
+    assert.strictEqual(baudWhileDown.status, 'disconnected', 'Changing baud while disconnected should keep port released');
+    assert.strictEqual(baudWhileDown.config.baudRate, 921600);
+    const logsWhileDown = await req('/api/sessions/demo-uart0/read?maxEntries=50');
+    assert.ok(logsWhileDown.entries.length > 0, 'Logs must be preserved while disconnected');
+    const reconnRes = await mcpCall('boardpilot_disconnect', { sessionId: 'demo-uart0', action: 'reconnect' });
+    assert.strictEqual(reconnRes.status, 'connected');
+    const mcpDisc = await mcpCall('boardpilot_disconnect', { sessionId: 'demo-uart0', action: 'disconnect' });
+    assert.strictEqual(mcpDisc.status, 'disconnected');
+    await mcpCall('boardpilot_disconnect', { sessionId: 'demo-uart0', action: 'reconnect' });
+    console.log('[PASS] Temporary Disconnect (port release + keep logs) & Reconnect OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

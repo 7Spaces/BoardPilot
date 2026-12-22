@@ -895,18 +895,28 @@
       list.innerHTML = sessions
         .map((s) => {
           const isActive = s.id === state.activeSessionId;
+          const isDown = s.status === 'disconnected' || s.status === 'paused' || s.status === 'error';
           const endpoint =
             s.type.includes('serial')
               ? `${s.config.port} · ${s.config.baudRate}`
               : `${s.config.host}:${s.config.port}`;
+          const statusSuffix =
+            s.status === 'disconnected'
+              ? ' · Disconnected'
+              : s.status === 'paused'
+                ? ' · Paused'
+                : s.status === 'error'
+                  ? ' · Error'
+                  : ` · RX ${formatBytes(s.rxBytes)}`;
           return `
-            <div class="session-item ${isActive ? 'active' : ''}" data-sid="${escapeHtml(s.id)}">
+            <div class="session-item ${isActive ? 'active' : ''} ${isDown ? 'is-down' : ''}" data-sid="${escapeHtml(s.id)}">
               <span class="s-dot ${escapeHtml(s.status)}"></span>
               <div class="s-meta">
                 <div class="s-name">${escapeHtml(s.name)}</div>
-                <div class="s-sub">${escapeHtml(endpoint)} · RX ${formatBytes(s.rxBytes)}</div>
+                <div class="s-sub">${escapeHtml(endpoint)}${escapeHtml(statusSuffix)}</div>
               </div>
-              <button class="s-close" data-close-sid="${escapeHtml(s.id)}" title="Close session">&times;</button>
+              <button class="s-action ${isDown ? 'is-connect' : ''}" data-toggle-sid="${escapeHtml(s.id)}" title="${isDown ? 'Reconnect port' : 'Disconnect (release port & keep tab)'}">${isDown ? '▶' : '⏸'}</button>
+              <button class="s-close" data-close-sid="${escapeHtml(s.id)}" title="Close session tab">&times;</button>
             </div>
           `;
         })
@@ -914,17 +924,24 @@
 
       list.querySelectorAll('.session-item').forEach((el) => {
         el.addEventListener('click', (e) => {
-          if (e.target.dataset.closeSid) return;
+          if (e.target.dataset.closeSid || e.target.dataset.toggleSid) return;
           state.activeSessionId = el.dataset.sid;
           renderSessions();
           renderWorkspace();
         });
       });
 
+      list.querySelectorAll('[data-toggle-sid]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleSessionConnection(btn.dataset.toggleSid);
+        });
+      });
+
       list.querySelectorAll('.s-close').forEach((btn) => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
-          await api(`/api/sessions/${btn.dataset.closeSid}`, { method: 'DELETE' });
+          await closeSessionTab(btn.dataset.closeSid);
         });
       });
     }
@@ -940,6 +957,7 @@
         <button class="term-tab ${s.id === state.activeSessionId ? 'active' : ''}" data-sid="${escapeHtml(s.id)}">
           <span class="s-dot ${escapeHtml(s.status)}"></span>
           <span>${escapeHtml(s.name)}</span>
+          <span class="term-tab-close" data-tab-close="${escapeHtml(s.id)}" title="Close session tab">&times;</span>
         </button>
       `
         )
@@ -947,10 +965,17 @@
       `<button id="tabbar-add-serial" class="term-tab-add" title="再开一个串口 (+ Serial)">+</button>` +
       `<button id="tabbar-add-telnet" class="term-tab-add term-tab-add-sub" title="打开 Telnet (+ Telnet)">+ Telnet</button>`;
     tabbar.querySelectorAll('.term-tab').forEach((tab) => {
-      tab.addEventListener('click', () => {
+      tab.addEventListener('click', (e) => {
+        if (e.target.dataset.tabClose) return;
         state.activeSessionId = tab.dataset.sid;
         renderSessions();
         renderWorkspace();
+      });
+    });
+    tabbar.querySelectorAll('[data-tab-close]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await closeSessionTab(btn.dataset.tabClose);
       });
     });
     tabbar.querySelector('#tabbar-add-serial')?.addEventListener('click', openSerialModal);
@@ -1166,8 +1191,8 @@
       const pane = document.querySelector(`[data-pane-id="${sessionId}"]`);
       const eol = pane?.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
 
-      // Press Enter to Reconnect when disconnected or errored!
-      if (s && (s.status === 'disconnected' || s.status === 'error')) {
+      // Press Enter to Reconnect when disconnected, paused, or errored!
+      if (s && (s.status === 'disconnected' || s.status === 'paused' || s.status === 'error')) {
         if (data === '\r' || data === '\n') {
           reconnectSession(sessionId);
         }
@@ -1530,7 +1555,7 @@
     const showTs = isShowTs(s.id);
     const isRaw = state.paneRawMode.has(s.id) ? state.paneRawMode.get(s.id) : true;
     const filterVal = state.paneFilters.get(s.id) || '';
-    const isDown = s.status === 'disconnected' || s.status === 'error';
+    const isDown = s.status === 'disconnected' || s.status === 'paused' || s.status === 'error';
 
     return `
       <section class="term-pane ${s.id === state.activeSessionId ? 'focused' : ''}" data-pane-id="${escapeHtml(s.id)}">
@@ -1543,13 +1568,14 @@
             ${isSerial ? buildBaudSelectHtml(s) : ''}
           </div>
           <div class="term-tools">
-            <button class="btn btn-xs btn-warn ${isDown ? '' : 'hidden'}" data-reconnect="${escapeHtml(s.id)}" title="Reconnect (or press Enter in terminal)">Reconnect</button>
+            <button class="btn btn-xs ${isDown ? 'btn-warn' : 'btn-secondary'}" data-toggle-conn="${escapeHtml(s.id)}" title="${isDown ? 'Reconnect port (or press Enter in terminal)' : 'Temporarily disconnect & release port (keeps tab & logs)'}">${isDown ? 'Connect' : 'Disconnect'}</button>
             <input class="term-search" data-filter="${escapeHtml(s.id)}" type="text" placeholder="Filter..." value="${escapeHtml(filterVal)}" />
             <button class="btn btn-xs btn-ghost" data-quote="${escapeHtml(s.id)}" title="Quote selected text (or recent logs) to AI Chat">Quote</button>
             <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="Raw mode: send every keystroke immediately (U-Boot/vi/menuconfig)">Raw</button>
             <button class="btn btn-xs ${showTs ? 'btn-secondary' : 'btn-ghost'}" data-ts="${escapeHtml(s.id)}" title="Toggle millisecond timestamps (HH:mm:ss.SSS)">Time</button>
             <button class="btn btn-xs btn-ghost" data-export="${escapeHtml(s.id)}" title="Export log">Export</button>
             <button class="btn btn-xs btn-ghost" data-clear="${escapeHtml(s.id)}" title="Clear log">Clear</button>
+            <button class="btn btn-xs btn-ghost pane-close-btn" data-close-pane="${escapeHtml(s.id)}" title="Close session tab">&times;</button>
           </div>
         </div>
         <div class="xterm-host" data-xterm="${escapeHtml(s.id)}"></div>
@@ -1584,10 +1610,14 @@
     if (!s) return;
     const dot = document.querySelector(`[data-dot="${sessionId}"]`);
     if (dot) dot.className = `s-dot ${s.status}`;
-    const recBtn = document.querySelector(`[data-reconnect="${sessionId}"]`);
-    if (recBtn) {
-      const isDown = s.status === 'disconnected' || s.status === 'error';
-      recBtn.classList.toggle('hidden', !isDown);
+    const toggleBtn = document.querySelector(`[data-toggle-conn="${sessionId}"]`);
+    if (toggleBtn) {
+      const isDown = s.status === 'disconnected' || s.status === 'paused' || s.status === 'error';
+      toggleBtn.textContent = isDown ? 'Connect' : 'Disconnect';
+      toggleBtn.className = `btn btn-xs ${isDown ? 'btn-warn' : 'btn-secondary'}`;
+      toggleBtn.title = isDown
+        ? 'Reconnect port (or press Enter in terminal)'
+        : 'Temporarily disconnect & release port (keeps tab & logs)';
     }
     const baudSel = document.querySelector(`[data-pane-baud="${sessionId}"]`);
     if (baudSel && s.config?.baudRate) {
@@ -1623,10 +1653,35 @@
     inst.term.write(formatEntryForXterm(entry, showTs, inst));
   }
 
+  async function disconnectSession(sessionId) {
+    try {
+      await api(`/api/sessions/${sessionId}/disconnect`, { method: 'POST' });
+      toast('Port released (disconnected) — press Enter or Connect to resume');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
   async function reconnectSession(sessionId) {
     try {
       await api(`/api/sessions/${sessionId}/reconnect`, { method: 'POST' });
       toast('Reconnecting...');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function toggleSessionConnection(sessionId) {
+    const s = state.sessions.get(sessionId);
+    if (!s) return;
+    const isDown = s.status === 'disconnected' || s.status === 'paused' || s.status === 'error';
+    if (isDown) reconnectSession(sessionId);
+    else disconnectSession(sessionId);
+  }
+
+  async function closeSessionTab(sessionId) {
+    try {
+      await api(`/api/sessions/${sessionId}`, { method: 'DELETE' });
     } catch (err) {
       toast(err.message, true);
     }
@@ -1644,8 +1699,12 @@
       }
     });
 
-    pane.querySelector(`[data-reconnect="${sessionId}"]`)?.addEventListener('click', () => {
-      reconnectSession(sessionId);
+    pane.querySelector(`[data-toggle-conn="${sessionId}"]`)?.addEventListener('click', () => {
+      toggleSessionConnection(sessionId);
+    });
+
+    pane.querySelector(`[data-close-pane="${sessionId}"]`)?.addEventListener('click', () => {
+      closeSessionTab(sessionId);
     });
 
     pane.querySelector(`[data-pane-baud="${sessionId}"]`)?.addEventListener('change', async (e) => {
@@ -1764,7 +1823,7 @@
     form?.addEventListener('submit', (e) => {
       e.preventDefault();
       const s = state.sessions.get(sessionId);
-      if (s && (s.status === 'disconnected' || s.status === 'error')) {
+      if (s && (s.status === 'disconnected' || s.status === 'paused' || s.status === 'error')) {
         reconnectSession(sessionId);
         return;
       }
