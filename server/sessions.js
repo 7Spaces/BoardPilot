@@ -81,9 +81,10 @@ function processTelnetBytes(buf, socket) {
  * so editing source code + running Build + Flash actually fixes the simulated bug!
  */
 class VirtualBoardRuntime {
-  constructor(projectManager, emitData, mode = 'serial', onDisconnect = null) {
+  constructor(projectManager, emitData, mode = 'serial', onDisconnect = null, onRawData = null) {
     this.projectManager = projectManager;
     this.emitData = emitData;
+    this.onRawData = onRawData;
     this.mode = mode;
     this.onDisconnect = onDisconnect;
     this.lineBuf = '';
@@ -92,6 +93,17 @@ class VirtualBoardRuntime {
     this.ledState = false;
     this.timers = [];
     this.closed = false;
+    this._xfer = null; // active virtual XMODEM/YMODEM/ZMODEM responder
+  }
+
+  _sendRaw(buf) {
+    if (this.closed) return;
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    if (typeof this.onRawData === 'function') {
+      this.onRawData(b);
+    } else {
+      this.emitData(b.toString('utf8'));
+    }
   }
 
   _getFirmwareState() {
@@ -337,6 +349,41 @@ class VirtualBoardRuntime {
       return;
     }
 
+    if (low === 'hexframe') {
+      this._sendRaw(Buffer.from([0xaa, 0x55, 0x01, 0x04, 0x12, 0x34, 0x56, 0x78, 0x0d, 0x0a]));
+      return;
+    }
+
+    if (low.startsWith('loadx') || low.startsWith('loady')) {
+      const isY = low.startsWith('loady');
+      this._send(`## Ready for binary (${isY ? 'ymodem' : 'xmodem'}) download...\r\n`);
+      this._xfer = {
+        mode: isY ? 'ymodem' : 'xmodem',
+        buf: Buffer.alloc(0),
+        gotHeader: !isY,
+        bytesReceived: 0,
+        filename: 'firmware.bin',
+        blocks: 0,
+        done: false,
+      };
+      this._later(30, () => {
+        if (this._xfer && !this._xfer.done) this._sendRaw(Buffer.from([0x43])); // 'C'
+      });
+      return;
+    }
+
+    if (low === 'rz' || low.startsWith('rz ')) {
+      this._send('rz waiting to receive.\r\n');
+      this._xfer = { mode: 'zmodem', buf: Buffer.alloc(0), bytesReceived: 0, done: false };
+      // Send standard ZRINIT hex header: **\x18B0100000023be50\r\n
+      this._later(30, () => {
+        if (this._xfer && !this._xfer.done) {
+          this._sendRaw(Buffer.from('**\x18B0100000023be50\r\n\x11', 'latin1'));
+        }
+      });
+      return;
+    }
+
     if (low === 'disconnect') {
       this._send('[INFO] Simulating cable/link disconnect...\r\n');
       this.close();
@@ -354,8 +401,123 @@ class VirtualBoardRuntime {
     this._prompt();
   }
 
+  writeRaw(buf) {
+    if (this.closed) return;
+    const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    if (!this._xfer || this._xfer.done) {
+      if (this._zmodemDrainOO && b.toString('ascii') === 'OO') {
+        this._zmodemDrainOO = false;
+        return;
+      }
+      this._zmodemDrainOO = false;
+      this.write(b.toString('utf8'));
+      return;
+    }
+
+    const x = this._xfer;
+    if (x.mode === 'xmodem' || x.mode === 'ymodem') {
+      x.buf = Buffer.concat([x.buf, b]);
+      while (x.buf.length > 0 && !x.done) {
+        const first = x.buf[0];
+        if (first === 0x18) {
+          // CAN abort
+          x.done = true;
+          this._xfer = null;
+          this._send('\r\n[INFO] Transfer cancelled.\r\n');
+          this._prompt();
+          return;
+        }
+        if (first === 0x04) {
+          // EOT
+          x.buf = x.buf.subarray(1);
+          this._sendRaw(Buffer.from([0x06])); // ACK
+          if (x.mode === 'ymodem') {
+            this._later(15, () => this._sendRaw(Buffer.from([0x43]))); // 'C' for closing empty block 0
+            x.expectClosingZero = true;
+          } else {
+            x.done = true;
+            const total = x.bytesReceived;
+            this._xfer = null;
+            this._later(20, () => {
+              this._send(`\r\n## Total Size = ${total} Bytes (XMODEM OK)\r\n`);
+              this._prompt();
+            });
+          }
+          return;
+        }
+        if (first === 0x01 || first === 0x02) {
+          const dataLen = first === 0x02 ? 1024 : 128;
+          const pktLen = 3 + dataLen + 2; // SOH/STX + seq + ~seq + data + CRC16
+          if (x.buf.length < pktLen) return; // wait for rest of packet
+          const pkt = x.buf.subarray(0, pktLen);
+          x.buf = x.buf.subarray(pktLen);
+          const seq = pkt[1];
+          const payload = pkt.subarray(3, 3 + dataLen);
+
+          if (x.mode === 'ymodem' && seq === 0 && !x.gotHeader) {
+            x.gotHeader = true;
+            const nul = payload.indexOf(0);
+            if (nul > 0) x.filename = payload.subarray(0, nul).toString('utf8');
+            this._sendRaw(Buffer.from([0x06, 0x43])); // ACK + 'C'
+          } else if (x.mode === 'ymodem' && seq === 0 && x.expectClosingZero) {
+            this._sendRaw(Buffer.from([0x06])); // ACK closing batch
+            x.done = true;
+            const fname = x.filename;
+            const total = x.bytesReceived;
+            this._xfer = null;
+            this._later(20, () => {
+              this._send(`\r\n## YMODEM Received "${fname}" (${total} Bytes)\r\n`);
+              this._prompt();
+            });
+            return;
+          } else {
+            x.blocks += 1;
+            x.bytesReceived += dataLen;
+            this._sendRaw(Buffer.from([0x06])); // ACK
+          }
+          continue;
+        }
+        // Discard unknown preamble byte
+        x.buf = x.buf.subarray(1);
+      }
+      return;
+    }
+
+    if (x.mode === 'zmodem') {
+      x.buf = Buffer.concat([x.buf, b]);
+      const str = x.buf.toString('latin1');
+      if (str.includes('**\x18B08')) {
+        // ZFIN received -> reply ZFIN and finish
+        x.done = true;
+        const total = x.bytesReceived;
+        this._xfer = null;
+        this._zmodemDrainOO = true;
+        this._sendRaw(Buffer.from('**\x18B0800000000022d\r\n', 'latin1'));
+        this._later(30, () => {
+          this.lineBuf = '';
+          this._send(`\r\n[ZMODEM] Received ${total} bytes OK\r\n`);
+          this._prompt();
+        });
+      } else if (str.includes('**\x18B0b')) {
+        // ZEOF -> reply ZRINIT
+        x.buf = Buffer.alloc(0);
+        this._sendRaw(Buffer.from('**\x18B0100000023be50\r\n\x11', 'latin1'));
+      } else if (str.includes('**\x18B04') || str.includes('*\x18A\x04')) {
+        // ZFILE -> reply ZRPOS (offset 0)
+        x.buf = Buffer.alloc(0);
+        this._sendRaw(Buffer.from('**\x18B0900000000a87c\r\n\x11', 'latin1'));
+      } else if (str.includes('**\x18B0a') || str.includes('*\x18A\x0a')) {
+        // ZDATA -> count data bytes and reply ZACK if ZCRCW/ZCRCE
+        x.bytesReceived += Math.max(0, b.length - 16);
+      } else {
+        x.bytesReceived += b.length;
+      }
+    }
+  }
+
   close() {
     this.closed = true;
+    this._xfer = null;
     for (const t of this.timers) clearTimeout(t);
     this.timers = [];
   }
@@ -718,6 +880,18 @@ class SessionManager {
       lastError: s.lastError,
       pausedForFlash: s.pausedForFlash,
       controlLock: this._getActiveLock(s),
+      transferActive: Boolean(s._rawTransferHook),
+      periodic: s._periodic
+        ? {
+            active: true,
+            data: s._periodic.data,
+            intervalMs: s._periodic.intervalMs,
+            lineEnding: s._periodic.lineEnding,
+            hex: s._periodic.hex,
+            sentCount: s._periodic.sentCount,
+            maxCount: s._periodic.maxCount,
+          }
+        : { active: false },
     };
   }
 
@@ -726,11 +900,25 @@ class SessionManager {
     return s ? s.seq : 0;
   }
 
-  _pushEntry(s, source, text) {
-    if (!text) return null;
+  _handleIncomingRaw(session, rawBuf) {
+    const buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
+    if (!buf.length) return;
+    if (typeof session._rawTransferHook === 'function') {
+      session.rxBytes += buf.length;
+      session.lastActivityAt = Date.now();
+      session._rawTransferHook(buf);
+      return;
+    }
+    const text = session.decoder ? session.decoder.write(buf) : buf.toString('utf8');
+    this._pushEntry(session, 'device', text, buf);
+  }
+
+  _pushEntry(s, source, text, rawBuf = null) {
+    const hasRaw = Buffer.isBuffer(rawBuf) && rawBuf.length > 0;
+    if (!text && !hasRaw) return null;
     s.seq += 1;
     const ts = Date.now();
-    const strText = String(text);
+    const strText = String(text || '');
     const cleanLen = Buffer.byteLength(stripAnsi(strText), 'utf8');
     const entry = {
       seq: s.seq,
@@ -739,6 +927,12 @@ class SessionManager {
       source, // 'device' | 'user' | 'ai' | 'system'
       text: strText,
     };
+    if (source !== 'system') {
+      const b = hasRaw ? rawBuf : Buffer.from(strText, 'utf8');
+      if (b.length > 0 && b.length <= 16384) {
+        entry.hex = b.toString('hex');
+      }
+    }
     Object.defineProperty(entry, '_bytes', { value: cleanLen, enumerable: false });
     const maxBuf = this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER;
     if (!(s.buffer instanceof RingBuffer)) {
@@ -752,9 +946,9 @@ class SessionManager {
     }
     s.buffer.push(entry);
     if (source === 'device') {
-      s.rxBytes += Buffer.byteLength(entry.text, 'utf8');
+      s.rxBytes += hasRaw ? rawBuf.length : Buffer.byteLength(entry.text, 'utf8');
     } else if (source === 'user' || source === 'ai') {
-      s.txBytes += Buffer.byteLength(entry.text, 'utf8');
+      s.txBytes += hasRaw ? rawBuf.length : Buffer.byteLength(entry.text, 'utf8');
     }
     s.lastActivityAt = ts;
 
@@ -828,7 +1022,7 @@ class SessionManager {
     if (session.type === 'virtual-serial') {
       const runtime = new VirtualBoardRuntime(
         this.projectManager,
-        (text) => this._pushEntry(session, 'device', text),
+        (text) => this._pushEntry(session, 'device', text, Buffer.from(String(text), 'utf8')),
         'serial',
         () => {
           if (session.status !== 'closed' && session.status !== 'disconnected' && !session.pausedForFlash) {
@@ -837,7 +1031,8 @@ class SessionManager {
             this._pushEntry(session, 'system', '[SYS] Serial disconnected. Press Enter to reconnect...\r\n');
             this._emitSessionUpdate(session);
           }
-        }
+        },
+        (rawBuf) => this._handleIncomingRaw(session, rawBuf)
       );
       session.handle = runtime;
       session.status = 'connected';
@@ -862,8 +1057,7 @@ class SessionManager {
     this._emitSessionUpdate(session);
 
     proc.stdout.on('data', (chunk) => {
-      const text = session.decoder.write(chunk);
-      if (text) this._pushEntry(session, 'device', text);
+      this._handleIncomingRaw(session, chunk);
     });
 
     proc.stderr.on('data', (chunk) => {
@@ -932,7 +1126,7 @@ class SessionManager {
     if (session.type === 'virtual-telnet') {
       const runtime = new VirtualBoardRuntime(
         this.projectManager,
-        (text) => this._pushEntry(session, 'device', text),
+        (text) => this._pushEntry(session, 'device', text, Buffer.from(String(text), 'utf8')),
         'telnet',
         () => {
           if (session.status !== 'closed' && session.status !== 'disconnected') {
@@ -941,7 +1135,8 @@ class SessionManager {
             this._pushEntry(session, 'system', '[SYS] Telnet disconnected. Press Enter to reconnect...\r\n');
             this._emitSessionUpdate(session);
           }
-        }
+        },
+        (rawBuf) => this._handleIncomingRaw(session, rawBuf)
       );
       session.handle = runtime;
       session.status = 'connected';
@@ -978,8 +1173,7 @@ class SessionManager {
     socket.on('data', (chunk) => {
       const cleaned = processTelnetBytes(chunk, socket);
       if (cleaned.length > 0) {
-        const text = session.decoder.write(cleaned);
-        if (text) this._pushEntry(session, 'device', text);
+        this._handleIncomingRaw(session, cleaned);
       }
     });
 
@@ -1057,14 +1251,14 @@ class SessionManager {
 
     const isRawTty = Boolean(options.raw);
     if (s.type === 'virtual-serial' || s.type === 'virtual-telnet') {
-      if (!isRawTty) this._pushEntry(s, source, displayStr);
+      if (!isRawTty) this._pushEntry(s, source, displayStr, payloadBuf);
       s.handle.write(payloadBuf.toString('utf8'));
     } else if (s.type === 'serial') {
       s.handle.stdin.write(payloadBuf);
-      if (!isRawTty) this._pushEntry(s, source, displayStr);
+      if (!isRawTty) this._pushEntry(s, source, displayStr, payloadBuf);
     } else if (s.type === 'telnet') {
       s.handle.write(payloadBuf);
-      if (!isRawTty) this._pushEntry(s, source, displayStr);
+      if (!isRawTty) this._pushEntry(s, source, displayStr, payloadBuf);
     }
 
     return { ok: true, sessionId: id, bytes: payloadBuf.length, source };
@@ -1288,9 +1482,121 @@ class SessionManager {
     return { ok: true, sessionId: id };
   }
 
+  attachRawTransfer(id, onRxBuf) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    if (s.status !== 'connected' || !s.handle) {
+      throw new Error(`Session ${id} is not connected (status: ${s.status})`);
+    }
+    if (s._rawTransferHook) {
+      throw new Error(`Session ${id} already has an active file transfer`);
+    }
+    this.stopPeriodicSend(id, { silent: true });
+    s._rawTransferHook = onRxBuf;
+    this._emitSessionUpdate(s);
+  }
+
+  detachRawTransfer(id) {
+    const s = this.sessions.get(id);
+    if (!s) return;
+    if (s._rawTransferHook) {
+      s._rawTransferHook = null;
+      this._emitSessionUpdate(s);
+    }
+  }
+
+  writeRawBytes(id, buf) {
+    const s = this.sessions.get(id);
+    if (!s || s.status !== 'connected' || !s.handle) {
+      throw new Error(`Session ${id} is not connected`);
+    }
+    const payload = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+    if (s.type === 'virtual-serial' || s.type === 'virtual-telnet') {
+      if (typeof s.handle.writeRaw === 'function') s.handle.writeRaw(payload);
+      else s.handle.write(payload.toString('latin1'));
+    } else if (s.type === 'serial') {
+      s.handle.stdin.write(payload);
+    } else if (s.type === 'telnet') {
+      s.handle.write(payload);
+    }
+    s.txBytes += payload.length;
+    s.lastActivityAt = Date.now();
+  }
+
+  startPeriodicSend(id, { data = '', intervalMs = 1000, lineEnding = '\r\n', hex = false, maxCount = 0 } = {}) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session not found: ${id}`);
+    if (s.status !== 'connected' || !s.handle) {
+      throw new Error(`Session ${id} is not connected`);
+    }
+    const ms = Math.max(50, Math.min(Number(intervalMs || 1000), 3600000));
+    const max = Math.max(0, Math.round(Number(maxCount || 0)));
+    this.stopPeriodicSend(id, { silent: true });
+
+    const stateObj = {
+      data: String(data),
+      intervalMs: ms,
+      lineEnding: lineEnding !== undefined ? lineEnding : '\r\n',
+      hex: Boolean(hex),
+      maxCount: max,
+      sentCount: 0,
+      timer: null,
+    };
+
+    const tick = () => {
+      if (!s._periodic || s._periodic !== stateObj) return;
+      if (s.status !== 'connected' || !s.handle || s._rawTransferHook) {
+        this.stopPeriodicSend(id);
+        return;
+      }
+      try {
+        this.send(id, stateObj.data, {
+          source: 'user',
+          lineEnding: stateObj.lineEnding,
+          hex: stateObj.hex,
+        });
+        stateObj.sentCount += 1;
+        this._emitSessionUpdate(s);
+        if (stateObj.maxCount > 0 && stateObj.sentCount >= stateObj.maxCount) {
+          this.stopPeriodicSend(id);
+        }
+      } catch {
+        this.stopPeriodicSend(id);
+      }
+    };
+
+    s._periodic = stateObj;
+    this._pushEntry(
+      s,
+      'system',
+      `[SYS] Periodic send started (every ${ms}ms${max > 0 ? `, max ${max}x` : ''}): ${stateObj.hex ? `[HEX] ${stateObj.data}` : stateObj.data}\r\n`
+    );
+    tick();
+    if (s._periodic === stateObj) {
+      stateObj.timer = setInterval(tick, ms);
+      this._emitSessionUpdate(s);
+    }
+    return this._publicView(s);
+  }
+
+  stopPeriodicSend(id, { silent = false } = {}) {
+    const s = this.sessions.get(id);
+    if (!s || !s._periodic) return s ? this._publicView(s) : null;
+    if (s._periodic.timer) clearInterval(s._periodic.timer);
+    const count = s._periodic.sentCount;
+    s._periodic = null;
+    if (!silent) {
+      this._pushEntry(s, 'system', `[SYS] Periodic send stopped (sent ${count} times).\r\n`);
+      this._emitSessionUpdate(s);
+    }
+    return this._publicView(s);
+  }
+
   close(id) {
     const s = this.sessions.get(id);
     if (!s) return { ok: false, error: 'Session not found' };
+    this.stopPeriodicSend(id, { silent: true });
+    s._rawTransferHook = null;
     s.status = 'closed';
     this._destroyHandle(s);
     this._closeLogStream(s);
@@ -1302,6 +1608,8 @@ class SessionManager {
   disconnect(id, { reason = '' } = {}) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
+    this.stopPeriodicSend(id, { silent: true });
+    s._rawTransferHook = null;
     if (s.status === 'disconnected' && !s.handle) {
       return this._publicView(s);
     }

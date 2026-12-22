@@ -726,6 +726,22 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'boardpilot_transfer_file',
+    description: 'Send or receive a binary/firmware file directly over a Serial/Telnet session using XMODEM, XMODEM-1K, YMODEM (U-Boot loady), or ZMODEM (Linux rz). Optionally sends preCmd (e.g. "loady 0x80000000" or "rz") right before starting handshake.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Target Serial or Telnet session ID' },
+        direction: { type: 'string', enum: ['send', 'receive'], description: 'Transfer direction (default send)' },
+        protocol: { type: 'string', enum: ['ymodem', 'xmodem-1k', 'xmodem', 'zmodem'], description: 'Transfer protocol (default ymodem)' },
+        filePath: { type: 'string', description: 'Path to file on disk to send (absolute or relative to active project root)' },
+        filename: { type: 'string', description: 'Filename to advertise (send) or save as (receive)' },
+        preCmd: { type: 'string', description: 'Optional command to send before handshake (e.g. "loady 0x80000000", "loadx", "rz")' },
+      },
+      required: ['sessionId'],
+    },
+  },
+  {
     name: 'boardpilot_wait',
     description: 'Wait for a regex pattern in a session log (with optional timeout and sinceSeq).',
     inputSchema: {
@@ -837,7 +853,7 @@ env = { BOARDPILOT_URL = "${serverUrl}" }
 }
 
 class McpDispatcher {
-  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts, timeline, workflow, profiles, testRunner }) {
+  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts, timeline, workflow, profiles, testRunner, transferManager }) {
     this.eventBus = eventBus;
     this.settingsManager = settingsManager;
     this.projectManager = projectManager;
@@ -849,6 +865,7 @@ class McpDispatcher {
     this.workflow = workflow;
     this.profiles = profiles;
     this.testRunner = testRunner;
+    this.transferManager = transferManager;
     this.activity = [];
   }
 
@@ -1492,6 +1509,36 @@ class McpDispatcher {
           if (act === 'resume') return this.callTool('boardpilot_resume_serial', { sessionId: args.sessionId });
           if (act === 'reconnect') return this.callTool('boardpilot_reconnect_session', { sessionId: args.sessionId });
           return this.callTool('boardpilot_close_session', { sessionId: args.sessionId });
+        }
+        case 'boardpilot_transfer_file': {
+          if (!this.transferManager) throw new Error('FileTransferManager not initialized');
+          const direction = args.direction === 'receive' ? 'receive' : 'send';
+          const gate = await this._enforceGuard({
+            tool: name,
+            category: direction === 'send' ? 'flashFirmware' : 'serialWrite',
+            command: `${args.protocol || 'ymodem'} ${direction} ${args.filePath || args.filename || ''}`.trim(),
+            sessionId: args.sessionId,
+            channel: 'serial',
+          });
+          if (!gate.allowed) {
+            result = { ok: false, ...gate };
+            break;
+          }
+          if (direction === 'receive') {
+            result = await this.transferManager.receiveFile(args.sessionId, {
+              protocol: args.protocol || 'ymodem',
+              filename: args.filename || 'received.bin',
+              preCmd: args.preCmd || '',
+            });
+          } else {
+            result = await this.transferManager.sendFile(args.sessionId, {
+              protocol: args.protocol || 'ymodem',
+              filePath: args.filePath || '',
+              filename: args.filename || undefined,
+              preCmd: args.preCmd || '',
+            });
+          }
+          break;
         }
         case 'boardpilot_wait':
           return this.callTool('boardpilot_watch_log', args);

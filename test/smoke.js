@@ -642,6 +642,94 @@ async function main() {
     await mcpCall('boardpilot_disconnect', { sessionId: 'demo-uart0', action: 'reconnect' });
     console.log('[PASS] Temporary Disconnect (port release + keep logs) & Reconnect OK');
 
+    // Test Feature 1: Raw binary HEX capture (hexframe -> aa550104123456780d0a)
+    const preHexSeq = (await req('/api/sessions/demo-uart0/read?maxEntries=1')).lastSeq;
+    await req('/api/sessions/demo-uart0/send', {
+      method: 'POST',
+      body: JSON.stringify({ data: 'hexframe', lineEnding: '\r\n' }),
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const hexEntries = (await req(`/api/sessions/demo-uart0/read?sinceSeq=${preHexSeq}`)).entries;
+    assert.ok(
+      hexEntries.some((e) => e.source === 'device' && e.hex === 'aa550104123456780d0a'),
+      `Expected raw hex entry aa550104123456780d0a, got ${JSON.stringify(hexEntries)}`
+    );
+    console.log('[PASS] Feature #1: Raw binary HEX receive capture OK');
+
+    // Test Feature 2: Custom Keyword Regex Highlighting persistence
+    const origSet = await req('/api/settings');
+    const origHighlights = origSet.highlights || [];
+    const customHl = [...origHighlights, { id: 'hl-custom-test', pattern: 'BME280|i2c0', color: 'cyan', bold: true, enabled: true }];
+    const savedHl = await req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ highlights: customHl }),
+    });
+    assert.ok(savedHl.highlights.some((h) => h.id === 'hl-custom-test' && h.color === 'cyan'));
+    await req('/api/settings', { method: 'PUT', body: JSON.stringify({ highlights: origHighlights }) });
+    console.log(`[PASS] Feature #2: Custom Keyword Regex Highlighting (${savedHl.highlights.length} rules) OK`);
+
+    // Test Feature 5: Periodic Auto-Repeat Send (maxCount=3 auto-stops)
+    const prePerSeq = (await req('/api/sessions/demo-uart0/read?maxEntries=1')).lastSeq;
+    const perStart = await req('/api/sessions/demo-uart0/periodic/start', {
+      method: 'POST',
+      body: JSON.stringify({ data: 'status', intervalMs: 100, maxCount: 3, lineEnding: '\r\n' }),
+    });
+    assert.strictEqual(perStart.periodic.active, true);
+    await new Promise((r) => setTimeout(r, 480));
+    const sessionsAfterPer = (await req('/api/sessions')).sessions.find((s) => s.id === 'demo-uart0');
+    assert.strictEqual(sessionsAfterPer.periodic.active, false, 'Periodic send should auto-stop after maxCount=3');
+    const perEntries = (await req(`/api/sessions/demo-uart0/read?sinceSeq=${prePerSeq}`)).entries;
+    const statusReplies = perEntries.filter((e) => e.source === 'device' && e.text.includes('[STATUS]'));
+    assert.ok(statusReplies.length >= 3, `Expected >=3 periodic status replies, got ${statusReplies.length}`);
+    console.log(`[PASS] Feature #5: Periodic Auto-Repeat Send (3/3 sent & auto-stopped) OK`);
+
+    // Test Feature 9: XMODEM-1K, YMODEM & ZMODEM binary file transfers
+    const binPayload = Buffer.alloc(2500);
+    for (let i = 0; i < binPayload.length; i++) binPayload[i] = i & 0xff;
+    const yRes = await req('/api/sessions/demo-uart0/transfer/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol: 'ymodem',
+        filename: 'test_fw.bin',
+        contentBase64: binPayload.toString('base64'),
+        preCmd: 'loady 0x80000000',
+      }),
+    });
+    assert.strictEqual(yRes.status, 'completed');
+    assert.strictEqual(yRes.transferredBytes, 2500);
+
+    const xRes = await req('/api/sessions/demo-uart0/transfer/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol: 'xmodem-1k',
+        filename: 'small.bin',
+        contentBase64: binPayload.subarray(0, 300).toString('base64'),
+        preCmd: 'loadx',
+      }),
+    });
+    assert.strictEqual(xRes.status, 'completed');
+
+    const zRes = await req('/api/sessions/demo-uart0/transfer/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol: 'zmodem',
+        filename: 'linux_app.bin',
+        contentBase64: binPayload.subarray(0, 1500).toString('base64'),
+        preCmd: 'rz',
+      }),
+    });
+    assert.strictEqual(zRes.status, 'completed');
+
+    const mcpXfer = await mcpCall('boardpilot_transfer_file', {
+      sessionId: 'demo-uart0',
+      direction: 'send',
+      protocol: 'ymodem',
+      filePath: 'src/config.h',
+      preCmd: 'loady',
+    });
+    assert.strictEqual(mcpXfer.status, 'completed');
+    console.log('[PASS] Feature #9: YMODEM (2500B), XMODEM-1K (300B), ZMODEM (1500B) & MCP boardpilot_transfer_file OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

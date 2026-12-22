@@ -2084,3 +2084,99 @@ body.mode-plugin .itab[data-tab="mcp"] {
 .test-step-item.pass { border-left-color: var(--user-color); }
 .test-step-item.fail { border-left-color: var(--err-color); }
 
+/* ===== Periodic Auto-Repeat Send Bar ===== */
+.term-repeat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--bg-2);
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.term-repeat-bar.active {
+  background: rgba(46, 168, 160, 0.1);
+  border-top-color: rgba(46, 168, 160, 0.45);
+}
+
+.repeat-num-input {
+  width: 68px !important;
+  padding: 2px 5px !important;
+  font-size: 11px !important;
+  font-family: var(--font-mono) !important;
+  text-align: right;
+}
+
+.repeat-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.repeat-badge.running {
+  color: var(--accent);
+  border-color: rgba(46, 168, 160, 0.6);
+}
+
+/* ===== Keyword Highlight Rules Modal ===== */
+.hl-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.hl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hl-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11.5px !important;
+}
+
+.hl-row select {
+  width: 108px;
+  padding: 4px 6px !important;
+  font-size: 11px !important;
+}
+
+/* ===== Serial File Transfer Progress ===== */
+.xfer-progress-wrap {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.xfer-bar-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  overflow: hidden;
+}
+
+.xfer-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), #4aa3f0);
+  transition: width 0.12s ease;
+}
+
+

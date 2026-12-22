@@ -18,6 +18,7 @@ const { TimelineAggregator } = require('./timeline');
 const { DebugWorkflowEngine } = require('./workflow');
 const { ProfileManager } = require('./profiles');
 const { HilTestRunner } = require('./test-runner');
+const { FileTransferManager } = require('./transfer');
 const { analyzeLogs } = require('./analyzer');
 const { symbolizeCrash, findElfFiles } = require('./symbolizer');
 const { McpDispatcher, MCP_TOOLS, buildMcpConfigs } = require('./mcp-handler');
@@ -43,6 +44,7 @@ function createBoardPilotServer(options = {}) {
   const workflow = new DebugWorkflowEngine({ eventBus, projectManager, sessionManager, builder });
   const profiles = new ProfileManager({ projectManager, settingsManager });
   const testRunner = new HilTestRunner({ eventBus, sessionManager, profileManager: profiles });
+  const transferManager = new FileTransferManager({ eventBus, sessionManager, projectManager });
   const chatManager = new ChatManager({
     eventBus,
     projectManager,
@@ -61,10 +63,11 @@ function createBoardPilotServer(options = {}) {
     workflow,
     profiles,
     testRunner,
+    transferManager,
   });
 
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '50mb' }));
   app.use(express.static(PUBLIC_DIR));
 
   // Serve local xterm.js assets offline (no CDN required)
@@ -218,6 +221,20 @@ function createBoardPilotServer(options = {}) {
     });
   }));
   app.post('/api/sessions/:id/clear', wrap((req) => sessionManager.clear(req.params.id)));
+  app.post('/api/sessions/:id/periodic/start', wrap((req) => sessionManager.startPeriodicSend(req.params.id, req.body || {})));
+  app.post('/api/sessions/:id/periodic/stop', wrap((req) => sessionManager.stopPeriodicSend(req.params.id)));
+  app.post('/api/sessions/:id/transfer/send', wrap((req) => transferManager.sendFile(req.params.id, req.body || {})));
+  app.post('/api/sessions/:id/transfer/receive', wrap((req) => transferManager.receiveFile(req.params.id, req.body || {})));
+  app.post('/api/sessions/:id/transfer/cancel', wrap((req) => transferManager.cancel(req.params.id)));
+  app.get('/api/transfers', wrap(() => transferManager.list()));
+  app.get('/api/transfers/download/:filename', (req, res) => {
+    try {
+      const { full, filename } = transferManager.getDownloadPath(req.params.filename);
+      res.download(full, filename);
+    } catch (err) {
+      res.status(404).json({ error: err.message });
+    }
+  });
   app.delete('/api/sessions/:id', wrap((req) => sessionManager.close(req.params.id)));
 
   // Control mode & session locks (Manual / Collaborative / Autopilot)
@@ -402,6 +419,7 @@ function createBoardPilotServer(options = {}) {
     'control_mode_changed',
     'trigger_updated',
     'trigger_fired',
+    'transfer_progress',
   ];
   for (const ev of events) {
     eventBus.on(ev, (payload) => broadcast(ev, payload));

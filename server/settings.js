@@ -20,6 +20,30 @@ const DEFAULT_PROTECTED_REGIONS = [
   { name: 'Bootloader / U-Boot', start: '0x00000000', end: '0x00080000' },
 ];
 
+const DEFAULT_HIGHLIGHTS = [
+  {
+    id: 'hl-err',
+    pattern: '\\b(ERROR|ERR|FATAL|PANIC|HardFault|Guru Meditation|NACK|TIMEOUT|FAIL(?:ED)?)\\b',
+    color: 'red',
+    bold: true,
+    enabled: true,
+  },
+  {
+    id: 'hl-warn',
+    pattern: '\\b(WARN(?:ING)?|RETRY|DEPRECATED)\\b',
+    color: 'yellow',
+    bold: false,
+    enabled: true,
+  },
+  {
+    id: 'hl-ok',
+    pattern: '\\b(SYSTEM_READY|INIT_OK|PASS(?:ED)?|SUCCESS|READY)\\b',
+    color: 'green',
+    bold: true,
+    enabled: true,
+  },
+];
+
 function defaultSettings() {
   return {
     logDir: DEFAULT_LOG_DIR,
@@ -28,6 +52,7 @@ function defaultSettings() {
     showTimestamps: true,
     guardEnabled: true,
     customGuardPatterns: [],
+    highlights: DEFAULT_HIGHLIGHTS.map((h) => ({ ...h })),
     security: {
       mode: 'supervised', // 'read_only' | 'supervised' | 'autonomous'
       permissions: { ...DEFAULT_PERMISSIONS },
@@ -53,6 +78,7 @@ class SettingsManager {
         return {
           ...def,
           ...parsed,
+          highlights: Array.isArray(parsed.highlights) ? parsed.highlights : def.highlights,
           security: {
             ...def.security,
             ...(parsed.security || {}),
@@ -120,6 +146,30 @@ class SettingsManager {
       next.customGuardPatterns = patch.customGuardPatterns
         .map((s) => String(s).trim())
         .filter(Boolean)
+        .slice(0, 50);
+    }
+    if (Array.isArray(patch.highlights)) {
+      const allowedColors = new Set([
+        'red',
+        'yellow',
+        'green',
+        'cyan',
+        'blue',
+        'magenta',
+        'bg-red',
+        'bg-yellow',
+        'bg-green',
+        'bg-cyan',
+      ]);
+      next.highlights = patch.highlights
+        .filter((h) => h && String(h.pattern || '').trim())
+        .map((h, i) => ({
+          id: String(h.id || `hl-${Date.now()}-${i}`),
+          pattern: String(h.pattern).trim().slice(0, 200),
+          color: allowedColors.has(h.color) ? h.color : 'yellow',
+          bold: Boolean(h.bold),
+          enabled: h.enabled !== false,
+        }))
         .slice(0, 50);
     }
     if (patch.security && typeof patch.security === 'object') {

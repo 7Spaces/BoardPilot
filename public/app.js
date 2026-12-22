@@ -13,6 +13,7 @@
       showTimestamps: true,
       guardEnabled: true,
       customGuardPatterns: [],
+      highlights: [],
     },
     sessions: new Map(), // id -> session object
     buffers: new Map(), // id -> array of entries
@@ -22,7 +23,11 @@
     paneTimestamps: new Map(), // id -> boolean
     paneDrafts: new Map(), // id -> string
     paneRawMode: new Map(), // id -> boolean
-    xtermMap: new Map(), // id -> { term, fitAddon, resizeObs, atLineStart }
+    paneRxMode: new Map(), // id -> 'text' | 'hex' | 'dump'
+    paneRepeatOpen: new Map(), // id -> boolean
+    highlightDraft: [],
+    activeTransfer: null,
+    xtermMap: new Map(), // id -> { term, fitAddon, resizeObs, atLineStart, hexOffset }
     activeSessionId: null,
     sessionOrder: [],
     layout: 'tabs', // 'tabs' | 'split' | 'grid'
@@ -434,6 +439,12 @@
       state.audit.unshift(payload);
       if (state.audit.length > 100) state.audit.pop();
       renderAuditLog();
+      return;
+    }
+
+    if (type === 'transfer_progress') {
+      state.activeTransfer = payload;
+      updateTransferProgress(payload);
       return;
     }
 
@@ -1015,7 +1026,130 @@
     }
   }
 
-  function formatEntryForXterm(entry, showTs, inst) {
+  const HL_ANSI_MAP = {
+    red: '\x1b[91m',
+    yellow: '\x1b[93m',
+    green: '\x1b[92m',
+    cyan: '\x1b[96m',
+    blue: '\x1b[94m',
+    magenta: '\x1b[95m',
+    'bg-red': '\x1b[41;97m',
+    'bg-yellow': '\x1b[43;30m',
+    'bg-green': '\x1b[42;30m',
+    'bg-cyan': '\x1b[46;30m',
+  };
+
+  function getCompiledHighlights() {
+    const rules = state.settings.highlights || [];
+    const out = [];
+    for (const r of rules) {
+      if (!r || r.enabled === false || !r.pattern) continue;
+      try {
+        const re = new RegExp(r.pattern, 'gi');
+        const color = HL_ANSI_MAP[r.color] || '\x1b[93m';
+        const open = r.bold ? `\x1b[1m${color}` : color;
+        out.push({ re, open });
+      } catch {
+        // skip invalid user regex gracefully
+      }
+    }
+    return out;
+  }
+
+  function applyKeywordHighlights(str) {
+    const rules = getCompiledHighlights();
+    if (rules.length === 0 || !str) return str;
+    // Split on ANSI sequences so existing device color codes are never broken
+    // eslint-disable-next-line no-control-regex
+    const tokens = str.split(/(\x1b\[[0-9;]*[a-zA-Z])/);
+    for (let i = 0; i < tokens.length; i += 2) {
+      let chunk = tokens[i];
+      if (!chunk) continue;
+      for (const rule of rules) {
+        rule.re.lastIndex = 0;
+        chunk = chunk.replace(rule.re, (m) => `${rule.open}${m}\x1b[0m`);
+      }
+      tokens[i] = chunk;
+    }
+    return tokens.join('');
+  }
+
+  function entryToBytes(entry) {
+    if (entry.hex && /^[0-9a-fA-F]+$/.test(entry.hex) && entry.hex.length % 2 === 0) {
+      const len = entry.hex.length / 2;
+      const arr = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        arr[i] = parseInt(entry.hex.slice(i * 2, i * 2 + 2), 16);
+      }
+      return arr;
+    }
+    return new TextEncoder().encode(String(entry.text || ''));
+  }
+
+  function formatEntryHex(entry, mode, showTs, inst) {
+    const tsPrefix = showTs ? `\x1b[90m[${formatTimeMs(entry.ts, entry.tsStr)}]\x1b[0m ` : '';
+    if (entry.source === 'system') {
+      const raw = String(entry.text || '').replace(/\r?\n/g, '\r\n');
+      const prefix = inst.atLineStart ? tsPrefix : '\r\n' + tsPrefix;
+      const color = /(ERR|BLOCKED|REJECTED)/i.test(raw) ? '\x1b[91m' : '\x1b[90m';
+      inst.atLineStart = raw.endsWith('\n');
+      return `${prefix}${color}${raw}\x1b[0m`;
+    }
+    const bytes = entryToBytes(entry);
+    if (bytes.length === 0) return '';
+    const dirTag =
+      entry.source === 'ai'
+        ? '\x1b[44;97m AI \x1b[0m'
+        : entry.source === 'user'
+          ? '\x1b[32mTX\x1b[0m'
+          : '\x1b[36mRX\x1b[0m';
+
+    const nlPrefix = inst.atLineStart ? '' : '\r\n';
+    inst.atLineStart = true;
+
+    if (mode === 'hex') {
+      const hexStr = Array.from(bytes, (b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+      const color = entry.source === 'user' ? '\x1b[32m' : entry.source === 'ai' ? '\x1b[96m' : '\x1b[97m';
+      return `${nlPrefix}${tsPrefix}${dirTag} ${color}${hexStr}\x1b[0m\r\n`;
+    }
+
+    // mode === 'dump' (Wireshark-style 16-byte HEX + ASCII)
+    if (typeof inst.hexOffset !== 'number') inst.hexOffset = 0;
+    const lines = [];
+    for (let off = 0; off < bytes.length; off += 16) {
+      const slice = bytes.subarray(off, Math.min(off + 16, bytes.length));
+      const addr = (inst.hexOffset + off).toString(16).toUpperCase().padStart(8, '0');
+      let hexLeft = '';
+      let hexRight = '';
+      let ascii = '';
+      for (let j = 0; j < 16; j++) {
+        if (j < slice.length) {
+          const b = slice[j];
+          const hx = b.toString(16).toUpperCase().padStart(2, '0') + ' ';
+          if (j < 8) hexLeft += hx;
+          else hexRight += hx;
+          ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+        } else {
+          if (j < 8) hexLeft += '   ';
+          else hexRight += '   ';
+          ascii += ' ';
+        }
+      }
+      const hexColor = entry.source === 'user' ? '\x1b[32m' : entry.source === 'ai' ? '\x1b[96m' : '\x1b[36m';
+      lines.push(
+        `${off === 0 ? tsPrefix : showTs ? '               ' : ''}${dirTag} \x1b[90m${addr}\x1b[0m  ${hexColor}${hexLeft} ${hexRight}\x1b[0m \x1b[90m|\x1b[97m${ascii}\x1b[90m|\x1b[0m`
+      );
+    }
+    inst.hexOffset += bytes.length;
+    return `${nlPrefix}${lines.join('\r\n')}\r\n`;
+  }
+
+  function formatEntryForXterm(entry, showTs, inst, sessionId) {
+    const rxMode = sessionId ? state.paneRxMode.get(sessionId) || 'text' : 'text';
+    if (rxMode === 'hex' || rxMode === 'dump') {
+      return formatEntryHex(entry, rxMode, showTs, inst);
+    }
+
     const tsPrefix = showTs ? `\x1b[90m[${formatTimeMs(entry.ts, entry.tsStr)}]\x1b[0m ` : '';
     let raw = String(entry.text || '');
 
@@ -1045,29 +1179,18 @@
       return out;
     }
 
-    // Device stream: preserve native ANSI colors, highlight plain error/warn lines, inject ms timestamp at line starts
-    const hasAnsi = /\x1b\[/.test(raw);
-    let colorOpen = '';
-    let colorClose = '';
-    if (!hasAnsi) {
-      if (/(ERROR|CRITICAL|Guru Meditation|HardFault|Kernel panic|FAIL|NACK|TIMEOUT)/i.test(raw)) {
-        colorOpen = '\x1b[91m';
-        colorClose = '\x1b[0m';
-      } else if (/(\[WARN\]|WARNING)/i.test(raw)) {
-        colorOpen = '\x1b[93m';
-        colorClose = '\x1b[0m';
-      }
-    }
+    // Device stream: apply user keyword regex highlights (ANSI-safe)
+    const highlighted = applyKeywordHighlights(raw);
 
     if (!showTs) {
       inst.atLineStart = raw.endsWith('\n');
-      return `${colorOpen}${raw}${colorClose}`;
+      return highlighted;
     }
 
-    // Preserve [HH:mm:ss.SSS] prefix when device uses lone \r to redraw the current line (e.g. Tab completion / progress bar)
-    raw = raw.replace(/\r(?!\n)/g, `\r${tsPrefix}`);
+    // Preserve [HH:mm:ss.SSS] prefix when device uses lone \r to redraw the current line
+    const withCr = highlighted.replace(/\r(?!\n)/g, `\r${tsPrefix}`);
 
-    const parts = raw.split('\r\n');
+    const parts = withCr.split('\r\n');
     let out = '';
     for (let i = 0; i < parts.length; i++) {
       const seg = parts[i];
@@ -1080,7 +1203,7 @@
           out += tsPrefix;
           inst.atLineStart = false;
         }
-        out += `${colorOpen}${seg}${colorClose}`;
+        out += seg;
       }
       if (!isLast) {
         out += '\r\n';
@@ -1556,6 +1679,9 @@
     const isRaw = state.paneRawMode.has(s.id) ? state.paneRawMode.get(s.id) : true;
     const filterVal = state.paneFilters.get(s.id) || '';
     const isDown = s.status === 'disconnected' || s.status === 'paused' || s.status === 'error';
+    const rxMode = state.paneRxMode.get(s.id) || 'text';
+    const per = s.periodic || { active: false };
+    const repeatOpen = Boolean(state.paneRepeatOpen.get(s.id) || per.active);
 
     return `
       <section class="term-pane ${s.id === state.activeSessionId ? 'focused' : ''}" data-pane-id="${escapeHtml(s.id)}">
@@ -1569,6 +1695,13 @@
           </div>
           <div class="term-tools">
             <button class="btn btn-xs ${isDown ? 'btn-warn' : 'btn-secondary'}" data-toggle-conn="${escapeHtml(s.id)}" title="${isDown ? 'Reconnect port (or press Enter in terminal)' : 'Temporarily disconnect & release port (keeps tab & logs)'}">${isDown ? 'Connect' : 'Disconnect'}</button>
+            <select class="pane-baud-select" data-rx-mode="${escapeHtml(s.id)}" title="Receive display format: Text / HEX / HEX+ASCII Dump">
+              <option value="text" ${rxMode === 'text' ? 'selected' : ''}>TXT</option>
+              <option value="hex" ${rxMode === 'hex' ? 'selected' : ''}>HEX</option>
+              <option value="dump" ${rxMode === 'dump' ? 'selected' : ''}>HEX+ASCII</option>
+            </select>
+            <button class="btn btn-xs btn-ghost" data-open-hl="${escapeHtml(s.id)}" title="Custom Keyword Regex Highlighting">HL</button>
+            <button class="btn btn-xs btn-ghost" data-open-xfer="${escapeHtml(s.id)}" title="XMODEM / YMODEM / ZMODEM Serial File Transfer">File</button>
             <input class="term-search" data-filter="${escapeHtml(s.id)}" type="text" placeholder="Filter..." value="${escapeHtml(filterVal)}" />
             <button class="btn btn-xs btn-ghost" data-quote="${escapeHtml(s.id)}" title="Quote selected text (or recent logs) to AI Chat">Quote</button>
             <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="Raw mode: send every keystroke immediately (U-Boot/vi/menuconfig)">Raw</button>
@@ -1591,9 +1724,18 @@
           </label>
           <button type="button" class="btn btn-xs btn-secondary" data-ctrlc="${escapeHtml(s.id)}" title="Send Ctrl+C">^C</button>
           <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Click terminal above to type directly (Enter to reconnect if disconnected)..." autocomplete="off" />
+          <button type="button" class="btn btn-xs ${per.active ? 'btn-primary' : 'btn-ghost'}" data-repeat-toggle="${escapeHtml(s.id)}" title="Periodic / Auto-Repeat Send">↻</button>
           <button type="button" class="btn btn-xs btn-ghost" data-save-macro="${escapeHtml(s.id)}" title="Save current (or last sent) command as a Quick Macro">★</button>
           <button type="submit" class="btn btn-xs btn-primary">Send</button>
         </form>
+        <div class="term-repeat-bar ${repeatOpen ? '' : 'hidden'} ${per.active ? 'active' : ''}" data-repeat-bar="${escapeHtml(s.id)}">
+          <span>Auto-Repeat every</span>
+          <input type="number" class="repeat-num-input" data-repeat-ms="${escapeHtml(s.id)}" value="${Number(per.intervalMs || 1000)}" min="50" max="3600000" step="100" />
+          <span>ms · Max</span>
+          <input type="number" class="repeat-num-input" data-repeat-max="${escapeHtml(s.id)}" value="${Number(per.maxCount || 0)}" min="0" max="100000" title="0 = infinite" />
+          <button type="button" class="btn btn-xs ${per.active ? 'btn-danger' : 'btn-primary'}" data-repeat-run="${escapeHtml(s.id)}">${per.active ? '■ Stop' : '▶ Start'}</button>
+          <span class="repeat-badge ${per.active ? 'running' : ''}" data-repeat-status="${escapeHtml(s.id)}">${per.active ? `Sent: ${per.sentCount || 0}` : 'Idle'}</span>
+        </div>
       </section>
     `;
   }
@@ -1623,6 +1765,26 @@
     if (baudSel && s.config?.baudRate) {
       baudSel.value = String(s.config.baudRate);
     }
+    const per = s.periodic || { active: false };
+    const repToggle = document.querySelector(`[data-repeat-toggle="${sessionId}"]`);
+    if (repToggle) repToggle.className = `btn btn-xs ${per.active ? 'btn-primary' : 'btn-ghost'}`;
+    const repBar = document.querySelector(`[data-repeat-bar="${sessionId}"]`);
+    if (repBar) {
+      repBar.classList.toggle('active', Boolean(per.active));
+      if (per.active) repBar.classList.remove('hidden');
+    }
+    const repRun = document.querySelector(`[data-repeat-run="${sessionId}"]`);
+    if (repRun) {
+      repRun.textContent = per.active ? '■ Stop' : '▶ Start';
+      repRun.className = `btn btn-xs ${per.active ? 'btn-danger' : 'btn-primary'}`;
+    }
+    const repBadge = document.querySelector(`[data-repeat-status="${sessionId}"]`);
+    if (repBadge) {
+      repBadge.textContent = per.active
+        ? `Sent: ${per.sentCount || 0}${per.maxCount > 0 ? `/${per.maxCount}` : ''}`
+        : 'Idle';
+      repBadge.classList.toggle('running', Boolean(per.active));
+    }
   }
 
   function renderPaneLog(sessionId) {
@@ -1637,9 +1799,10 @@
 
     inst.term.reset();
     inst.atLineStart = true;
+    inst.hexOffset = 0;
     let batch = '';
     for (const e of filtered) {
-      batch += formatEntryForXterm(e, showTs, inst);
+      batch += formatEntryForXterm(e, showTs, inst, sessionId);
     }
     if (batch) inst.term.write(batch);
   }
@@ -1650,7 +1813,7 @@
     const filter = (state.paneFilters.get(sessionId) || '').toLowerCase();
     if (filter && !stripAnsi(entry.text).toLowerCase().includes(filter)) return;
     const showTs = isShowTs(sessionId);
-    inst.term.write(formatEntryForXterm(entry, showTs, inst));
+    inst.term.write(formatEntryForXterm(entry, showTs, inst, sessionId));
   }
 
   async function disconnectSession(sessionId) {
@@ -1701,6 +1864,55 @@
 
     pane.querySelector(`[data-toggle-conn="${sessionId}"]`)?.addEventListener('click', () => {
       toggleSessionConnection(sessionId);
+    });
+
+    pane.querySelector(`[data-rx-mode="${sessionId}"]`)?.addEventListener('change', (e) => {
+      state.paneRxMode.set(sessionId, e.target.value);
+      renderPaneLog(sessionId);
+    });
+
+    pane.querySelector(`[data-open-hl="${sessionId}"]`)?.addEventListener('click', () => {
+      openHighlightsModal();
+    });
+
+    pane.querySelector(`[data-open-xfer="${sessionId}"]`)?.addEventListener('click', () => {
+      openTransferModal(sessionId);
+    });
+
+    pane.querySelector(`[data-repeat-toggle="${sessionId}"]`)?.addEventListener('click', () => {
+      const next = !state.paneRepeatOpen.get(sessionId);
+      state.paneRepeatOpen.set(sessionId, next);
+      pane.querySelector(`[data-repeat-bar="${sessionId}"]`)?.classList.toggle('hidden', !next);
+    });
+
+    pane.querySelector(`[data-repeat-run="${sessionId}"]`)?.addEventListener('click', async () => {
+      const s = state.sessions.get(sessionId);
+      if (s?.periodic?.active) {
+        try {
+          await api(`/api/sessions/${sessionId}/periodic/stop`, { method: 'POST' });
+          toast('Periodic send stopped');
+        } catch (err) {
+          toast(err.message, true);
+        }
+        return;
+      }
+      const inp = pane.querySelector(`[data-input="${sessionId}"]`);
+      const hist = state.cmdHistory.get(sessionId) || [];
+      const data = (inp?.value || '').length > 0 ? inp.value : hist[hist.length - 1] || '';
+      if (!data) return toast('Enter a command in the input box first', true);
+      const intervalMs = Number(pane.querySelector(`[data-repeat-ms="${sessionId}"]`)?.value || 1000);
+      const maxCount = Number(pane.querySelector(`[data-repeat-max="${sessionId}"]`)?.value || 0);
+      const lineEnding = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
+      const hex = Boolean(pane.querySelector(`[data-hex="${sessionId}"]`)?.checked);
+      try {
+        await api(`/api/sessions/${sessionId}/periodic/start`, {
+          method: 'POST',
+          body: JSON.stringify({ data, intervalMs, maxCount, lineEnding, hex }),
+        });
+        toast(`Auto-repeat started (${intervalMs}ms)`);
+      } catch (err) {
+        toast(err.message, true);
+      }
     });
 
     pane.querySelector(`[data-close-pane="${sessionId}"]`)?.addEventListener('click', () => {
@@ -3690,6 +3902,264 @@
         toast(err.message, true);
       }
     });
+
+    // ===== Keyword Regex Highlighting Modal =====
+    $('#btn-hl-add')?.addEventListener('click', () => {
+      state.highlightDraft.push({
+        id: `hl-${Date.now()}`,
+        pattern: '',
+        color: 'cyan',
+        bold: true,
+        enabled: true,
+      });
+      renderHighlightRules();
+    });
+
+    $('#btn-hl-reset')?.addEventListener('click', () => {
+      state.highlightDraft = [
+        { id: 'hl-err', pattern: '\\b(ERROR|ERR|FATAL|PANIC|HardFault|Guru Meditation|NACK|TIMEOUT|FAIL(?:ED)?)\\b', color: 'red', bold: true, enabled: true },
+        { id: 'hl-warn', pattern: '\\b(WARN(?:ING)?|RETRY|DEPRECATED)\\b', color: 'yellow', bold: false, enabled: true },
+        { id: 'hl-ok', pattern: '\\b(SYSTEM_READY|INIT_OK|PASS(?:ED)?|SUCCESS|READY)\\b', color: 'green', bold: true, enabled: true },
+      ];
+      renderHighlightRules();
+    });
+
+    $('#btn-hl-save')?.addEventListener('click', async () => {
+      const cleaned = state.highlightDraft
+        .filter((r) => r && String(r.pattern || '').trim())
+        .map((r) => ({ ...r, pattern: String(r.pattern).trim() }));
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ highlights: cleaned }),
+        });
+        closeModal('modal-highlights');
+        toast(`Saved ${cleaned.length} highlight rule(s)`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    // ===== Serial File Transfer Modal (XMODEM / YMODEM / ZMODEM) =====
+    $('#xfer-direction')?.addEventListener('change', (e) => {
+      const isRecv = e.target.value === 'receive';
+      $('#xfer-send-fields')?.classList.toggle('hidden', isRecv);
+      $('#xfer-recv-fields')?.classList.toggle('hidden', !isRecv);
+      const protoSel = $('#xfer-protocol');
+      if (isRecv && protoSel?.value === 'zmodem') protoSel.value = 'ymodem';
+    });
+
+    $$('[data-xfer-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pre = btn.dataset.xferPreset;
+        $('#xfer-pre-cmd').value = pre;
+        if (pre === 'loady') $('#xfer-protocol').value = 'ymodem';
+        else if (pre === 'loadx') $('#xfer-protocol').value = 'xmodem-1k';
+        else if (pre === 'rz') $('#xfer-protocol').value = 'zmodem';
+      });
+    });
+
+    $('#btn-xfer-refresh')?.addEventListener('click', refreshTransferDownloads);
+
+    $('#btn-xfer-cancel')?.addEventListener('click', async () => {
+      const sid = $('#xfer-session-id').value || state.activeSessionId;
+      if (!sid) return;
+      try {
+        await api(`/api/sessions/${sid}/transfer/cancel`, { method: 'POST' });
+        toast('Sent CAN cancel sequence');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#form-transfer')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const sid = $('#xfer-session-id').value || state.activeSessionId;
+      if (!sid) return toast('No active session selected', true);
+      const direction = $('#xfer-direction').value;
+      const protocol = $('#xfer-protocol').value;
+      const preCmd = $('#xfer-pre-cmd').value.trim();
+
+      const startBtn = $('#btn-xfer-start');
+      const cancelBtn = $('#btn-xfer-cancel');
+      startBtn.disabled = true;
+      cancelBtn.classList.remove('hidden');
+      $('#xfer-progress-wrap')?.classList.remove('hidden');
+      $('#xfer-progress-label').textContent = `Starting ${protocol.toUpperCase()} ${direction}…`;
+      $('#xfer-progress-stats').textContent = '0%';
+      $('#xfer-bar-fill').style.width = '0%';
+
+      try {
+        if (direction === 'receive') {
+          const filename = $('#xfer-recv-name').value.trim() || 'received.bin';
+          const res = await api(`/api/sessions/${sid}/transfer/receive`, {
+            method: 'POST',
+            body: JSON.stringify({ protocol, filename, preCmd }),
+          });
+          toast(`Received "${res.filename}" (${formatBytes(res.totalBytes)})`);
+          refreshTransferDownloads();
+        } else {
+          const fileInput = $('#xfer-file-input');
+          const filePath = $('#xfer-file-path').value.trim();
+          const file = fileInput?.files?.[0] || null;
+          if (!file && !filePath) {
+            throw new Error('Choose a local file or enter a server/project file path');
+          }
+          const payload = { protocol, preCmd };
+          if (file) {
+            payload.filename = file.name;
+            payload.contentBase64 = await fileToBase64(file);
+          } else {
+            payload.filePath = filePath;
+          }
+          const res = await api(`/api/sessions/${sid}/transfer/send`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          toast(`Sent "${res.filename}" (${formatBytes(res.totalBytes)}) via ${protocol.toUpperCase()}`);
+        }
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        startBtn.disabled = false;
+        cancelBtn.classList.add('hidden');
+      }
+    });
+  }
+
+  function renderHighlightRules() {
+    const box = $('#hl-rules-list');
+    if (!box) return;
+    if (state.highlightDraft.length === 0) {
+      box.innerHTML = '<div class="muted">No highlight rules. Click "+ Add Rule" to create one.</div>';
+      return;
+    }
+    const colorOpts = [
+      ['red', 'Red'],
+      ['yellow', 'Yellow'],
+      ['green', 'Green'],
+      ['cyan', 'Cyan'],
+      ['blue', 'Blue'],
+      ['magenta', 'Magenta'],
+      ['bg-red', 'Red BG'],
+      ['bg-yellow', 'Yellow BG'],
+      ['bg-green', 'Green BG'],
+      ['bg-cyan', 'Cyan BG'],
+    ];
+    box.innerHTML = state.highlightDraft
+      .map(
+        (r, i) => `
+        <div class="hl-row" data-hl-idx="${i}">
+          <input type="checkbox" data-hl-f="enabled" ${r.enabled !== false ? 'checked' : ''} title="Enable rule" />
+          <input type="text" data-hl-f="pattern" value="${escapeHtml(r.pattern || '')}" placeholder="Keyword or regex (e.g. i2c|spi|ble)" />
+          <select data-hl-f="color">
+            ${colorOpts.map(([v, lbl]) => `<option value="${v}" ${r.color === v ? 'selected' : ''}>${lbl}</option>`).join('')}
+          </select>
+          <label class="hex-toggle" title="Bold"><input type="checkbox" data-hl-f="bold" ${r.bold ? 'checked' : ''} />B</label>
+          <button type="button" class="btn btn-xs btn-ghost" data-hl-rm="${i}" title="Remove rule">&times;</button>
+        </div>`
+      )
+      .join('');
+
+    box.querySelectorAll('[data-hl-f]').forEach((el) => {
+      const handler = () => {
+        const idx = Number(el.closest('.hl-row').dataset.hlIdx);
+        const item = state.highlightDraft[idx];
+        if (!item) return;
+        const f = el.dataset.hlF;
+        item[f] = el.type === 'checkbox' ? el.checked : el.value;
+      };
+      el.addEventListener('input', handler);
+      el.addEventListener('change', handler);
+    });
+
+    box.querySelectorAll('[data-hl-rm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.highlightDraft.splice(Number(btn.dataset.hlRm), 1);
+        renderHighlightRules();
+      });
+    });
+  }
+
+  function openHighlightsModal() {
+    state.highlightDraft = (state.settings.highlights || []).map((r) => ({ ...r }));
+    renderHighlightRules();
+    openModal('modal-highlights');
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('Failed to read selected file'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function updateTransferProgress(p) {
+    if (!p) return;
+    const wrap = $('#xfer-progress-wrap');
+    if (!wrap) return;
+    wrap.classList.remove('hidden');
+    const lbl = $('#xfer-progress-label');
+    const stats = $('#xfer-progress-stats');
+    const fill = $('#xfer-bar-fill');
+    const speedKb = ((p.speedBps || 0) / 1024).toFixed(1);
+    if (lbl) {
+      lbl.textContent = `${p.protocol.toUpperCase()} ${p.direction}: ${p.filename} (${p.status})`;
+    }
+    if (stats) {
+      stats.textContent = `${p.percent || 0}% · ${formatBytes(p.transferredBytes)} / ${formatBytes(p.totalBytes)} · ${speedKb} KB/s${p.retries ? ` · ${p.retries} retries` : ''}`;
+    }
+    if (fill) {
+      fill.style.width = `${Math.min(100, Math.max(0, p.percent || 0))}%`;
+    }
+    if (p.status === 'completed' || p.status === 'error' || p.status === 'cancelled') {
+      $('#btn-xfer-cancel')?.classList.add('hidden');
+      if (p.status === 'completed' && p.direction === 'receive') {
+        refreshTransferDownloads();
+      }
+    }
+  }
+
+  async function refreshTransferDownloads() {
+    const box = $('#xfer-downloads-list');
+    if (!box) return;
+    try {
+      const res = await api('/api/transfers');
+      const files = res.downloads || [];
+      if (files.length === 0) {
+        box.innerHTML = '<div class="muted">No files received from board yet.</div>';
+        return;
+      }
+      box.innerHTML = files
+        .map(
+          (f) => `
+          <div class="activity-item">
+            <div class="activity-head">
+              <span class="mono">${escapeHtml(f.filename)} (${formatBytes(f.size)})</span>
+              <a class="btn btn-xs btn-secondary" href="/api/transfers/download/${encodeURIComponent(f.filename)}" download="${escapeHtml(f.filename)}">Download</a>
+            </div>
+          </div>`
+        )
+        .join('');
+    } catch {
+      box.innerHTML = '<div class="muted">Unable to load downloads.</div>';
+    }
+  }
+
+  function openTransferModal(sessionId) {
+    const sid = sessionId || state.activeSessionId;
+    if (!sid) return toast('Open a serial or Telnet session first', true);
+    const s = state.sessions.get(sid);
+    $('#xfer-session-id').value = sid;
+    $('#modal-xfer-title').textContent = `Serial File Transfer — ${s?.name || sid}`;
+    refreshTransferDownloads();
+    openModal('modal-transfer');
   }
 
   initEvents();

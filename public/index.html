@@ -734,6 +734,111 @@
     </div>
   </div>
 
+  <!-- Modal: Custom Keyword Regex Highlighting -->
+  <div id="modal-highlights" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-hl-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="modal-hl-title">Keyword Regex Highlighting</h3>
+        <button class="btn-close" data-close="modal-highlights">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">
+          Highlight matching keywords or regex patterns live across all serial/Telnet terminals (case-insensitive, ANSI-safe).
+        </p>
+        <div id="hl-rules-list" class="hl-rules-list"></div>
+        <div class="btn-row">
+          <button id="btn-hl-add" type="button" class="btn btn-xs btn-secondary">+ Add Rule</button>
+          <button id="btn-hl-reset" type="button" class="btn btn-xs btn-ghost">Reset Defaults</button>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-highlights">Cancel</button>
+          <button id="btn-hl-save" type="button" class="btn btn-primary">Save &amp; Apply</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: XMODEM / YMODEM / ZMODEM Serial File Transfer -->
+  <div id="modal-transfer" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-xfer-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="modal-xfer-title">Serial File Transfer (XMODEM / YMODEM / ZMODEM)</h3>
+        <button class="btn-close" data-close="modal-transfer">&times;</button>
+      </div>
+      <form id="form-transfer" class="modal-body">
+        <input id="xfer-session-id" type="hidden" value="" />
+        <div class="field-row">
+          <label class="field">
+            <span>Direction</span>
+            <select id="xfer-direction">
+              <option value="send" selected>Send to Board (PC → Device)</option>
+              <option value="receive">Receive from Board (Device → PC)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Protocol</span>
+            <select id="xfer-protocol">
+              <option value="ymodem" selected>YMODEM (1K CRC · U-Boot loady)</option>
+              <option value="xmodem-1k">XMODEM-1K (1024B CRC)</option>
+              <option value="xmodem">XMODEM (128B CRC/Checksum)</option>
+              <option value="zmodem">ZMODEM (Embedded Linux rz)</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="xfer-send-fields">
+          <label class="field">
+            <span>Choose Local File to Send</span>
+            <input id="xfer-file-input" type="file" />
+          </label>
+          <label class="field" style="margin-top:6px;">
+            <span>Or Server / Project File Path (optional alternative to upload)</span>
+            <input id="xfer-file-path" type="text" class="mono" placeholder="e.g. build/firmware.bin or /path/to/uImage" />
+          </label>
+        </div>
+
+        <div id="xfer-recv-fields" class="hidden">
+          <label class="field">
+            <span>Save Received File As (YMODEM auto-uses sender filename)</span>
+            <input id="xfer-recv-name" type="text" class="mono" value="received.bin" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Optional Pre-Command (sent to board right before handshake)</span>
+          <div class="input-with-btn">
+            <input id="xfer-pre-cmd" type="text" class="mono" placeholder="e.g. loady 0x80000000  /  loadx  /  rz  (leave blank if already waiting)" />
+            <button type="button" class="btn btn-xs btn-ghost" data-xfer-preset="loady">loady</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-xfer-preset="loadx">loadx</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-xfer-preset="rz">rz</button>
+          </div>
+        </label>
+
+        <div id="xfer-progress-wrap" class="xfer-progress-wrap hidden">
+          <div class="block-head">
+            <span id="xfer-progress-label" class="mono" style="font-size:11px;">Waiting for handshake…</span>
+            <span id="xfer-progress-stats" class="mono muted" style="font-size:11px;">0%</span>
+          </div>
+          <div class="xfer-bar-track"><div id="xfer-bar-fill" class="xfer-bar-fill" style="width:0%"></div></div>
+        </div>
+
+        <div class="modal-foot">
+          <button id="btn-xfer-cancel" type="button" class="btn btn-danger hidden" style="margin-right:auto;">Cancel (CAN)</button>
+          <button type="button" class="btn btn-ghost" data-close="modal-transfer">Close</button>
+          <button id="btn-xfer-start" type="submit" class="btn btn-primary">Start Transfer</button>
+        </div>
+
+        <div class="panel-block" style="margin-top:8px;">
+          <div class="block-head">
+            <span class="block-title">Received Files (Downloads)</span>
+            <button id="btn-xfer-refresh" type="button" class="btn btn-xs btn-ghost">Refresh</button>
+          </div>
+          <div id="xfer-downloads-list" class="activity-list" style="max-height:110px;overflow-y:auto;"></div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/vendor/xterm/lib/xterm.js"></script>
   <script src="/vendor/xterm-fit/lib/addon-fit.js"></script>
