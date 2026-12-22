@@ -25,6 +25,10 @@
     xtermMap: new Map(), // id -> { term, fitAddon, resizeObs, atLineStart }
     activeSessionId: null,
     layout: 'tabs', // 'tabs' | 'split' | 'grid'
+    splitDir: localStorage.getItem('bp_split_dir') === 'vertical' ? 'vertical' : 'horizontal',
+    splitRatio: Math.min(85, Math.max(15, Number(localStorage.getItem('bp_split_ratio')) || 50)),
+    gridColRatio: Math.min(85, Math.max(15, Number(localStorage.getItem('bp_grid_col_ratio')) || 50)),
+    gridRowRatio: Math.min(85, Math.max(15, Number(localStorage.getItem('bp_grid_row_ratio')) || 50)),
     prompts: [],
     guardApprovals: [],
     jobs: [],
@@ -979,10 +983,68 @@
     return all.slice(0, 4);
   }
 
+  function fitAllTerminals() {
+    for (const inst of state.xtermMap.values()) {
+      try {
+        inst.fitAddon?.fit();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function syncSplitDirButton() {
+    const btn = $('#btn-split-dir');
+    if (!btn) return;
+    btn.classList.toggle('hidden', state.layout !== 'split');
+    btn.textContent = state.splitDir === 'vertical' ? '⬍ 上下' : '⬌ 左右';
+  }
+
+  function attachWorkspaceResizer(handle, axis, onRatioChange, onReset) {
+    if (!handle) return;
+    handle.addEventListener('dblclick', () => {
+      onReset();
+      fitAllTerminals();
+    });
+    handle.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const ws = $('#terminal-workspace');
+      if (!ws) return;
+      const rect = ws.getBoundingClientRect();
+      handle.classList.add('dragging');
+      document.body.style.cursor = axis === 'x' ? 'col-resize' : 'row-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (mv) => {
+        const rawPct = axis === 'x'
+          ? ((mv.clientX - rect.left) / Math.max(1, rect.width)) * 100
+          : ((mv.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+        const pct = Math.min(85, Math.max(15, Math.round(rawPct * 10) / 10));
+        onRatioChange(pct);
+        fitAllTerminals();
+      };
+
+      const onUp = () => {
+        handle.classList.remove('dragging');
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        fitAllTerminals();
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  }
+
   function renderWorkspace() {
     disposeAllXterms();
     const ws = $('#terminal-workspace');
     ws.className = `terminal-workspace layout-${state.layout}`;
+    ws.style.gridTemplateColumns = '';
+    ws.style.gridTemplateRows = '';
+    syncSplitDirButton();
     if (state.layout === 'timeline') {
       renderTimelineView();
       return;
@@ -1005,7 +1067,93 @@
       return;
     }
 
-    ws.innerHTML = visible.map((s) => buildPaneHtml(s)).join('');
+    if (state.layout === 'split' && visible.length === 2) {
+      const isVert = state.splitDir === 'vertical';
+      const applySplitTracks = () => {
+        const track = `calc(${state.splitRatio}% - 3px) 6px minmax(0, 1fr)`;
+        if (isVert) {
+          ws.style.gridTemplateColumns = '1fr';
+          ws.style.gridTemplateRows = track;
+        } else {
+          ws.style.gridTemplateColumns = track;
+          ws.style.gridTemplateRows = '1fr';
+        }
+      };
+      applySplitTracks();
+      ws.innerHTML = [
+        buildPaneHtml(visible[0]),
+        `<div class="pane-resizer ${isVert ? 'pane-resizer-h' : 'pane-resizer-v'}" data-pane-resizer="split" title="Drag to resize split (double-click to reset 50%)"></div>`,
+        buildPaneHtml(visible[1]),
+      ].join('');
+      attachWorkspaceResizer(
+        ws.querySelector('[data-pane-resizer="split"]'),
+        isVert ? 'y' : 'x',
+        (pct) => {
+          state.splitRatio = pct;
+          localStorage.setItem('bp_split_ratio', String(pct));
+          applySplitTracks();
+        },
+        () => {
+          state.splitRatio = 50;
+          localStorage.setItem('bp_split_ratio', '50');
+          applySplitTracks();
+        }
+      );
+    } else if (state.layout === 'grid' && visible.length >= 2) {
+      const applyGridTracks = () => {
+        ws.style.gridTemplateColumns = `calc(${state.gridColRatio}% - 3px) 6px minmax(0, 1fr)`;
+        ws.style.gridTemplateRows = visible.length > 2 ? `calc(${state.gridRowRatio}% - 3px) 6px minmax(0, 1fr)` : '1fr';
+      };
+      applyGridTracks();
+      const cells = [
+        [1, 1],
+        [3, 1],
+        [1, 3],
+        [3, 3],
+      ];
+      const paneHtmls = visible.map((s, idx) => {
+        const [col, row] = cells[idx] || [1, 1];
+        return buildPaneHtml(s).replace('<section class="term-pane', `<section style="grid-column:${col};grid-row:${row};" class="term-pane`);
+      });
+      paneHtmls.push('<div class="pane-resizer pane-resizer-v" data-pane-resizer="grid-col" style="grid-column:2;grid-row:1/-1;" title="Drag to resize columns (double-click to reset)"></div>');
+      if (visible.length > 2) {
+        paneHtmls.push('<div class="pane-resizer pane-resizer-h" data-pane-resizer="grid-row" style="grid-row:2;grid-column:1/-1;" title="Drag to resize rows (double-click to reset)"></div>');
+      }
+      ws.innerHTML = paneHtmls.join('');
+      attachWorkspaceResizer(
+        ws.querySelector('[data-pane-resizer="grid-col"]'),
+        'x',
+        (pct) => {
+          state.gridColRatio = pct;
+          localStorage.setItem('bp_grid_col_ratio', String(pct));
+          applyGridTracks();
+        },
+        () => {
+          state.gridColRatio = 50;
+          localStorage.setItem('bp_grid_col_ratio', '50');
+          applyGridTracks();
+        }
+      );
+      if (visible.length > 2) {
+        attachWorkspaceResizer(
+          ws.querySelector('[data-pane-resizer="grid-row"]'),
+          'y',
+          (pct) => {
+            state.gridRowRatio = pct;
+            localStorage.setItem('bp_grid_row_ratio', String(pct));
+            applyGridTracks();
+          },
+          () => {
+            state.gridRowRatio = 50;
+            localStorage.setItem('bp_grid_row_ratio', '50');
+            applyGridTracks();
+          }
+        );
+      }
+    } else {
+      ws.innerHTML = visible.map((s) => buildPaneHtml(s)).join('');
+    }
+
     visible.forEach((s) => {
       const host = ws.querySelector(`[data-xterm="${s.id}"]`);
       if (host) mountXterm(s.id, host);
@@ -1982,6 +2130,12 @@
       });
     });
 
+    $('#btn-split-dir')?.addEventListener('click', () => {
+      state.splitDir = state.splitDir === 'vertical' ? 'horizontal' : 'vertical';
+      localStorage.setItem('bp_split_dir', state.splitDir);
+      renderWorkspace();
+    });
+
     $$('.ctrl-mode-btn').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const mode = btn.dataset.ctrlMode;
@@ -1998,16 +2152,6 @@
         }
       });
     });
-
-    const fitAllTerminals = () => {
-      for (const inst of state.xtermMap.values()) {
-        try {
-          inst.fitAddon?.fit();
-        } catch {
-          // ignore
-        }
-      }
-    };
 
     const toggleSidebar = () => {
       const sb = $('#left-sidebar');
