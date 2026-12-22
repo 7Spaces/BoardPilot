@@ -358,12 +358,38 @@ body.mode-plugin .itab[data-tab="mcp"] {
 /* Left Sidebar */
 .sidebar {
   width: 240px;
-  min-width: 210px;
+  min-width: 160px;
   background: var(--bg-1);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   min-height: 0;
+  flex-shrink: 0;
+}
+
+.sidebar.collapsed {
+  width: 0 !important;
+  min-width: 0 !important;
+  overflow: hidden;
+  border-right: none;
+}
+
+.resizer-v {
+  width: 5px;
+  flex: 0 0 5px;
+  cursor: col-resize;
+  background: transparent;
+  transition: background 0.15s;
+  z-index: 10;
+}
+
+.resizer-v:hover,
+.resizer-v.dragging {
+  background: var(--accent);
+}
+
+.resizer-v.hidden {
+  display: none;
 }
 
 .side-section {

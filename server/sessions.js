@@ -1055,15 +1055,16 @@ class SessionManager {
       displayStr = str;
     }
 
+    const isRawTty = Boolean(options.raw);
     if (s.type === 'virtual-serial' || s.type === 'virtual-telnet') {
-      this._pushEntry(s, source, displayStr);
+      if (!isRawTty) this._pushEntry(s, source, displayStr);
       s.handle.write(payloadBuf.toString('utf8'));
     } else if (s.type === 'serial') {
       s.handle.stdin.write(payloadBuf);
-      this._pushEntry(s, source, displayStr);
+      if (!isRawTty) this._pushEntry(s, source, displayStr);
     } else if (s.type === 'telnet') {
       s.handle.write(payloadBuf);
-      this._pushEntry(s, source, displayStr);
+      if (!isRawTty) this._pushEntry(s, source, displayStr);
     }
 
     return { ok: true, sessionId: id, bytes: payloadBuf.length, source };

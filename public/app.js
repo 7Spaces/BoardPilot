@@ -203,6 +203,21 @@
       if (isPluginMode && $('.itab.active')?.dataset?.tab === 'chat') {
         switchInspectorTab('diag');
       }
+      const savedLeftW = localStorage.getItem('bp_sidebar_width');
+      if (savedLeftW && $('#left-sidebar')) $('#left-sidebar').style.width = `${savedLeftW}px`;
+      const savedRightW = localStorage.getItem('bp_inspector_width');
+      if (savedRightW && $('#inspector-drawer')) $('#inspector-drawer').style.width = `${savedRightW}px`;
+      const savedLeftCol = localStorage.getItem('bp_sidebar_collapsed') === '1';
+      if ($('#left-sidebar')) {
+        $('#left-sidebar').classList.toggle('collapsed', savedLeftCol);
+        $('#resizer-left')?.classList.toggle('hidden', savedLeftCol);
+      }
+      const savedRightCol = localStorage.getItem('bp_inspector_collapsed');
+      const collapseRight = savedRightCol !== null ? savedRightCol === '1' : isPluginMode;
+      if ($('#inspector-drawer')) {
+        $('#inspector-drawer').classList.toggle('collapsed', collapseRight);
+        $('#resizer-right')?.classList.toggle('hidden', collapseRight);
+      }
 
       state.sessions.clear();
       for (const s of payload.sessions || []) {
@@ -714,6 +729,9 @@
     for (let i = 0; i < parts.length; i++) {
       const seg = parts[i];
       const isLast = i === parts.length - 1;
+      if (i === 0 && !isLast && seg.length === 0 && inst.atLineStart) {
+        continue;
+      }
       if (seg.length > 0) {
         if (inst.atLineStart) {
           out += tsPrefix;
@@ -838,16 +856,16 @@
         return;
       }
 
-      const isRaw = Boolean(state.paneRawMode.get(sessionId));
+      const isRaw = state.paneRawMode.has(sessionId) ? state.paneRawMode.get(sessionId) : true;
       if (isRaw) {
         if (data === '\x03') {
-          sendToSession(sessionId, '', { control: 'ctrl-c' });
+          sendToSession(sessionId, '', { control: 'ctrl-c', raw: true });
         } else if (data === '\x04') {
-          sendToSession(sessionId, '', { control: 'ctrl-d' });
+          sendToSession(sessionId, '', { control: 'ctrl-d', raw: true });
         } else if (data === '\r') {
-          sendToSession(sessionId, '', { lineEnding: eol || '\r' });
+          sendToSession(sessionId, '\r', { lineEnding: '', raw: true });
         } else {
-          sendToSession(sessionId, data, { lineEnding: '' });
+          sendToSession(sessionId, data, { lineEnding: '', raw: true });
         }
         return;
       }
@@ -1008,7 +1026,7 @@
     const isSerial = s.type.includes('serial');
     const endpoint = isSerial ? s.config.port : `${s.config.host}:${s.config.port}`;
     const showTs = isShowTs(s.id);
-    const isRaw = Boolean(state.paneRawMode.get(s.id));
+    const isRaw = state.paneRawMode.has(s.id) ? state.paneRawMode.get(s.id) : true;
     const filterVal = state.paneFilters.get(s.id) || '';
     const isDown = s.status === 'disconnected' || s.status === 'error';
 
@@ -1151,12 +1169,13 @@
     });
 
     pane.querySelector(`[data-raw="${sessionId}"]`)?.addEventListener('click', (e) => {
-      const next = !state.paneRawMode.get(sessionId);
+      const cur = state.paneRawMode.has(sessionId) ? state.paneRawMode.get(sessionId) : true;
+      const next = !cur;
       state.paneRawMode.set(sessionId, next);
       e.currentTarget.className = `btn btn-xs ${next ? 'btn-primary' : 'btn-ghost'}`;
       if (next) state.paneDrafts.set(sessionId, '');
       state.xtermMap.get(sessionId)?.term.focus();
-      toast(next ? 'Raw mode ON: keystrokes sent immediately' : 'Line mode ON: press Enter to send');
+      toast(next ? 'Raw TTY mode ON (Tab/Enter/Arrows direct)' : 'Line mode ON (local edit + Enter)');
     });
 
     pane.querySelector(`[data-ts="${sessionId}"]`)?.addEventListener('click', (e) => {
@@ -1270,6 +1289,7 @@
           source: 'user',
           lineEnding: opts.lineEnding !== undefined ? opts.lineEnding : '\r\n',
           hex: Boolean(opts.hex),
+          raw: Boolean(opts.raw),
           control: opts.control,
         })
       );
@@ -1979,18 +1999,76 @@
       });
     });
 
-    $('#btn-toggle-drawer').addEventListener('click', () => {
-      $('#inspector-drawer').classList.toggle('collapsed');
-      setTimeout(() => {
-        for (const inst of state.xtermMap.values()) {
-          try {
-            inst.fitAddon?.fit();
-          } catch {
-            // ignore
-          }
+    const fitAllTerminals = () => {
+      for (const inst of state.xtermMap.values()) {
+        try {
+          inst.fitAddon?.fit();
+        } catch {
+          // ignore
         }
-      }, 60);
-    });
+      }
+    };
+
+    const toggleSidebar = () => {
+      const sb = $('#left-sidebar');
+      if (!sb) return;
+      const next = !sb.classList.contains('collapsed');
+      sb.classList.toggle('collapsed', next);
+      $('#resizer-left')?.classList.toggle('hidden', next);
+      localStorage.setItem('bp_sidebar_collapsed', next ? '1' : '0');
+      setTimeout(fitAllTerminals, 60);
+    };
+
+    const toggleInspector = () => {
+      const dr = $('#inspector-drawer');
+      if (!dr) return;
+      const next = !dr.classList.contains('collapsed');
+      dr.classList.toggle('collapsed', next);
+      $('#resizer-right')?.classList.toggle('hidden', next);
+      localStorage.setItem('bp_inspector_collapsed', next ? '1' : '0');
+      setTimeout(fitAllTerminals, 60);
+    };
+
+    $('#btn-toggle-sidebar')?.addEventListener('click', toggleSidebar);
+    $('#btn-toggle-drawer')?.addEventListener('click', toggleInspector);
+
+    const attachVerticalResizer = (handleId, targetId, side, minW, maxW, storageKey, onDblClick) => {
+      const handle = $(handleId);
+      const target = $(targetId);
+      if (!handle || !target) return;
+      handle.addEventListener('dblclick', onDblClick);
+      handle.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        const startX = e.clientX;
+        const startW = target.getBoundingClientRect().width;
+        handle.classList.add('dragging');
+        document.body.style.cursor = 'col-resize';
+        document.body.style.userSelect = 'none';
+
+        const onMove = (mv) => {
+          const delta = mv.clientX - startX;
+          const nextW = Math.min(maxW, Math.max(minW, side === 'left' ? startW + delta : startW - delta));
+          target.style.width = `${Math.round(nextW)}px`;
+          fitAllTerminals();
+        };
+
+        const onUp = () => {
+          handle.classList.remove('dragging');
+          document.body.style.cursor = '';
+          document.body.style.userSelect = '';
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          localStorage.setItem(storageKey, String(Math.round(target.getBoundingClientRect().width)));
+          fitAllTerminals();
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    };
+
+    attachVerticalResizer('#resizer-left', '#left-sidebar', 'left', 160, 440, 'bp_sidebar_width', toggleSidebar);
+    attachVerticalResizer('#resizer-right', '#inspector-drawer', 'right', 240, 700, 'bp_inspector_width', toggleInspector);
 
     $$('.itab').forEach((tab) => {
       tab.addEventListener('click', () => switchInspectorTab(tab.dataset.tab));

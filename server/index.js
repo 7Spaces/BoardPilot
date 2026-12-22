@@ -199,6 +199,7 @@ function createBoardPilotServer(options = {}) {
       source: req.body.source || 'user',
       lineEnding: req.body.lineEnding !== undefined ? req.body.lineEnding : '\r\n',
       hex: Boolean(req.body.hex),
+      raw: Boolean(req.body.raw),
       control: req.body.control,
     });
   }));
@@ -456,6 +457,7 @@ function createBoardPilotServer(options = {}) {
             source: msg.source || 'user',
             lineEnding: msg.lineEnding !== undefined ? msg.lineEnding : '\r\n',
             hex: Boolean(msg.hex),
+            raw: Boolean(msg.raw),
             control: msg.control,
           });
         } else if (msg.type === 'reconnect' && msg.sessionId) {
