@@ -228,6 +228,7 @@
       for (const s of payload.sessions || []) {
         state.sessions.set(s.id, s);
         if (!state.buffers.has(s.id)) state.buffers.set(s.id, []);
+        recordConnHistory(s);
       }
       if (!state.activeSessionId && state.sessions.size > 0) {
         state.activeSessionId = Array.from(state.sessions.keys())[0];
@@ -286,6 +287,7 @@
       state.sessions.set(payload.id, payload);
       if (!state.buffers.has(payload.id)) state.buffers.set(payload.id, []);
       if (!state.activeSessionId) state.activeSessionId = payload.id;
+      recordConnHistory(payload);
       renderSessions();
       if (!existed) {
         renderWorkspace();
@@ -613,6 +615,140 @@
     });
   }
 
+  // ===== Connection History (persisted in localStorage) =====
+  const CONN_HISTORY_KEY = 'bp_conn_history_v1';
+
+  function loadConnHistory() {
+    try {
+      const list = JSON.parse(localStorage.getItem(CONN_HISTORY_KEY) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveConnHistory(list) {
+    localStorage.setItem(CONN_HISTORY_KEY, JSON.stringify(list.slice(0, 12)));
+  }
+
+  function connHistoryKeyForSession(s) {
+    if (!s || !s.config) return '';
+    if (s.type.includes('serial')) return `serial:${s.config.port}`;
+    return `telnet:${s.config.host}:${s.config.port}`;
+  }
+
+  function recordConnHistory(s) {
+    if (!s || !s.config) return;
+    if (s.id === 'demo-uart0' || String(s.config.port || '').toUpperCase().startsWith('VIRTUAL://')) return;
+    const isSerial = s.type.includes('serial');
+    const key = connHistoryKeyForSession(s);
+    if (!key) return;
+    const item = {
+      key,
+      kind: isSerial ? 'serial' : 'telnet',
+      name: s.name || (isSerial ? s.config.port : `${s.config.host}:${s.config.port}`),
+      port: s.config.port,
+      baudRate: Number(s.config.baudRate || 115200),
+      dataBits: Number(s.config.dataBits || 8),
+      parity: s.config.parity || 'N',
+      stopBits: Number(s.config.stopBits || 1),
+      host: s.config.host || '',
+      virtual: s.type === 'virtual-telnet',
+      lastUsedAt: Date.now(),
+    };
+    const next = [item, ...loadConnHistory().filter((x) => x.key !== key)];
+    saveConnHistory(next);
+  }
+
+  async function connectFromHistory(item) {
+    if (!item) return;
+    try {
+      const existing = Array.from(state.sessions.values()).find((s) => connHistoryKeyForSession(s) === item.key);
+      if (existing) {
+        state.activeSessionId = existing.id;
+        renderSessions();
+        renderWorkspace();
+        return;
+      }
+      if (item.kind === 'serial') {
+        const s = await api('/api/sessions/serial', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: item.name,
+            port: item.port,
+            baudRate: Number(item.baudRate || 115200),
+            dataBits: Number(item.dataBits || 8),
+            parity: item.parity || 'N',
+            stopBits: Number(item.stopBits || 1),
+          }),
+        });
+        state.activeSessionId = s.id;
+        toast(`Connected ${s.name} @ ${item.baudRate}`);
+      } else {
+        const s = await api('/api/sessions/telnet', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: item.name,
+            host: item.host,
+            port: Number(item.port),
+            virtual: Boolean(item.virtual),
+          }),
+        });
+        state.activeSessionId = s.id;
+        toast(`Connected ${s.name}`);
+      }
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function renderConnHistory() {
+    const wrap = $('#conn-history-wrap');
+    const listEl = $('#conn-history-list');
+    if (!wrap || !listEl) return;
+    const history = loadConnHistory();
+    if (history.length === 0) {
+      wrap.classList.add('hidden');
+      listEl.innerHTML = '';
+      return;
+    }
+    wrap.classList.remove('hidden');
+    const activeKeys = new Set(Array.from(state.sessions.values()).map(connHistoryKeyForSession));
+    listEl.innerHTML = history
+      .map((item) => {
+        const isOpen = activeKeys.has(item.key);
+        const sub = item.kind === 'serial'
+          ? `${item.port} · ${item.baudRate}`
+          : `${item.host}:${item.port}`;
+        return `
+          <div class="conn-history-item" data-hist-key="${escapeHtml(item.key)}">
+            <div class="conn-hist-meta" data-hist-connect="${escapeHtml(item.key)}" title="Click to connect ${escapeHtml(sub)}">
+              <div class="conn-hist-name">${escapeHtml(item.name)}</div>
+              <div class="conn-hist-sub">${escapeHtml(sub)}</div>
+            </div>
+            <button class="btn btn-xs ${isOpen ? 'btn-ghost' : 'btn-secondary'}" data-hist-connect="${escapeHtml(item.key)}">${isOpen ? 'Open' : 'Connect'}</button>
+            <button class="s-close" data-hist-del="${escapeHtml(item.key)}" title="Remove from history">&times;</button>
+          </div>
+        `;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-hist-connect]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const item = loadConnHistory().find((x) => x.key === el.dataset.histConnect);
+        if (item) connectFromHistory(item);
+      });
+    });
+    listEl.querySelectorAll('[data-hist-del]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const next = loadConnHistory().filter((x) => x.key !== btn.dataset.histDel);
+        saveConnHistory(next);
+        renderConnHistory();
+      });
+    });
+  }
+
   // ===== Rendering: Sessions Sidebar & Tabbar =====
   function renderSessions() {
     const list = $('#session-list');
@@ -657,6 +793,8 @@
         });
       });
     }
+
+    renderConnHistory();
 
     // Tabbar
     const tabbar = $('#terminal-tabbar');
@@ -2341,6 +2479,13 @@
 
     $('#btn-add-serial').addEventListener('click', openSerialModal);
     $('#btn-add-telnet').addEventListener('click', () => openModal('modal-telnet'));
+    $('#btn-clear-conn-history')?.addEventListener('click', () => {
+      saveConnHistory([]);
+      renderConnHistory();
+      renderWorkspace();
+      toast('Connection history cleared');
+    });
+
     $('#btn-add-virtual-pair').addEventListener('click', async () => {
       try {
         const s = await api('/api/sessions/telnet', {

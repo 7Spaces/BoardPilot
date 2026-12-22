@@ -502,6 +502,76 @@ body.mode-plugin .itab[data-tab="mcp"] {
   background: var(--err-soft);
 }
 
+.conn-history-wrap {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.conn-history-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  margin-bottom: 5px;
+}
+
+.conn-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.conn-history-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+}
+
+.conn-history-item:hover {
+  border-color: var(--accent);
+}
+
+.conn-hist-meta {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.conn-hist-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-hist-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.empty-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 560px;
+  margin-top: 4px;
+}
+
 .macro-add-form {
   display: flex;
   flex-direction: column;

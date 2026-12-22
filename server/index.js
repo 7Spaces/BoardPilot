@@ -472,7 +472,7 @@ function createBoardPilotServer(options = {}) {
   const shouldOpenDemo =
     process.env.NO_DEMO_SESSION !== '1' &&
     !options.noDemoSession &&
-    (runtimeMode !== 'plugin' || process.env.DEMO_SESSION === '1');
+    (process.env.DEMO_SESSION === '1' || options.demoSession === true);
   if (shouldOpenDemo) {
     sessionManager.openSerial({
       id: 'demo-uart0',

@@ -53,7 +53,7 @@ async function main() {
 
   const server = spawn(process.execPath, ['server/index.js'], {
     cwd: path.resolve(__dirname, '..'),
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1' },
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DEMO_SESSION: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
