@@ -36,6 +36,12 @@
           <button id="layout-timeline" class="seg-btn" data-layout="timeline" title="Unified millisecond-aligned multi-core log timeline">Timeline</button>
         </div>
         <button id="btn-split-dir" class="btn btn-xs btn-ghost hidden" title="Toggle Split Direction (Left/Right vs Top/Bottom)">⬌ 左右</button>
+        <button id="btn-split-swap" class="btn btn-xs btn-ghost hidden" title="Swap Left/Right (or Top/Bottom) Serial Panes">⇄ 互换</button>
+        <div id="split-ratio-presets" class="segmented hidden" role="group" aria-label="Split Ratio Presets" title="Quick split ratio (or drag the divider freely)">
+          <button class="seg-btn split-preset-btn" data-split-ratio="70">7:3</button>
+          <button class="seg-btn split-preset-btn" data-split-ratio="50">1:1</button>
+          <button class="seg-btn split-preset-btn" data-split-ratio="30">3:7</button>
+        </div>
         <div class="segmented" id="control-mode-bar" role="group" aria-label="AI Control Mode" title="User vs AI Terminal Control Mode">
           <button class="ctrl-mode-btn" data-ctrl-mode="manual" title="Manual: User read/write, AI read-only">Manual</button>
           <button class="ctrl-mode-btn active" data-ctrl-mode="collaborative" title="Collaborative: Shared I/O with session locks during flash/reboot">Collab</button>
@@ -85,6 +91,15 @@
         <section class="side-section">
           <div class="side-header">
             <h2>Quick Macros</h2>
+            <button id="btn-add-macro" class="btn btn-xs btn-secondary" title="Add custom quick command">+ Macro</button>
+          </div>
+          <div id="macro-add-form" class="macro-add-form hidden">
+            <input id="macro-new-label" type="text" placeholder="Name (e.g. Mem)" />
+            <input id="macro-new-cmd" type="text" placeholder="Command (e.g. free -m)" />
+            <div class="btn-row">
+              <button id="macro-save-btn" type="button" class="btn btn-xs btn-primary">Save</button>
+              <button id="macro-cancel-btn" type="button" class="btn btn-xs btn-ghost">Cancel</button>
+            </div>
           </div>
           <div id="macro-list" class="macro-grid"></div>
         </section>

@@ -24,6 +24,7 @@
     paneRawMode: new Map(), // id -> boolean
     xtermMap: new Map(), // id -> { term, fitAddon, resizeObs, atLineStart }
     activeSessionId: null,
+    sessionOrder: [],
     layout: 'tabs', // 'tabs' | 'split' | 'grid'
     splitDir: localStorage.getItem('bp_split_dir') === 'vertical' ? 'vertical' : 'horizontal',
     splitRatio: Math.min(85, Math.max(15, Number(localStorage.getItem('bp_split_ratio')) || 50)),
@@ -565,17 +566,49 @@
         ? `build: ${proj.buildCmd || '(AI auto)'}\nflash: ${proj.flashCmd || '(AI auto)'}`
         : 'AI Auto-Discovery Mode: AI inspects your project files and runs board-specific build/flash commands via boardpilot_run_command.';
 
+    const customKey = 'bp_custom_macros_v1';
+    const loadCustomMap = () => {
+      try {
+        return JSON.parse(localStorage.getItem(customKey) || '{}') || {};
+      } catch {
+        return {};
+      }
+    };
+    const allCustom = loadCustomMap();
+    const projCustom = Array.isArray(allCustom[proj.id]) ? allCustom[proj.id] : [];
+    const builtIn = (proj.macros || []).map((m) => ({ ...m, custom: false }));
+    const customList = projCustom.map((m) => ({ ...m, custom: true }));
+    const macros = [...builtIn, ...customList];
+
     const macroList = $('#macro-list');
-    macroList.innerHTML = (proj.macros || [])
+    macroList.innerHTML = macros
       .map(
-        (m) =>
-          `<button class="macro-btn" data-cmd="${escapeHtml(m.cmd)}">${escapeHtml(m.label)}</button>`
+        (m) => `
+          <span class="macro-item">
+            <button class="macro-btn" data-cmd="${escapeHtml(m.cmd)}" title="${escapeHtml(m.cmd)}">${escapeHtml(m.label)}</button>
+            ${m.custom ? `<button class="macro-del" data-macro-del="${escapeHtml(m.id)}" title="Delete custom macro">×</button>` : ''}
+          </span>`
       )
       .join('');
     macroList.querySelectorAll('.macro-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!state.activeSessionId) return toast('Open a session first', true);
-        sendToSession(state.activeSessionId, btn.dataset.cmd);
+        const isRaw = state.paneRawMode.has(state.activeSessionId)
+          ? state.paneRawMode.get(state.activeSessionId)
+          : true;
+        sendToSession(state.activeSessionId, btn.dataset.cmd, {
+          lineEnding: isRaw ? '\r' : '\r\n',
+        });
+      });
+    });
+    macroList.querySelectorAll('[data-macro-del]').forEach((delBtn) => {
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = delBtn.dataset.macroDel;
+        const map = loadCustomMap();
+        map[proj.id] = (map[proj.id] || []).filter((m) => m.id !== id);
+        localStorage.setItem(customKey, JSON.stringify(map));
+        renderProjectMeta();
       });
     });
   }
@@ -977,8 +1010,18 @@
   }
 
   // ===== Rendering: Multi-Terminal Workspace =====
+  function getOrderedSessions() {
+    const ids = Array.from(state.sessions.keys());
+    const validOrder = state.sessionOrder.filter((id) => state.sessions.has(id));
+    for (const id of ids) {
+      if (!validOrder.includes(id)) validOrder.push(id);
+    }
+    state.sessionOrder = validOrder;
+    return validOrder.map((id) => state.sessions.get(id)).filter(Boolean);
+  }
+
   function getVisibleSessions() {
-    const all = Array.from(state.sessions.values());
+    const all = getOrderedSessions();
     if (all.length === 0) return [];
     if (state.layout === 'tabs') {
       const active = state.sessions.get(state.activeSessionId) || all[0];
@@ -1000,17 +1043,31 @@
     }
   }
 
-  function syncSplitDirButton() {
-    const btn = $('#btn-split-dir');
-    if (!btn) return;
-    btn.classList.toggle('hidden', state.layout !== 'split');
-    btn.textContent = state.splitDir === 'vertical' ? '⬍ 上下' : '⬌ 左右';
+  function syncSplitControls() {
+    const isSplit = state.layout === 'split';
+    const dirBtn = $('#btn-split-dir');
+    if (dirBtn) {
+      dirBtn.classList.toggle('hidden', !isSplit);
+      dirBtn.textContent = state.splitDir === 'vertical' ? '⬍ 上下' : '⬌ 左右';
+    }
+    const swapBtn = $('#btn-split-swap');
+    if (swapBtn) {
+      swapBtn.classList.toggle('hidden', !isSplit || state.sessions.size < 2);
+    }
+    const presets = $('#split-ratio-presets');
+    if (presets) {
+      presets.classList.toggle('hidden', !isSplit);
+      presets.querySelectorAll('.split-preset-btn').forEach((b) => {
+        b.classList.toggle('active', Math.abs(Number(b.dataset.splitRatio) - state.splitRatio) < 1);
+      });
+    }
   }
 
   function attachWorkspaceResizer(handle, axis, onRatioChange, onReset) {
     if (!handle) return;
     handle.addEventListener('dblclick', () => {
       onReset();
+      syncSplitControls();
       fitAllTerminals();
     });
     handle.addEventListener('mousedown', (e) => {
@@ -1028,6 +1085,7 @@
           : ((mv.clientY - rect.top) / Math.max(1, rect.height)) * 100;
         const pct = Math.min(85, Math.max(15, Math.round(rawPct * 10) / 10));
         onRatioChange(pct);
+        syncSplitControls();
         fitAllTerminals();
       };
 
@@ -1051,7 +1109,7 @@
     ws.className = `terminal-workspace layout-${state.layout}`;
     ws.style.gridTemplateColumns = '';
     ws.style.gridTemplateRows = '';
-    syncSplitDirButton();
+    syncSplitControls();
     if (state.layout === 'timeline') {
       renderTimelineView();
       return;
@@ -1077,7 +1135,7 @@
     if (state.layout === 'split' && visible.length === 2) {
       const isVert = state.splitDir === 'vertical';
       const applySplitTracks = () => {
-        const track = `calc(${state.splitRatio}% - 3px) 6px minmax(0, 1fr)`;
+        const track = `calc(${state.splitRatio}% - 4px) 8px minmax(0, 1fr)`;
         if (isVert) {
           ws.style.gridTemplateColumns = '1fr';
           ws.style.gridTemplateRows = track;
@@ -1108,8 +1166,8 @@
       );
     } else if (state.layout === 'grid' && visible.length >= 2) {
       const applyGridTracks = () => {
-        ws.style.gridTemplateColumns = `calc(${state.gridColRatio}% - 3px) 6px minmax(0, 1fr)`;
-        ws.style.gridTemplateRows = visible.length > 2 ? `calc(${state.gridRowRatio}% - 3px) 6px minmax(0, 1fr)` : '1fr';
+        ws.style.gridTemplateColumns = `calc(${state.gridColRatio}% - 4px) 8px minmax(0, 1fr)`;
+        ws.style.gridTemplateRows = visible.length > 2 ? `calc(${state.gridRowRatio}% - 4px) 8px minmax(0, 1fr)` : '1fr';
       };
       applyGridTracks();
       const cells = [
@@ -2129,10 +2187,10 @@
     $('#btn-new-project').addEventListener('click', () => openModal('modal-project'));
     $('#btn-settings').addEventListener('click', openSettingsModal);
 
-    $$('.seg-btn').forEach((btn) => {
+    $$('[data-layout]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.layout = btn.dataset.layout;
-        $$('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        $$('[data-layout]').forEach((b) => b.classList.toggle('active', b === btn));
         renderWorkspace();
       });
     });
@@ -2141,6 +2199,62 @@
       state.splitDir = state.splitDir === 'vertical' ? 'horizontal' : 'vertical';
       localStorage.setItem('bp_split_dir', state.splitDir);
       renderWorkspace();
+    });
+
+    $('#btn-split-swap')?.addEventListener('click', () => {
+      const ordered = getOrderedSessions();
+      if (ordered.length < 2) return;
+      const [a, b, ...rest] = ordered.map((s) => s.id);
+      state.sessionOrder = [b, a, ...rest];
+      renderSessions();
+      renderWorkspace();
+    });
+
+    $$('.split-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pct = Math.min(85, Math.max(15, Number(btn.dataset.splitRatio) || 50));
+        state.splitRatio = pct;
+        localStorage.setItem('bp_split_ratio', String(pct));
+        renderWorkspace();
+      });
+    });
+
+    $('#btn-add-macro')?.addEventListener('click', () => {
+      const form = $('#macro-add-form');
+      if (!form) return;
+      form.classList.toggle('hidden');
+      if (!form.classList.contains('hidden')) {
+        $('#macro-new-label')?.focus();
+      }
+    });
+
+    $('#macro-cancel-btn')?.addEventListener('click', () => {
+      $('#macro-add-form')?.classList.add('hidden');
+    });
+
+    $('#macro-save-btn')?.addEventListener('click', () => {
+      const proj = getActiveProject();
+      if (!proj) return toast('No active project', true);
+      const labelEl = $('#macro-new-label');
+      const cmdEl = $('#macro-new-cmd');
+      const cmd = (cmdEl?.value || '').trim();
+      const label = (labelEl?.value || '').trim() || cmd;
+      if (!cmd) return toast('Enter a command', true);
+      const customKey = 'bp_custom_macros_v1';
+      let map = {};
+      try {
+        map = JSON.parse(localStorage.getItem(customKey) || '{}') || {};
+      } catch {
+        map = {};
+      }
+      if (!Array.isArray(map[proj.id])) map[proj.id] = [];
+      map[proj.id].push({ id: `cm-${Date.now()}`, label, cmd });
+      localStorage.setItem(customKey, JSON.stringify(map));
+      if (labelEl) labelEl.value = '';
+      if (cmdEl) cmdEl.value = '';
+      $('#macro-add-form')?.classList.add('hidden');
+      renderProjectMeta();
+      toast(`Added macro: ${label}`);
     });
 
     $$('.ctrl-mode-btn').forEach((btn) => {

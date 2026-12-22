@@ -502,17 +502,47 @@ body.mode-plugin .itab[data-tab="mcp"] {
   background: var(--err-soft);
 }
 
+.macro-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-0);
+}
+
+.macro-add-form input {
+  width: 100%;
+  padding: 4px 7px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
 .macro-grid {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
 }
 
-.macro-btn {
-  padding: 4px 8px;
+.macro-item {
+  display: inline-flex;
+  align-items: center;
   border-radius: 5px;
   border: 1px solid var(--border-strong);
   background: var(--bg-2);
+  overflow: hidden;
+}
+
+.macro-item:hover {
+  border-color: var(--accent);
+}
+
+.macro-btn {
+  padding: 4px 8px;
+  border: none;
+  background: transparent;
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -520,8 +550,21 @@ body.mode-plugin .itab[data-tab="mcp"] {
 }
 
 .macro-btn:hover {
-  border-color: var(--accent);
   color: var(--accent);
+}
+
+.macro-del {
+  padding: 3px 5px 3px 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.macro-del:hover {
+  color: var(--err-color);
 }
 
 .meta-label {
@@ -612,43 +655,67 @@ body.mode-plugin .itab[data-tab="mcp"] {
   transition: background 0.15s;
 }
 
+.pane-resizer::before {
+  content: '';
+  position: absolute;
+  background: var(--border);
+  opacity: 0.7;
+  transition: background 0.15s, opacity 0.15s;
+}
+
 .pane-resizer::after {
   content: '';
   position: absolute;
   border-radius: 999px;
-  background: var(--border-strong);
-  opacity: 0.45;
+  background: var(--text-dim);
+  opacity: 0.85;
   transition: background 0.15s, opacity 0.15s;
 }
 
 .pane-resizer-v {
-  width: 6px;
+  width: 8px;
   height: 100%;
   cursor: col-resize;
+}
+
+.pane-resizer-v::before {
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
 }
 
 .pane-resizer-v::after {
   top: 50%;
   left: 2px;
-  width: 2px;
-  height: 28px;
+  width: 4px;
+  height: 36px;
   transform: translateY(-50%);
 }
 
 .pane-resizer-h {
-  height: 6px;
+  height: 8px;
   width: 100%;
   cursor: row-resize;
+}
+
+.pane-resizer-h::before {
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 2px;
 }
 
 .pane-resizer-h::after {
   left: 50%;
   top: 2px;
-  height: 2px;
-  width: 28px;
+  height: 4px;
+  width: 36px;
   transform: translateX(-50%);
 }
 
+.pane-resizer:hover::before,
+.pane-resizer.dragging::before,
 .pane-resizer:hover::after,
 .pane-resizer.dragging::after {
   background: var(--accent);
@@ -742,7 +809,8 @@ body.mode-plugin .itab[data-tab="mcp"] {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .term-search {
