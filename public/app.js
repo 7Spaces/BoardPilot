@@ -728,6 +728,9 @@
       return `${colorOpen}${raw}${colorClose}`;
     }
 
+    // Preserve [HH:mm:ss.SSS] prefix when device uses lone \r to redraw the current line (e.g. Tab completion / progress bar)
+    raw = raw.replace(/\r(?!\n)/g, `\r${tsPrefix}`);
+
     const parts = raw.split('\r\n');
     let out = '';
     for (let i = 0; i < parts.length; i++) {
@@ -955,6 +958,10 @@
         }
         state.paneDrafts.set(sessionId, last);
         if (last) term.write(`\x1b[32m${last}\x1b[0m`);
+        return;
+      }
+
+      if (data === '\t') {
         return;
       }
 
