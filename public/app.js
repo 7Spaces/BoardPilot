@@ -799,16 +799,19 @@
 
     // Tabbar
     const tabbar = $('#terminal-tabbar');
-    tabbar.innerHTML = sessions
-      .map(
-        (s) => `
+    tabbar.innerHTML =
+      sessions
+        .map(
+          (s) => `
         <button class="term-tab ${s.id === state.activeSessionId ? 'active' : ''}" data-sid="${escapeHtml(s.id)}">
           <span class="s-dot ${escapeHtml(s.status)}"></span>
           <span>${escapeHtml(s.name)}</span>
         </button>
       `
-      )
-      .join('');
+        )
+        .join('') +
+      `<button id="tabbar-add-serial" class="term-tab-add" title="再开一个串口 (+ Serial)">+</button>` +
+      `<button id="tabbar-add-telnet" class="term-tab-add term-tab-add-sub" title="打开 Telnet (+ Telnet)">+ Telnet</button>`;
     tabbar.querySelectorAll('.term-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
         state.activeSessionId = tab.dataset.sid;
@@ -816,6 +819,8 @@
         renderWorkspace();
       });
     });
+    tabbar.querySelector('#tabbar-add-serial')?.addEventListener('click', openSerialModal);
+    tabbar.querySelector('#tabbar-add-telnet')?.addEventListener('click', () => openModal('modal-telnet'));
 
     const testSessSel = $('#test-session-select');
     if (testSessSel) {

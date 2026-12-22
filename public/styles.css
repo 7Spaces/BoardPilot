@@ -707,6 +707,38 @@ body.mode-plugin .itab[data-tab="mcp"] {
   border-color: var(--border);
 }
 
+.term-tab-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  margin-left: 4px;
+  margin-bottom: 3px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.term-tab-add:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.term-tab-add-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
 .terminal-workspace {
   flex: 1;
   min-height: 0;
