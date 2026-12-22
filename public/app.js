@@ -1183,6 +1183,8 @@
 
   function syncSplitControls() {
     const isSplit = state.layout === 'split';
+    const isGrid = state.layout === 'grid';
+    const isMulti = isSplit || isGrid;
     const dirBtn = $('#btn-split-dir');
     if (dirBtn) {
       dirBtn.classList.toggle('hidden', !isSplit);
@@ -1190,14 +1192,23 @@
     }
     const swapBtn = $('#btn-split-swap');
     if (swapBtn) {
-      swapBtn.classList.toggle('hidden', !isSplit || state.sessions.size < 2);
+      swapBtn.classList.toggle('hidden', !isMulti || state.sessions.size < 2);
+      swapBtn.textContent = isGrid && state.sessions.size > 2 ? '⇄ 轮换' : '⇄ 互换';
     }
     const presets = $('#split-ratio-presets');
     if (presets) {
-      presets.classList.toggle('hidden', !isSplit);
+      presets.classList.toggle('hidden', !isMulti);
+      const curColRatio = isGrid ? state.gridColRatio : state.splitRatio;
       presets.querySelectorAll('.split-preset-btn').forEach((b) => {
-        b.classList.toggle('active', Math.abs(Number(b.dataset.splitRatio) - state.splitRatio) < 1);
+        b.classList.toggle('active', Math.abs(Number(b.dataset.splitRatio) - curColRatio) < 1);
       });
+    }
+    const rowBtn = $('#btn-grid-row-preset');
+    if (rowBtn) {
+      rowBtn.classList.toggle('hidden', !isGrid || state.sessions.size <= 2);
+      const r = Math.round(state.gridRowRatio);
+      const label = r === 50 ? '1:1' : r >= 65 ? '7:3' : r <= 35 ? '3:7' : `${r}:${100 - r}`;
+      rowBtn.textContent = `行 ${label}`;
     }
   }
 
@@ -2342,8 +2353,16 @@
     $('#btn-split-swap')?.addEventListener('click', () => {
       const ordered = getOrderedSessions();
       if (ordered.length < 2) return;
-      const [a, b, ...rest] = ordered.map((s) => s.id);
-      state.sessionOrder = [b, a, ...rest];
+      const ids = ordered.map((s) => s.id);
+      if (state.layout === 'grid' && ids.length > 2) {
+        const visibleCount = Math.min(4, ids.length);
+        const head = ids.slice(0, visibleCount);
+        const rotated = [...head.slice(1), head[0]];
+        state.sessionOrder = [...rotated, ...ids.slice(visibleCount)];
+      } else {
+        const [a, b, ...rest] = ids;
+        state.sessionOrder = [b, a, ...rest];
+      }
       renderSessions();
       renderWorkspace();
     });
@@ -2351,10 +2370,27 @@
     $$('.split-preset-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const pct = Math.min(85, Math.max(15, Number(btn.dataset.splitRatio) || 50));
-        state.splitRatio = pct;
-        localStorage.setItem('bp_split_ratio', String(pct));
+        if (state.layout === 'grid') {
+          state.gridColRatio = pct;
+          localStorage.setItem('bp_grid_col_ratio', String(pct));
+          if (pct === 50) {
+            state.gridRowRatio = 50;
+            localStorage.setItem('bp_grid_row_ratio', '50');
+          }
+        } else {
+          state.splitRatio = pct;
+          localStorage.setItem('bp_split_ratio', String(pct));
+        }
         renderWorkspace();
       });
+    });
+
+    $('#btn-grid-row-preset')?.addEventListener('click', () => {
+      const r = Math.round(state.gridRowRatio);
+      const next = r === 50 ? 70 : r > 50 ? 30 : 50;
+      state.gridRowRatio = next;
+      localStorage.setItem('bp_grid_row_ratio', String(next));
+      renderWorkspace();
     });
 
     $('#btn-add-macro')?.addEventListener('click', () => {
