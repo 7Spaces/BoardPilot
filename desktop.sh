@@ -13,4 +13,10 @@ if [ ! -d node_modules ]; then
 fi
 
 echo "[BoardPilot] Launching Desktop App ..."
-exec npm run desktop
+if [ -x "node_modules/.bin/electron" ]; then
+  exec "node_modules/.bin/electron" .
+elif command -v electron >/dev/null 2>&1; then
+  exec electron .
+else
+  exec npm run desktop
+fi

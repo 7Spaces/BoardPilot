@@ -14,8 +14,25 @@ if not exist node_modules (
   call npm install --omit=dev
 )
 
-echo [BoardPilot] Launching Desktop App ...
+if exist "node_modules\.bin\electron.cmd" (
+  echo [BoardPilot] Launching Desktop App ...
+  call "node_modules\.bin\electron.cmd" .
+  goto :after_launch
+)
+
+where electron >nul 2>nul
+if %errorlevel% equ 0 (
+  echo [BoardPilot] Launching Desktop App ...
+  call electron .
+  goto :after_launch
+)
+
+echo [BoardPilot] Electron not cached locally. Downloading electron@35 via npx...
+echo [BoardPilot] Tip: On slow networks, run once:
+echo   set ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ^&^& npm install --no-save electron@35
 call npm run desktop
+
+:after_launch
 if %errorlevel% neq 0 (
   echo [BoardPilot] Desktop App exited with error %errorlevel%.
   pause
