@@ -84,21 +84,24 @@ html, body {
 
 /* Top Bar */
 .topbar {
-  height: 48px;
-  min-height: 48px;
+  min-height: 44px;
   background: var(--bg-1);
   border-bottom: 1px solid var(--border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
-  gap: 12px;
+  padding: 5px 10px;
+  gap: 6px 10px;
 }
 
 .topbar-left, .topbar-center, .topbar-right {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .brand {
@@ -159,7 +162,8 @@ html, body {
 }
 
 .select-compact {
-  min-width: 190px;
+  min-width: 120px;
+  max-width: 200px;
 }
 
 .btn {

@@ -212,7 +212,8 @@
       if (savedLeftW && $('#left-sidebar')) $('#left-sidebar').style.width = `${savedLeftW}px`;
       const savedRightW = localStorage.getItem('bp_inspector_width');
       if (savedRightW && $('#inspector-drawer')) $('#inspector-drawer').style.width = `${savedRightW}px`;
-      const savedLeftCol = localStorage.getItem('bp_sidebar_collapsed') === '1';
+      const savedLeftRaw = localStorage.getItem('bp_sidebar_collapsed');
+      const savedLeftCol = savedLeftRaw !== null ? savedLeftRaw === '1' : window.innerWidth <= 900;
       if ($('#left-sidebar')) {
         $('#left-sidebar').classList.toggle('collapsed', savedLeftCol);
         $('#resizer-left')?.classList.toggle('hidden', savedLeftCol);
@@ -2535,13 +2536,13 @@
       }
     });
 
-    $('#btn-rescan-ports').addEventListener('click', scanPorts);
-    $('#btn-quick-build').addEventListener('click', runBuild);
-    $('#btn-quick-flash').addEventListener('click', runFlash);
-    $('#btn-quick-verify').addEventListener('click', runVerify);
-    $('#btn-panel-build').addEventListener('click', runBuild);
-    $('#btn-panel-flash').addEventListener('click', runFlash);
-    $('#btn-panel-verify').addEventListener('click', runVerify);
+    $('#btn-rescan-ports')?.addEventListener('click', scanPorts);
+    $('#btn-quick-build')?.addEventListener('click', runBuild);
+    $('#btn-quick-flash')?.addEventListener('click', runFlash);
+    $('#btn-quick-verify')?.addEventListener('click', runVerify);
+    $('#btn-panel-build')?.addEventListener('click', runBuild);
+    $('#btn-panel-flash')?.addEventListener('click', runFlash);
+    $('#btn-panel-verify')?.addEventListener('click', runVerify);
     $('#btn-run-diag').addEventListener('click', runDiagnostics);
     $('#btn-diag-ask-ai')?.addEventListener('click', () => {
       const parts = [];
