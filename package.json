@@ -27,6 +27,8 @@
     "stop.bat",
     "restart.sh",
     "restart.bat",
+    "desktop.sh",
+    "desktop.bat",
     "README.md",
     "LICENSE"
   ],
