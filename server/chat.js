@@ -94,16 +94,22 @@ function findBinary(name) {
  * its underlying Node.js entry script so we can spawn Node directly with shell:false
  * (avoids ENOENT on extensionless shims, Node 22 EINVAL on .cmd, and cmd.exe newline/quote mangling).
  */
-function parseNpmCmdShim(cmdPath) {
+function parseNpmCmdShim(shimPath) {
   try {
-    const content = fs.readFileSync(cmdPath, 'utf8');
-    const dir = path.dirname(cmdPath);
-    const jsMatch = content.match(/"?%(?:~?dp0)%[\\/]([^"\r\n]+\.(?:[cm]?js))"?/i);
+    const content = fs.readFileSync(shimPath, 'utf8');
+    const dir = path.dirname(shimPath);
+    // Match both Windows .cmd shims ("%dp0%\node_modules\...\*.js" or "%~dp0node_modules\...\*.js")
+    // and POSIX npm sh shims ("$basedir/node_modules/.../*.js")
+    const jsMatch =
+      content.match(/"?(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+\.(?:[cm]?js))"?/i) ||
+      content.match(/"?\$basedir[\\/]([^"\r\n]+\.(?:[cm]?js))"?/i);
     if (jsMatch) {
       const target = path.join(dir, jsMatch[1].replace(/[\\/]+/g, path.sep));
       if (fs.existsSync(target)) return { kind: 'node', target };
     }
-    const exeMatch = content.match(/"?%(?:~?dp0)%[\\/]([^"\r\n]+\.exe)"?/i);
+    const exeMatch =
+      content.match(/"?(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+\.exe)"?/i) ||
+      content.match(/"?\$basedir[\\/]([^"\r\n]+\.exe)"?/i);
     if (exeMatch) {
       const target = path.join(dir, exeMatch[1].replace(/[\\/]+/g, path.sep));
       if (fs.existsSync(target) && path.basename(target).toLowerCase() !== 'node.exe') {
@@ -133,7 +139,7 @@ function resolveSpawnCommand(binPath, args = [], extraEnv = {}, platform = proce
     }
 
     const finalExt = path.extname(resolvedBin).toLowerCase();
-    if (finalExt === '.cmd' || finalExt === '.bat') {
+    if (finalExt === '.cmd' || finalExt === '.bat' || !finalExt) {
       const shim = parseNpmCmdShim(resolvedBin);
       if (shim && shim.kind === 'exe') {
         return {
@@ -162,12 +168,14 @@ function resolveSpawnCommand(binPath, args = [], extraEnv = {}, platform = proce
           env: envOut,
         };
       }
-      return {
-        cmd: resolvedBin,
-        args,
-        shell: true,
-        env: { ...extraEnv },
-      };
+      if (finalExt === '.cmd' || finalExt === '.bat') {
+        return {
+          cmd: resolvedBin,
+          args,
+          shell: true,
+          env: { ...extraEnv },
+        };
+      }
     }
   }
 

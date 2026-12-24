@@ -753,6 +753,19 @@ async function main() {
       assert.strictEqual(spec.shell, false);
       assert.strictEqual(spec.args[0], jsFile);
       assert.strictEqual(spec.args[1], 'exec');
+
+      // Also verify %~dp0 without closing % and extensionless $basedir sh shim fallback
+      fs.unlinkSync(cmdFile);
+      const shFile = path.join(tmpDir, 'codex');
+      fs.writeFileSync(shFile, '#!/bin/sh\nexec node "$basedir/node_modules/@openai/codex/bin/codex.js" "$@"\n', 'utf8');
+      const specSh = resolveSpawnCommand(shFile, ['exec', 'hi'], {}, 'win32');
+      assert.strictEqual(specSh.shell, false);
+      assert.strictEqual(specSh.args[0], jsFile);
+
+      fs.writeFileSync(cmdFile, '@ECHO off\r\nnode "%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n', 'utf8');
+      const specDp0 = resolveSpawnCommand(cmdFile, ['exec', 'hi'], {}, 'win32');
+      assert.strictEqual(specDp0.shell, false);
+      assert.strictEqual(specDp0.args[0], jsFile);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
