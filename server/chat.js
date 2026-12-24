@@ -28,6 +28,31 @@ const DEFAULT_MODELS = {
   ],
 };
 
+function pickBestBinaryCandidate(candidates, platform = process.platform) {
+  const list = (candidates || []).map((s) => String(s || '').trim()).filter(Boolean);
+  if (list.length === 0) return null;
+  if (platform !== 'win32') return list[0];
+
+  const rank = (p) => {
+    const ext = path.extname(p).toLowerCase();
+    if (ext === '.exe') return 0;
+    if (ext === '.cmd') return 1;
+    if (ext === '.bat') return 2;
+    if (ext === '.com') return 3;
+    return 9; // extensionless POSIX sh shim (e.g. npm\codex) cannot be executed by Windows CreateProcess
+  };
+
+  const sorted = [...list].sort((a, b) => rank(a) - rank(b));
+  const best = sorted[0];
+  // If only an extensionless shim was returned, check if sibling .exe / .cmd exists
+  if (rank(best) === 9) {
+    for (const ext of ['.exe', '.cmd', '.bat']) {
+      if (fs.existsSync(`${best}${ext}`)) return `${best}${ext}`;
+    }
+  }
+  return best;
+}
+
 function findBinary(name) {
   const isWin = process.platform === 'win32';
   const whichCmd = isWin ? 'where' : 'which';
@@ -37,8 +62,8 @@ function findBinary(name) {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
     }).trim();
-    const first = out.split(/\r?\n/)[0]?.trim();
-    if (first) return first;
+    const chosen = pickBestBinaryCandidate(out.split(/\r?\n/));
+    if (chosen) return chosen;
   } catch {
     // try common install paths (especially macOS GUI apps where PATH is minimal)
   }
@@ -47,6 +72,7 @@ function findBinary(name) {
     ? [
         path.join(os.homedir(), 'AppData', 'Roaming', 'npm', `${name}.cmd`),
         path.join(os.homedir(), '.local', 'bin', `${name}.exe`),
+        path.join(os.homedir(), 'AppData', 'Local', 'Programs', name, `${name}.exe`),
       ]
     : [
         `/opt/homebrew/bin/${name}`,
@@ -61,6 +87,96 @@ function findBinary(name) {
     if (fs.existsSync(p)) return p;
   }
   return null;
+}
+
+/**
+ * Parse an npm/pnpm/yarn Windows .cmd shim (e.g. C:\Users\...\npm\codex.cmd) to find
+ * its underlying Node.js entry script so we can spawn Node directly with shell:false
+ * (avoids ENOENT on extensionless shims, Node 22 EINVAL on .cmd, and cmd.exe newline/quote mangling).
+ */
+function parseNpmCmdShim(cmdPath) {
+  try {
+    const content = fs.readFileSync(cmdPath, 'utf8');
+    const dir = path.dirname(cmdPath);
+    const jsMatch = content.match(/"?%(?:~?dp0)%[\\/]([^"\r\n]+\.(?:[cm]?js))"?/i);
+    if (jsMatch) {
+      const target = path.join(dir, jsMatch[1].replace(/[\\/]+/g, path.sep));
+      if (fs.existsSync(target)) return { kind: 'node', target };
+    }
+    const exeMatch = content.match(/"?%(?:~?dp0)%[\\/]([^"\r\n]+\.exe)"?/i);
+    if (exeMatch) {
+      const target = path.join(dir, exeMatch[1].replace(/[\\/]+/g, path.sep));
+      if (fs.existsSync(target) && path.basename(target).toLowerCase() !== 'node.exe') {
+        return { kind: 'exe', target };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSpawnCommand(binPath, args = [], extraEnv = {}, platform = process.platform) {
+  const isWin = platform === 'win32';
+  let resolvedBin = binPath;
+
+  if (isWin && resolvedBin) {
+    const ext = path.extname(resolvedBin).toLowerCase();
+    // Guard against stale extensionless npm shims (e.g. ...\npm\codex)
+    if (!ext) {
+      for (const candidateExt of ['.exe', '.cmd', '.bat']) {
+        if (fs.existsSync(`${resolvedBin}${candidateExt}`)) {
+          resolvedBin = `${resolvedBin}${candidateExt}`;
+          break;
+        }
+      }
+    }
+
+    const finalExt = path.extname(resolvedBin).toLowerCase();
+    if (finalExt === '.cmd' || finalExt === '.bat') {
+      const shim = parseNpmCmdShim(resolvedBin);
+      if (shim && shim.kind === 'exe') {
+        return {
+          cmd: shim.target,
+          args,
+          shell: false,
+          env: { ...extraEnv },
+        };
+      }
+      if (shim && shim.kind === 'node') {
+        const localNode = path.join(path.dirname(resolvedBin), 'node.exe');
+        let nodeBin = fs.existsSync(localNode) ? localNode : null;
+        const envOut = { ...extraEnv };
+        if (!nodeBin) {
+          if (!process.versions.electron) {
+            nodeBin = process.execPath;
+          } else {
+            nodeBin = findBinary('node') || process.execPath;
+            if (nodeBin === process.execPath) envOut.ELECTRON_RUN_AS_NODE = '1';
+          }
+        }
+        return {
+          cmd: nodeBin,
+          args: [shim.target, ...args],
+          shell: false,
+          env: envOut,
+        };
+      }
+      return {
+        cmd: resolvedBin,
+        args,
+        shell: true,
+        env: { ...extraEnv },
+      };
+    }
+  }
+
+  return {
+    cmd: resolvedBin,
+    args,
+    shell: false,
+    env: { ...extraEnv },
+  };
 }
 
 function detectWslDistros() {
@@ -84,9 +200,13 @@ function detectWslDistros() {
 function probeModelsForAgy(agyBin) {
   if (!agyBin) return DEFAULT_MODELS.agy;
   try {
-    const out = execFileSync(agyBin, ['models', '--json'], {
+    const spec = resolveSpawnCommand(agyBin, ['models', '--json'], process.env);
+    const out = execFileSync(spec.cmd, spec.args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      shell: spec.shell,
+      env: spec.env,
+      windowsHide: true,
       timeout: 3000,
     });
     const parsed = JSON.parse(out);
@@ -567,16 +687,22 @@ class ChatManager {
       }
     }
 
+    const launchSpec = useWsl
+      ? { cmd: spawnCmd, args: spawnArgs, shell: false, env: { ...process.env, BOARDPILOT_URL: this.serverUrl } }
+      : resolveSpawnCommand(spawnCmd, spawnArgs, { ...process.env, BOARDPILOT_URL: this.serverUrl });
+
     let proc;
     try {
-      proc = spawn(spawnCmd, spawnArgs, {
+      proc = spawn(launchSpec.cmd, launchSpec.args, {
         cwd: useWsl ? undefined : cwd,
-        env: { ...process.env, BOARDPILOT_URL: this.serverUrl },
+        env: launchSpec.env,
+        shell: launchSpec.shell,
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err) {
       assistantMsg.status = 'error';
-      assistantMsg.text = `Failed to launch ${spawnCmd}: ${err.message}`;
+      assistantMsg.text = `Failed to launch ${launchSpec.cmd}: ${err.message}`;
       this._save();
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       return;
@@ -669,4 +795,4 @@ class ChatManager {
   }
 }
 
-module.exports = { ChatManager, DEFAULT_MODELS };
+module.exports = { ChatManager, DEFAULT_MODELS, pickBestBinaryCandidate, parseNpmCmdShim, resolveSpawnCommand };

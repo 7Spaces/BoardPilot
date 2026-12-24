@@ -730,6 +730,34 @@ async function main() {
     assert.strictEqual(mcpXfer.status, 'completed');
     console.log('[PASS] Feature #9: YMODEM (2500B), XMODEM-1K (300B), ZMODEM (1500B) & MCP boardpilot_transfer_file OK');
 
+    // Test Windows CLI shim resolution (prevents spawn ...\npm\codex ENOENT -4058)
+    const { pickBestBinaryCandidate, resolveSpawnCommand } = require('../server/chat');
+    const winChosen = pickBestBinaryCandidate(
+      ['C:\\Users\\demo\\AppData\\Roaming\\npm\\codex', 'C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd'],
+      'win32'
+    );
+    assert.strictEqual(winChosen, 'C:\\Users\\demo\\AppData\\Roaming\\npm\\codex.cmd');
+    const os = require('os');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bp-shim-'));
+    try {
+      const jsFile = path.join(tmpDir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+      fs.mkdirSync(path.dirname(jsFile), { recursive: true });
+      fs.writeFileSync(jsFile, '// stub\n', 'utf8');
+      const cmdFile = path.join(tmpDir, 'codex.cmd');
+      fs.writeFileSync(
+        cmdFile,
+        '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+        'utf8'
+      );
+      const spec = resolveSpawnCommand(path.join(tmpDir, 'codex'), ['exec', '--json', 'hello'], {}, 'win32');
+      assert.strictEqual(spec.shell, false);
+      assert.strictEqual(spec.args[0], jsFile);
+      assert.strictEqual(spec.args[1], 'exec');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    console.log('[PASS] Windows npm .cmd shim resolution (prevents ENOENT -4058) OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo
