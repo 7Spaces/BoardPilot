@@ -137,22 +137,23 @@
           <button class="itab" data-tab="prompts">Alerts</button>
         </div>
 
-        <!-- Tab: Built-in AI Chat (Antigravity / Codex) -->
+        <!-- Tab: Built-in AI Chat (Antigravity Style) -->
         <div id="panel-chat" class="ipanel chat-panel active">
-          <div class="chat-toolbar">
-            <div class="chat-row">
-              <select id="chat-thread-select" class="chat-select" title="Switch conversation"></select>
-              <button id="btn-chat-new" class="btn btn-xs btn-primary" title="Start a new independent conversation">+ New</button>
-              <button id="btn-chat-del" class="btn btn-xs btn-ghost" title="Delete current conversation">&times;</button>
+          <div class="chat-header">
+            <select id="chat-thread-select" class="chat-thread-select" title="Switch conversation"></select>
+            <div class="chat-header-actions">
+              <button id="btn-chat-new" type="button" class="chat-icon-btn" title="New conversation">+</button>
+              <button id="btn-chat-env-toggle" type="button" class="chat-icon-btn chat-env-btn" title="CLI status, auto-link MCP &amp; WSL settings">
+                <span id="chat-active-dot" class="chat-status-dot"></span>
+              </button>
+              <button id="btn-chat-del" type="button" class="chat-icon-btn danger" title="Delete conversation">&times;</button>
             </div>
-            <div class="chat-row">
-              <select id="chat-provider-select" class="chat-select-sm" title="Local CLI Provider (Antigravity / Codex / DeepSeek Harness)">
-                <option value="agy">Antigravity (agy)</option>
-                <option value="codex">Codex (codex)</option>
-                <option value="dsh">DeepSeek Harness (dsh)</option>
-              </select>
-              <select id="chat-model-select" class="chat-select" title="Model"></select>
-              <button id="btn-chat-detect" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex/dsh CLIs & auto-link MCP">↻</button>
+          </div>
+
+          <div id="chat-env-drawer" class="chat-env-drawer hidden">
+            <div class="chat-env-head">
+              <span class="chat-env-title">Local CLI &amp; MCP</span>
+              <button id="btn-chat-detect" type="button" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex/dsh CLIs &amp; auto-link MCP">↻ Re-scan</button>
             </div>
             <div id="chat-provider-status" class="chat-status-bar"></div>
             <details id="chat-wsl-box" class="chat-wsl-box hidden">
@@ -170,18 +171,36 @@
             </details>
           </div>
 
+          <div id="chat-cli-missing-hint" class="chat-cli-notice hidden" role="button" tabindex="0"></div>
+
           <div id="chat-messages" class="chat-messages"></div>
 
           <div class="chat-composer">
-            <div class="chat-quote-bar">
-              <div id="chat-quotes" class="chat-quotes"></div>
-              <button id="btn-quote-terminal" type="button" class="btn btn-xs btn-ghost" title="Quote selected terminal text (or last 40 lines if nothing selected)">+ Quote Log</button>
-            </div>
-            <form id="form-chat" class="chat-input-wrap">
-              <textarea id="chat-input" class="chat-textarea" rows="2" placeholder="Ask Antigravity / Codex / DeepSeek Harness to debug, edit code, flash via U-Boot/TFTP... (Enter to send, Shift+Enter newline)"></textarea>
-              <div class="chat-send-col">
-                <button id="btn-chat-send" type="submit" class="btn btn-sm btn-primary">Send</button>
-                <button id="btn-chat-stop" type="button" class="btn btn-sm btn-danger hidden">Stop</button>
+            <form id="form-chat" class="chat-composer-card">
+              <div id="chat-quotes" class="chat-quotes hidden"></div>
+              <textarea id="chat-input" class="chat-textarea" rows="1" placeholder="Ask AI to debug or patch…"></textarea>
+              <div class="chat-composer-foot">
+                <div class="chat-composer-left">
+                  <button id="btn-quote-terminal" type="button" class="chat-pill-btn" title="Quote selected terminal text (or recent logs)">+ Log</button>
+                  <select id="chat-provider-select" class="chat-inline-select" title="Local CLI Provider (Antigravity / Codex / DeepSeek Harness)">
+                    <option value="agy">AGY</option>
+                    <option value="codex">Codex</option>
+                    <option value="dsh">DSH</option>
+                  </select>
+                  <select id="chat-model-select" class="chat-inline-select chat-model-select" title="Model"></select>
+                </div>
+                <div class="chat-composer-right">
+                  <button id="btn-chat-send" type="submit" class="chat-send-circle" title="Send (Enter)" aria-label="Send">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M8 13V3M8 3L3.5 7.5M8 3L12.5 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                  <button id="btn-chat-stop" type="button" class="chat-send-circle stop hidden" title="Stop generation" aria-label="Stop">
+                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+                    </svg>
+                  </button>
+                </div>
               </div>
             </form>
           </div>

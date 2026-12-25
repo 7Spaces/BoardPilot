@@ -216,7 +216,10 @@
       const savedLeftW = localStorage.getItem('bp_sidebar_width');
       if (savedLeftW && $('#left-sidebar')) $('#left-sidebar').style.width = `${savedLeftW}px`;
       const savedRightW = localStorage.getItem('bp_inspector_width');
-      if (savedRightW && $('#inspector-drawer')) $('#inspector-drawer').style.width = `${savedRightW}px`;
+      if (savedRightW && $('#inspector-drawer')) {
+        const clampedW = Math.min(680, Math.max(260, Number(savedRightW) || 332));
+        $('#inspector-drawer').style.width = `${Math.round(clampedW)}px`;
+      }
       const savedLeftRaw = localStorage.getItem('bp_sidebar_collapsed');
       const savedLeftCol = savedLeftRaw !== null ? savedLeftRaw === '1' : window.innerWidth <= 900;
       if ($('#left-sidebar')) {
@@ -507,7 +510,7 @@
         if (t.id === state.chat.activeThreadId) {
           const bodyEl = document.querySelector(`[data-chat-body="${msg.id}"]`);
           if (bodyEl) {
-            bodyEl.textContent = msg.text;
+            bodyEl.innerHTML = renderChatMarkdown(msg.text);
             const box = $('#chat-messages');
             if (box) box.scrollTop = box.scrollHeight;
           } else {
@@ -1012,6 +1015,7 @@
     const inst = state.xtermMap.get(sessionId);
     if (!inst) return;
     try {
+      inst.cleanup?.();
       inst.resizeObs?.disconnect();
       inst.term?.dispose();
     } catch {
@@ -1269,12 +1273,18 @@
     const inst = { term, fitAddon, resizeObs, atLineStart: true };
     state.xtermMap.set(sessionId, inst);
 
-    // Floating "Quote to AI" button when user selects text in terminal
-    const floatBtn = document.createElement('button');
-    floatBtn.type = 'button';
-    floatBtn.className = 'btn btn-xs btn-primary xterm-quote-float hidden';
-    floatBtn.textContent = 'Quote to AI';
-    floatBtn.addEventListener('mousedown', (e) => {
+    // Cursor-following "Quote to AI | Copy" popover when user selects text in terminal
+    const floatBar = document.createElement('div');
+    floatBar.className = 'xterm-quote-float hidden';
+    floatBar.innerHTML = `
+      <button type="button" class="xq-btn xq-btn-primary" data-xq-quote title="Quote selected logs into AI Chat">Quote to AI</button>
+      <span class="xq-sep" aria-hidden="true"></span>
+      <button type="button" class="xq-btn" data-xq-copy title="Copy selection">Copy</button>
+    `;
+    const quoteBtn = floatBar.querySelector('[data-xq-quote]');
+    const copyBtn = floatBar.querySelector('[data-xq-copy]');
+
+    quoteBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       const sel = term.getSelection().trim();
@@ -1286,14 +1296,149 @@
           content: sel,
         });
         term.clearSelection();
-        floatBtn.classList.add('hidden');
+        floatBar.classList.add('hidden');
       }
     });
-    container.appendChild(floatBtn);
+
+    copyBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const sel = term.getSelection();
+      if (sel) {
+        navigator.clipboard?.writeText(sel);
+        toast('Copied selection');
+        term.clearSelection();
+        floatBar.classList.add('hidden');
+      }
+    });
+
+    container.appendChild(floatBar);
+
+    let isSelecting = false;
+    let lastPointer = null;
+
+    const positionFloatAt = (clientX, clientY, dragging) => {
+      const sel = term.getSelection().trim();
+      if (!sel) {
+        floatBar.classList.add('hidden');
+        return;
+      }
+      const lineCount = sel.split(/\r?\n/).length;
+      quoteBtn.textContent = lineCount > 1 ? `Quote · ${lineCount}L` : 'Quote to AI';
+      floatBar.classList.remove('hidden');
+      floatBar.classList.toggle('dragging-preview', Boolean(dragging));
+
+      const rect = container.getBoundingClientRect();
+      const w = floatBar.offsetWidth || 152;
+      const h = floatBar.offsetHeight || 28;
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+
+      let left;
+      let top;
+      if (dragging) {
+        left = px + 14;
+        top = py - h - 10;
+        if (top < 6) top = py + 16;
+        if (left + w > rect.width - 8) left = px - w - 12;
+      } else {
+        left = px - w / 2;
+        top = py - h - 10;
+        if (top < 6) top = py + 14;
+      }
+
+      left = Math.max(8, Math.min(rect.width - w - 8, left));
+      top = Math.max(6, Math.min(rect.height - h - 6, top));
+      floatBar.style.left = `${Math.round(left)}px`;
+      floatBar.style.top = `${Math.round(top)}px`;
+    };
+
+    const positionFloatFromFallback = () => {
+      if (lastPointer) {
+        positionFloatAt(lastPointer.x, lastPointer.y, false);
+        return;
+      }
+      const rect = container.getBoundingClientRect();
+      try {
+        const pos = term.getSelectionPosition?.();
+        const screenEl = container.querySelector('.xterm-screen');
+        if (pos && screenEl && term.cols > 0 && term.rows > 0) {
+          const sRect = screenEl.getBoundingClientRect();
+          const cellW = sRect.width / term.cols;
+          const cellH = sRect.height / term.rows;
+          const anchorX = sRect.left + pos.end.x * cellW;
+          const anchorY = sRect.top + pos.end.y * cellH;
+          positionFloatAt(anchorX, anchorY, false);
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+      positionFloatAt(rect.right - 80, rect.top + 42, false);
+    };
+
+    const onContainerMouseDown = (e) => {
+      if (e.button !== 0 || floatBar.contains(e.target)) return;
+      isSelecting = true;
+      lastPointer = { x: e.clientX, y: e.clientY };
+      floatBar.classList.add('hidden');
+    };
+
+    const onWinMouseMove = (e) => {
+      if (!isSelecting) return;
+      lastPointer = { x: e.clientX, y: e.clientY };
+      if (term.hasSelection() && term.getSelection().trim()) {
+        positionFloatAt(e.clientX, e.clientY, true);
+      } else {
+        floatBar.classList.add('hidden');
+      }
+    };
+
+    const onWinMouseUp = (e) => {
+      if (!isSelecting) return;
+      isSelecting = false;
+      lastPointer = { x: e.clientX, y: e.clientY };
+      requestAnimationFrame(() => {
+        if (term.hasSelection() && term.getSelection().trim()) {
+          positionFloatAt(lastPointer.x, lastPointer.y, false);
+        } else {
+          floatBar.classList.add('hidden');
+        }
+      });
+    };
+
+    const onContainerDblClick = (e) => {
+      lastPointer = { x: e.clientX, y: e.clientY };
+      requestAnimationFrame(() => {
+        if (term.hasSelection() && term.getSelection().trim()) {
+          positionFloatAt(e.clientX, e.clientY, false);
+        }
+      });
+    };
+
+    container.addEventListener('mousedown', onContainerMouseDown);
+    container.addEventListener('dblclick', onContainerDblClick);
+    window.addEventListener('mousemove', onWinMouseMove);
+    window.addEventListener('mouseup', onWinMouseUp);
+
+    inst.cleanup = () => {
+      container.removeEventListener('mousedown', onContainerMouseDown);
+      container.removeEventListener('dblclick', onContainerDblClick);
+      window.removeEventListener('mousemove', onWinMouseMove);
+      window.removeEventListener('mouseup', onWinMouseUp);
+    };
 
     term.onSelectionChange(() => {
       const hasSel = term.hasSelection() && term.getSelection().trim().length > 0;
-      floatBtn.classList.toggle('hidden', !hasSel);
+      if (!hasSel) {
+        floatBar.classList.add('hidden');
+        return;
+      }
+      if (isSelecting && lastPointer) {
+        positionFloatAt(lastPointer.x, lastPointer.y, true);
+      } else {
+        positionFloatFromFallback();
+      }
     });
 
     // Copy on Cmd+C / Ctrl+C when selection exists; otherwise let Ctrl+C go to device
@@ -2407,6 +2552,63 @@
     );
   }
 
+  function autoResizeChatInput() {
+    const el = $('#chat-input');
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextH = Math.min(136, Math.max(24, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = el.scrollHeight > 136 ? 'auto' : 'hidden';
+  }
+
+  function renderChatMarkdown(raw) {
+    const text = String(raw || '');
+    if (!text) return '';
+    const parts = [];
+    const fenceRe = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let m;
+
+    const renderProse = (chunk) => {
+      const lines = chunk.split(/\r?\n/);
+      return lines
+        .map((line) => {
+          const escaped = escapeHtml(line);
+          const formatted = escaped
+            .replace(/`([^`]+)`/g, '<code class="chat-inline-code">$1</code>')
+            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+          const hMatch = formatted.match(/^(#{1,3})\s+(.+)$/);
+          if (hMatch) {
+            return `<div class="chat-heading h${hMatch[1].length}">${hMatch[2]}</div>`;
+          }
+          const bMatch = formatted.match(/^\s*[-*]\s+(.+)$/);
+          if (bMatch) {
+            return `<div class="chat-bullet"><span class="chat-bullet-dot">•</span><span>${bMatch[1]}</span></div>`;
+          }
+          return formatted;
+        })
+        .join('<br>');
+    };
+
+    while ((m = fenceRe.exec(text)) !== null) {
+      if (m.index > lastIdx) {
+        parts.push(renderProse(text.slice(lastIdx, m.index)));
+      }
+      const lang = (m[1] || '').trim();
+      const code = m[2].replace(/\n$/, '');
+      parts.push(
+        `<div class="chat-code-wrap">${lang ? `<div class="chat-code-lang">${escapeHtml(lang)}</div>` : ''}<pre class="chat-code"><code>${escapeHtml(code)}</code></pre></div>`
+      );
+      lastIdx = fenceRe.lastIndex;
+    }
+
+    if (lastIdx < text.length) {
+      parts.push(renderProse(text.slice(lastIdx)));
+    }
+    return parts.join('');
+  }
+
   function addQuoteToChat({ label, content }) {
     if (!content || !String(content).trim()) return;
     state.chat.pendingQuotes.push({
@@ -2415,6 +2617,9 @@
       content: String(content).trim(),
     });
     renderChatQuotes();
+    $('#inspector-drawer')?.classList.remove('collapsed');
+    $('#resizer-right')?.classList.remove('hidden');
+    localStorage.setItem('bp_inspector_collapsed', '0');
     switchInspectorTab('chat');
     $('#chat-input')?.focus();
     toast(`Quoted "${label}" to AI Chat`);
@@ -2445,9 +2650,11 @@
     const el = $('#chat-quotes');
     if (!el) return;
     if (state.chat.pendingQuotes.length === 0) {
-      el.innerHTML = '<span class="muted" style="font-size:10px;">Select terminal output to quote context…</span>';
+      el.innerHTML = '';
+      el.classList.add('hidden');
       return;
     }
+    el.classList.remove('hidden');
     el.innerHTML = state.chat.pendingQuotes
       .map(
         (q) => `
@@ -2489,21 +2696,44 @@
   function renderChatStatus() {
     const bar = $('#chat-provider-status');
     const p = state.chat.providers;
-    if (!bar || !p) return;
-    const agyCls = p.agy?.available ? 'ok' : 'miss';
-    const codexCls = p.codex?.available ? 'ok' : 'miss';
-    const dshCls = p.dsh?.available ? 'ok' : 'miss';
-    const linkedList = ['agy', 'codex', 'dsh'].filter((k) => p.mcpLinked?.[k]);
-    bar.innerHTML = `
-      <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${p.agy?.available ? 'ready' : 'not found'}</span>
-      <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? 'ready' : 'not found'}</span>
-      <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? 'ready' : 'not found'}</span>
-      ${linkedList.length ? `<span class="cli-pill ok" title="Auto-linked MCP: ${escapeHtml(linkedList.join(', '))}">MCP linked (${escapeHtml(linkedList.join('/'))})</span>` : ''}
-    `;
+    if (!p) return;
+
+    const t = getActiveChatThread();
+    const activeProv = $('#chat-provider-select')?.value || t?.provider || 'agy';
+    const activeInfo = p[activeProv];
+    const useWsl = Boolean(t?.useWsl && p.wsl?.supported);
+
+    const dot = $('#chat-active-dot');
+    if (dot) {
+      dot.classList.remove('ok', 'miss', 'wsl');
+      dot.classList.add(useWsl ? 'wsl' : activeInfo?.available ? 'ok' : 'miss');
+    }
+
+    const notice = $('#chat-cli-missing-hint');
+    if (notice) {
+      if (!useWsl && activeInfo && !activeInfo.available) {
+        notice.textContent = `${activeProv} CLI not found — click to check setup / switch`;
+        notice.classList.remove('hidden');
+      } else {
+        notice.classList.add('hidden');
+      }
+    }
+
+    if (bar) {
+      const agyCls = p.agy?.available ? 'ok' : 'miss';
+      const codexCls = p.codex?.available ? 'ok' : 'miss';
+      const dshCls = p.dsh?.available ? 'ok' : 'miss';
+      const linkedList = ['agy', 'codex', 'dsh'].filter((k) => p.mcpLinked?.[k]);
+      bar.innerHTML = `
+        <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${p.agy?.available ? 'ready' : 'not found'}</span>
+        <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? 'ready' : 'not found'}</span>
+        <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? 'ready' : 'not found'}</span>
+        ${linkedList.length ? `<span class="cli-pill ok" title="Auto-linked MCP: ${escapeHtml(linkedList.join(', '))}">MCP linked (${escapeHtml(linkedList.join('/'))})</span>` : ''}
+      `;
+    }
 
     // Show WSL box when running on Windows with WSL distros
     const wslBox = $('#chat-wsl-box');
-    const t = getActiveChatThread();
     if (wslBox && p.wsl?.supported) {
       wslBox.classList.remove('hidden');
       const dSel = $('#chat-wsl-distro');
@@ -2533,23 +2763,40 @@
     if (!t || !t.messages || t.messages.length === 0) {
       box.innerHTML = `
         <div class="chat-empty">
-          <div style="font-size:13px;color:var(--text);font-weight:600;">Direct Embedded AI Chat</div>
-          <div class="muted">Reuses your local Antigravity (agy), Codex (codex), or DeepSeek Harness (dsh) CLI. Highlight any terminal output to quote it here.</div>
+          <div class="chat-empty-mark" aria-hidden="true">AI</div>
+          <div class="chat-empty-title">BoardPilot AI</div>
+          <div class="chat-empty-sub">Highlight terminal logs to quote near your cursor, then ask to diagnose, patch, or flash.</div>
           <div class="chat-quick-prompts">
-            <button type="button" class="chat-quick-btn" data-quick-prompt="Analyze the current serial logs, identify the root cause in the project code, fix it, rebuild/flash and verify boot.">⚡ Diagnose serial error, patch code &amp; verify</button>
-            <button type="button" class="chat-quick-btn" data-quick-prompt="Inspect the project build &amp; flash instructions (including any U-Boot/TFTP commands) and summarize how to build and flash this board.">🔍 Inspect project board, build &amp; U-Boot/TFTP flow</button>
-            <button type="button" class="chat-quick-btn" data-quick-prompt="Read the latest serial logs and check if there are any panics, watchdogs, or peripheral errors. Decode any crash backtrace with addr2line.">🩺 Analyze logs &amp; decode crash backtrace</button>
+            <button type="button" class="chat-quick-btn" data-quick-prompt="Analyze the current serial logs, identify the root cause in the project code, fix it, rebuild/flash and verify boot.">⚡ Diagnose serial error &amp; patch code</button>
+            <button type="button" class="chat-quick-btn" data-quick-prompt="Inspect the project build &amp; flash instructions (including any U-Boot/TFTP commands) and summarize how to build and flash this board.">🔍 Inspect build &amp; U-Boot/TFTP flow</button>
+            <button type="button" class="chat-quick-btn" data-quick-prompt="Read the latest serial logs and check if there are any panics, watchdogs, or peripheral errors. Decode any crash backtrace with addr2line.">🩺 Analyze logs &amp; decode backtrace</button>
           </div>
         </div>
       `;
       box.querySelectorAll('[data-quick-prompt]').forEach((btn) => {
         btn.addEventListener('click', () => {
           $('#chat-input').value = btn.dataset.quickPrompt;
+          autoResizeChatInput();
           $('#chat-input').focus();
         });
       });
       return;
     }
+
+    const providerLabel = (id) => {
+      if (id === 'agy') return 'Antigravity';
+      if (id === 'codex') return 'Codex';
+      if (id === 'dsh') return 'DSH';
+      return id ? String(id).toUpperCase() : 'AI';
+    };
+
+    const shortTime = (ts) => {
+      try {
+        return new Date(ts).toTimeString().slice(0, 8);
+      } catch {
+        return '';
+      }
+    };
 
     box.innerHTML = t.messages
       .map((m) => {
@@ -2561,29 +2808,58 @@
                 .map((q) => `<span class="quote-chip">@${escapeHtml(q.label)}</span>`)
                 .join('')}</div>`
             : '';
+        if (isUser) {
+          return `
+            <div class="chat-msg user" title="${escapeHtml(formatTimeMs(m.ts))}">
+              ${quotesHtml}
+              <div data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div>
+            </div>
+          `;
+        }
+
         const toolsHtml =
           m.tools && m.tools.length > 0
             ? `<div class="chat-msg-tools">${m.tools
                 .map((tool) => `<span class="tool-chip">${escapeHtml(tool)}</span>`)
                 .join('')}</div>`
             : '';
-        const headLeft = isUser
-          ? 'YOU'
-          : `${(m.provider || 'ai').toUpperCase()}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
-        const statusStr = m.status === 'streaming' ? 'streaming…' : formatTimeMs(m.ts);
+        const author = `${providerLabel(m.provider)}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
+        const statusStr = m.status === 'streaming' ? 'streaming…' : shortTime(m.ts);
+        const dotCls = m.status === 'error' ? 'miss' : m.status === 'streaming' ? 'wsl' : 'ok';
+        const bodyHtml = m.text
+          ? renderChatMarkdown(m.text)
+          : m.status === 'streaming'
+            ? '<span class="chat-thinking"><span>Thinking</span><span class="chat-thinking-dots"><i></i><i></i><i></i></span></span>'
+            : '';
         return `
-          <div class="chat-msg ${isUser ? 'user' : 'assistant'} ${errCls}">
-            <div class="chat-msg-head">
-              <span>${escapeHtml(headLeft)}</span>
-              <span>${escapeHtml(statusStr)}</span>
+          <div class="chat-msg assistant ${errCls}">
+            <div class="chat-msg-meta">
+              <span class="chat-msg-author">
+                <span class="chat-status-dot ${dotCls}"></span>
+                <span>${escapeHtml(author)}</span>
+              </span>
+              <span class="chat-msg-meta-right">
+                <button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button>
+                <span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span>
+              </span>
             </div>
-            ${quotesHtml}
             ${toolsHtml}
-            <div data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || (m.status === 'streaming' ? 'Thinking…' : ''))}</div>
+            <div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div>
           </div>
         `;
       })
       .join('');
+
+    box.querySelectorAll('[data-copy-msg]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const msg = t.messages.find((x) => x.id === btn.dataset.copyMsg);
+        if (msg?.text) {
+          navigator.clipboard?.writeText(msg.text);
+          toast('Copied reply');
+        }
+      });
+    });
+
     box.scrollTop = box.scrollHeight;
   }
 
@@ -2617,6 +2893,7 @@
     if (!text) return;
     const quotes = state.chat.pendingQuotes.map((q) => ({ label: q.label, content: q.content }));
     input.value = '';
+    autoResizeChatInput();
     state.chat.pendingQuotes = [];
     renderChatQuotes();
 
@@ -2916,7 +3193,7 @@
     };
 
     attachVerticalResizer('#resizer-left', '#left-sidebar', 'left', 160, 440, 'bp_sidebar_width', toggleSidebar);
-    attachVerticalResizer('#resizer-right', '#inspector-drawer', 'right', 240, 700, 'bp_inspector_width', toggleInspector);
+    attachVerticalResizer('#resizer-right', '#inspector-drawer', 'right', 260, 680, 'bp_inspector_width', toggleInspector);
 
     $$('.itab').forEach((tab) => {
       tab.addEventListener('click', () => switchInspectorTab(tab.dataset.tab));
@@ -3010,11 +3287,32 @@
       }
     });
 
+    const toggleChatEnvDrawer = () => {
+      const dr = $('#chat-env-drawer');
+      if (!dr) return;
+      const nextHidden = !dr.classList.contains('hidden');
+      dr.classList.toggle('hidden', nextHidden);
+      $('#btn-chat-env-toggle')?.classList.toggle('active', !nextHidden);
+    };
+    $('#btn-chat-env-toggle')?.addEventListener('click', toggleChatEnvDrawer);
+    $('#chat-cli-missing-hint')?.addEventListener('click', () => {
+      const dr = $('#chat-env-drawer');
+      if (dr?.classList.contains('hidden')) toggleChatEnvDrawer();
+    });
+    $('#chat-cli-missing-hint')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        const dr = $('#chat-env-drawer');
+        if (dr?.classList.contains('hidden')) toggleChatEnvDrawer();
+      }
+    });
+
     $('#chat-provider-select')?.addEventListener('change', async (e) => {
       const t = getActiveChatThread();
       if (!t) return;
       const provider = e.target.value;
       renderChatModels(provider, '');
+      renderChatStatus();
       try {
         await api(`/api/chat/threads/${t.id}`, {
           method: 'PUT',
@@ -3030,7 +3328,7 @@
       if (!t) return;
       let model = e.target.value;
       if (model === '__custom__') {
-        const entered = window.prompt('Enter model ID (e.g. gemini-4-neon, gpt-5.4, o3):', t.model || '');
+        const entered = window.prompt('Enter model ID (e.g. gemini-4-neon, gpt-6.2-sol, deepseek-v4-pro):', t.model || '');
         if (entered === null) {
           renderChatModels(t.provider, t.model);
           return;
@@ -3055,7 +3353,7 @@
         });
         state.chat.providers = res.providers;
         renderChatAll();
-        toast('Re-scanned local agy/codex CLIs & linked MCP');
+        toast('Re-scanned local agy/codex/dsh CLIs & linked MCP');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3083,6 +3381,8 @@
       e.preventDefault();
       sendChatMessage();
     });
+
+    $('#chat-input')?.addEventListener('input', autoResizeChatInput);
 
     $('#chat-input')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -3500,6 +3800,82 @@
       if (!lines) return toast('No timeline events to quote', true);
       addQuoteToChat({ label: 'Multi-Core Timeline', content: lines });
     });
+
+    const shell = ws.querySelector('.timeline-shell');
+    const stream = $('#timeline-stream');
+    if (shell && stream) {
+      const tlFloat = document.createElement('div');
+      tlFloat.className = 'xterm-quote-float hidden';
+      tlFloat.innerHTML = `
+        <button type="button" class="xq-btn xq-btn-primary" data-tl-xq-quote>Quote to AI</button>
+        <span class="xq-sep" aria-hidden="true"></span>
+        <button type="button" class="xq-btn" data-tl-xq-copy>Copy</button>
+      `;
+      const tlQuoteBtn = tlFloat.querySelector('[data-tl-xq-quote]');
+      const tlCopyBtn = tlFloat.querySelector('[data-tl-xq-copy]');
+
+      const getTlSelection = () => {
+        const selObj = window.getSelection();
+        if (!selObj || selObj.isCollapsed) return '';
+        const anchor = selObj.anchorNode;
+        const focus = selObj.focusNode;
+        if (!anchor || (!stream.contains(anchor) && !(focus && stream.contains(focus)))) return '';
+        return selObj.toString().trim();
+      };
+
+      const positionTlFloat = (clientX, clientY) => {
+        const sel = getTlSelection();
+        if (!sel) {
+          tlFloat.classList.add('hidden');
+          return;
+        }
+        const lineCount = sel.split(/\r?\n/).length;
+        tlQuoteBtn.textContent = lineCount > 1 ? `Quote · ${lineCount}L` : 'Quote to AI';
+        tlFloat.classList.remove('hidden');
+        const sRect = shell.getBoundingClientRect();
+        const w = tlFloat.offsetWidth || 152;
+        const h = tlFloat.offsetHeight || 28;
+        let left = clientX - sRect.left - w / 2;
+        let top = clientY - sRect.top - h - 10;
+        if (top < 6) top = clientY - sRect.top + 14;
+        left = Math.max(8, Math.min(sRect.width - w - 8, left));
+        top = Math.max(6, Math.min(sRect.height - h - 6, top));
+        tlFloat.style.left = `${Math.round(left)}px`;
+        tlFloat.style.top = `${Math.round(top)}px`;
+      };
+
+      tlQuoteBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const sel = getTlSelection();
+        if (sel) {
+          const lineCount = sel.split(/\r?\n/).length;
+          addQuoteToChat({ label: `Timeline · ${lineCount}L`, content: sel });
+          window.getSelection()?.removeAllRanges();
+          tlFloat.classList.add('hidden');
+        }
+      });
+
+      tlCopyBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const sel = getTlSelection();
+        if (sel) {
+          navigator.clipboard?.writeText(sel);
+          toast('Copied selection');
+          window.getSelection()?.removeAllRanges();
+          tlFloat.classList.add('hidden');
+        }
+      });
+
+      stream.addEventListener('mouseup', (e) => {
+        requestAnimationFrame(() => positionTlFloat(e.clientX, e.clientY));
+      });
+      stream.addEventListener('mousedown', (e) => {
+        if (!tlFloat.contains(e.target)) tlFloat.classList.add('hidden');
+      });
+      shell.appendChild(tlFloat);
+    }
 
     hydrateTimeline();
     renderTimelineCorrelation();
