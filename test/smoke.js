@@ -1065,8 +1065,13 @@ async function main() {
       assert.deepStrictEqual(agyArgs, [
         '--input-format', 'stream-json',
         '--output-format', 'stream-json',
+        '--dangerously-skip-permissions',
         '--model', 'gemini-4-neon',
         '--conversation', 'conv-42',
+      ]);
+      assert.deepStrictEqual(buildAgyExecArgs({ skipPermissions: false }), [
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
       ]);
       const dshArgs = buildDshExecArgs({ externalThreadId: 'session-99', patchPath: '/tmp/override.yml' });
       assert.deepStrictEqual(dshArgs, [
@@ -1241,6 +1246,10 @@ process.stdin.on('end', () => {
         true
       );
       assert.strictEqual(
+        isAntigravityIdeLauncher('C:\\Program Files\\Antigravity\\bin\\agy.exe', 'win32'),
+        true
+      );
+      assert.strictEqual(
         isAntigravityIdeLauncher('/Applications/Antigravity.app/Contents/Resources/app/bin/agy', 'darwin'),
         true
       );
@@ -1254,6 +1263,13 @@ process.stdin.on('end', () => {
         const fakeIdeCmd = path.join(tmpIdeDir, 'agy.cmd');
         fs.writeFileSync(fakeIdeCmd, '@echo off\r\n"%~dp0..\\Antigravity.exe" %*\r\n', 'utf8');
         assert.strictEqual(isAntigravityIdeLauncher(fakeIdeCmd, 'win32'), true);
+
+        const customBinDir = path.join(tmpIdeDir, 'bin');
+        fs.mkdirSync(customBinDir, { recursive: true });
+        fs.writeFileSync(path.join(tmpIdeDir, 'Antigravity.exe'), '', 'utf8');
+        const customAgyExe = path.join(customBinDir, 'agy.exe');
+        fs.writeFileSync(customAgyExe, '', 'utf8');
+        assert.strictEqual(isAntigravityIdeLauncher(customAgyExe, 'win32'), true);
       } finally {
         fs.rmSync(tmpIdeDir, { recursive: true, force: true });
       }
@@ -1270,6 +1286,19 @@ process.stdin.on('end', () => {
       );
       assert.ok(agyDenied.error && /run_command/.test(agyDenied.error), `Expected denied_actions error, got ${JSON.stringify(agyDenied)}`);
 
+      const agyTopDenied = parseLine37(
+        'agy',
+        JSON.stringify({ event: 'result', status: 'SUCCESS', response: '', denied_actions: ['boardpilot_read'] })
+      );
+      assert.ok(agyTopDenied.error && /boardpilot_read/.test(agyTopDenied.error), `Expected top-level denied_actions error, got ${JSON.stringify(agyTopDenied)}`);
+
+      const agyArrayResp = parseLine37(
+        'agy',
+        JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: [{ type: 'text', text: 'hello' }, { type: 'text', text: ' world' }] } })
+      );
+      assert.strictEqual(agyArrayResp.finalText, 'hello world');
+      assert.strictEqual(agyArrayResp.error, null);
+
       // Live ChatManager checks: Codex multi-message + tool dedup, AGY exit-0 error, AGY exit-0 empty output
       const chatsFilePath = path.join(__dirname, '..', 'data', 'chats.json');
       const hadChatsFile = fs.existsSync(chatsFilePath);
@@ -1278,6 +1307,7 @@ process.stdin.on('end', () => {
       const fakeCodex = path.join(fakeDir37, 'fake-codex');
       const fakeAgyErr = path.join(fakeDir37, 'fake-agy-err');
       const fakeAgyEmpty = path.join(fakeDir37, 'fake-agy-empty');
+      const fakeAgyJsonEmpty = path.join(fakeDir37, 'fake-agy-json-empty');
 
       fs.writeFileSync(
         fakeCodex,
@@ -1313,6 +1343,18 @@ process.stdin.on('end', () => {
         `#!/usr/bin/env node
 process.stdin.resume();
 process.stdin.on('end', () => {
+  process.exit(0);
+});
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        fakeAgyJsonEmpty,
+        `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-stale-99' }));
+  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '' } }));
   process.exit(0);
 });
 `,
@@ -1362,6 +1404,18 @@ process.stdin.on('end', () => {
         assert.ok(await waitUntil(() => doneMsgs.length === 1), 'Expected fake agy empty turn to finish');
         assert.strictEqual(doneMsgs[0].status, 'error');
         assert.ok(/no output/i.test(doneMsgs[0].text), `Expected no output error text, got: ${doneMsgs[0].text}`);
+
+        doneMsgs.length = 0;
+        cm.providers.agy = { id: 'agy', name: 'Fake AGY JSON Empty', available: true, binary: fakeAgyJsonEmpty, models: DM37.agy, version: 'agy 9.9.9' };
+        const agyJsonEmptyThr = cm.createThread({ title: 'AGY JSON Empty Test', provider: 'agy' });
+        await cm.sendMessage(agyJsonEmptyThr.id, { text: 'hi' });
+        assert.ok(await waitUntil(() => doneMsgs.length === 1), 'Expected fake agy json-empty turn to finish');
+        assert.strictEqual(doneMsgs[0].status, 'error');
+        assert.strictEqual(agyJsonEmptyThr.externalThreadId, null, 'Expected externalThreadId reset on empty JSON response');
+        assert.notStrictEqual(doneMsgs[0].text, '(Completed with no text output.)');
+        assert.ok(doneMsgs[0].text.includes('Raw stdout'), `Expected Raw stdout snippet, got: ${doneMsgs[0].text}`);
+        assert.ok(doneMsgs[0].text.includes('conv-stale-99'), `Expected conv-stale-99 in raw stdout, got: ${doneMsgs[0].text}`);
+        assert.ok(doneMsgs[0].text.includes('Binary:'), `Expected Binary: line in diagnostics, got: ${doneMsgs[0].text}`);
       } finally {
         fs.rmSync(fakeDir37, { recursive: true, force: true });
         if (hadChatsFile) {
@@ -1501,6 +1555,8 @@ process.stdin.on('end', () => {
         assert.ok(!JSON.stringify(settingsCheck).includes(TEST_KEY), '/api/settings must not leak raw apiKey');
         assert.ok(!JSON.stringify(healthCheck).includes(TEST_KEY), '/api/health must not leak raw apiKey');
         assert.strictEqual(settingsCheck.customApi.hasApiKey, true);
+        assert.strictEqual(healthCheck.version, require('../package.json').version);
+        assert.strictEqual(healthCheck.capabilities?.agyDiagnostics, 2);
 
         // Sending apiKey: '' without clearApiKey must preserve the stored key
         const keepKeyResp = await req('/api/chat/custom-api', {

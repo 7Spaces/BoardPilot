@@ -2928,9 +2928,13 @@
       dot.classList.add(useWsl ? 'wsl' : activeInfo?.available ? 'ok' : 'miss');
     }
 
+    const backendOutdated = !p.custom || (p.agy && p.agy.diagnosticsVersion !== 2);
     const notice = $('#chat-cli-missing-hint');
     if (notice) {
-      if (activeProv === 'custom' && !activeInfo?.available) {
+      if (backendOutdated) {
+        notice.textContent = 'Backend server is running an older version — run restart.bat (or stop.bat then start.bat) to apply updates';
+        notice.classList.remove('hidden');
+      } else if (activeProv === 'custom' && !activeInfo?.available) {
         notice.textContent = 'Custom API not configured — click to set Base URL & API Key';
         notice.classList.remove('hidden');
       } else if (!useWsl && activeProv === 'agy' && activeInfo?.ideLauncher && !activeInfo?.available) {
@@ -2953,7 +2957,7 @@
       const customStatus = p.custom?.available ? 'ready' : 'setup';
       const linkedList = ['agy', 'codex', 'dsh'].filter((k) => p.mcpLinked?.[k]);
       bar.innerHTML = `
-        <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${agyStatus}</span>
+        <span class="cli-pill ${agyCls}" title="${escapeHtml([p.agy?.binary, p.agy?.version].filter(Boolean).join(' · ') || p.agy?.authHint || '')}">agy: ${agyStatus}</span>
         <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? 'ready' : 'not found'}</span>
         <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? 'ready' : 'not found'}</span>
         <span class="cli-pill ${customCls}" title="${escapeHtml(p.custom?.baseUrl || p.custom?.authHint || '')}">api: ${customStatus}</span>

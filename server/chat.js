@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFileSync, spawnSync } = require('child_process');
 const { buildDshPatchYaml, MCP_TOOLS } = require('./mcp-handler');
 const { maskSecret } = require('./settings');
 
@@ -205,6 +205,9 @@ function getExtraBinaryPaths(name, platform = process.platform, homeDir = os.hom
       path.join(localAppData, 'Programs', name, `${name}.exe`),
       path.join(localAppData, 'Programs', name, 'bin', `${name}.exe`),
     ];
+    if (name === 'agy') {
+      paths.push(path.join(homeDir, '.gemini', 'bin', 'agy.exe'));
+    }
     if (name === 'dsh') {
       paths.push(
         path.join(localAppData, 'Programs', 'DeepSeek Harness', 'resources', 'bin', 'dsh.exe'),
@@ -215,7 +218,7 @@ function getExtraBinaryPaths(name, platform = process.platform, homeDir = os.hom
     return paths;
   }
 
-  return [
+  const unixPaths = [
     `/opt/homebrew/bin/${name}`,
     `/usr/local/bin/${name}`,
     path.join(homeDir, '.local', 'bin', name),
@@ -223,6 +226,10 @@ function getExtraBinaryPaths(name, platform = process.platform, homeDir = os.hom
     path.join(homeDir, '.cargo', 'bin', name),
     `/opt/antigravity/bin/${name}`,
   ];
+  if (name === 'agy') {
+    unixPaths.push(path.join(homeDir, '.gemini', 'bin', 'agy'));
+  }
+  return unixPaths;
 }
 
 function findBinary(name) {
@@ -249,17 +256,29 @@ function findBinary(name) {
 function isAntigravityIdeLauncher(binPath, platform = process.platform) {
   const norm = String(binPath || '').trim().replace(/\\/g, '/');
   if (!norm) return false;
-  if (/\/programs\/antigravity\/bin\/agy(?:\.(?:cmd|bat|exe))?$/i.test(norm) || /\/antigravity\.app\//i.test(norm)) {
+  if (
+    /\/(?:programs|program files(?: \(x86\))?)\/antigravity\/bin\/agy(?:\.(?:cmd|bat|exe))?$/i.test(norm) ||
+    /\/antigravity\.app\//i.test(norm)
+  ) {
     return true;
   }
   try {
     if (fs.existsSync(binPath)) {
+      const binDir = path.dirname(binPath);
+      if (path.basename(binDir).toLowerCase() === 'bin') {
+        if (
+          fs.existsSync(path.join(binDir, '..', 'Antigravity.exe')) ||
+          fs.existsSync(path.join(binDir, '..', 'resources', 'app', 'out', 'cli.js'))
+        ) {
+          return true;
+        }
+      }
       const ext = path.extname(binPath).toLowerCase();
       if (ext === '.cmd' || ext === '.bat' || !ext) {
         const stat = fs.statSync(binPath);
         if (stat.isFile() && stat.size <= 16384) {
           const content = fs.readFileSync(binPath, 'utf8');
-          if (/antigravity\.exe|resources[\\/]app[\\/]out[\\/]cli\.js/i.test(content)) {
+          if (/antigravity\.exe|resources[\\/]app[\\/]out[\\/]cli\.js|VSCODE_DEV|ELECTRON_RUN_AS_NODE/i.test(content)) {
             return true;
           }
         }
@@ -274,15 +293,16 @@ function isAntigravityIdeLauncher(binPath, platform = process.platform) {
 function isIdeLauncherByHelp(binPath) {
   try {
     const spec = resolveSpawnCommand(binPath, ['--help'], process.env);
-    const out = execFileSync(spec.cmd, spec.args, {
+    const res = spawnSync(spec.cmd, spec.args, {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       shell: spec.shell,
       env: spec.env,
       windowsHide: true,
-      timeout: 2000,
+      timeout: 3500,
     });
-    return /--install-extension|--list-extensions|--disable-extensions/i.test(out) && !/--output-format/i.test(out);
+    const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+    return /--install-extension|--list-extensions|--disable-extensions/i.test(combined) && !/--output-format/i.test(combined);
   } catch {
     return false;
   }
@@ -604,6 +624,29 @@ function probeModelsForAgy(agyBin, { useWsl = false, wslDistro = '' } = {}) {
     }
   }
   return DEFAULT_MODELS.agy;
+}
+
+function probeAgyVersion(agyBin) {
+  if (!agyBin) return null;
+  try {
+    const spec = resolveSpawnCommand(agyBin, ['--version'], process.env);
+    const res = spawnSync(spec.cmd, spec.args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: spec.shell,
+      env: spec.env,
+      windowsHide: true,
+      timeout: 2000,
+    });
+    const raw = stripAnsiSimple(`${res.stdout || ''}\n${res.stderr || ''}`);
+    const firstLine = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    return firstLine ? firstLine.slice(0, 80) : null;
+  } catch {
+    return null;
+  }
 }
 
 function getCodexHome(customHome) {
@@ -1126,6 +1169,16 @@ function parseProviderJsonLine(provider, line) {
   }
 
   // Antigravity (agy --input-format stream-json --output-format stream-json)
+  const extractContentText = (val) => {
+    if (typeof val === 'string') return val;
+    if (Array.isArray(val)) {
+      return val
+        .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+        .join('');
+    }
+    return '';
+  };
+
   const ev = obj.event || obj.type || '';
   if (ev === 'init') {
     return { threadId: obj.conversation_id || obj.init?.conversation_id || null, _isJson: true };
@@ -1157,8 +1210,11 @@ function parseProviderJsonLine(provider, line) {
     if (typeof su.text_delta === 'string' && su.text_delta) {
       return { text: su.text_delta, threadId: sessionId, _isJson: true };
     }
-    if (su.state === 'DONE' && typeof su.text === 'string' && su.text) {
-      return { textBlock: su.text, finalText: su.text, threadId: sessionId, _isJson: true };
+    if (su.state === 'DONE') {
+      const doneText = extractContentText(su.text ?? su.content ?? su.message?.content);
+      if (doneText) {
+        return { textBlock: doneText, finalText: doneText, threadId: sessionId, _isJson: true };
+      }
     }
   }
   if (ev === 'text_delta' || ev === 'content_block_delta') {
@@ -1167,22 +1223,33 @@ function parseProviderJsonLine(provider, line) {
   }
   if (ev === 'result' || ev === 'turn_complete' || ev === 'completed') {
     const resObj = obj.result && typeof obj.result === 'object' ? obj.result : obj;
-    const resp = resObj.response ?? resObj.text ?? obj.response ?? obj.message?.content ?? '';
+    const resp = extractContentText(
+      resObj.response ?? resObj.text ?? resObj.output ?? obj.response ?? obj.message?.content ?? ''
+    );
     const isErr = resObj.status && !/^(success|ok|completed)$/i.test(String(resObj.status));
+    const deniedActions = Array.isArray(resObj.denied_actions)
+      ? resObj.denied_actions
+      : Array.isArray(obj.denied_actions)
+        ? obj.denied_actions
+        : [];
     const deniedErr =
-      !isErr &&
-      !String(resp || '').trim() &&
-      Array.isArray(resObj.denied_actions) &&
-      resObj.denied_actions.length > 0
-        ? `Tool permission denied in headless mode: ${resObj.denied_actions
+      !isErr && !String(resp || '').trim() && deniedActions.length > 0
+        ? `Tool permission denied in headless mode: ${deniedActions
             .map((a) => (typeof a === 'string' ? a : a?.tool || a?.action || JSON.stringify(a)))
             .join(', ')}`
         : null;
+    const rawErr = resObj.error ?? obj.error;
+    const normErr =
+      rawErr === undefined || rawErr === null || rawErr === ''
+        ? ''
+        : typeof rawErr === 'string'
+          ? rawErr
+          : rawErr?.message || JSON.stringify(rawErr);
     const errStr = isErr
-      ? resObj.error || obj.error || `Antigravity ended with status: ${resObj.status}`
+      ? normErr || `Antigravity ended with status: ${resObj.status}`
       : deniedErr || null;
     return {
-      finalText: typeof resp === 'string' ? resp : '',
+      finalText: resp,
       threadId: sessionId,
       error: errStr,
       isTerminalResult: ev === 'result',
@@ -1267,6 +1334,7 @@ class ChatManager {
   detectProviders({ autoLink = false, useWsl = false, wslDistro = '' } = {}) {
     const agyFound = findAgyBinary();
     const agyBin = agyFound.binary;
+    const agyVersion = agyBin ? probeAgyVersion(agyBin) : null;
     const codexBin = findBinary('codex');
     const dshBin = findBinary('dsh');
     const wslDistros = detectWslDistros();
@@ -1287,6 +1355,8 @@ class ChatManager {
         name: 'Antigravity CLI (agy)',
         available: Boolean(agyBin),
         binary: agyBin,
+        version: agyVersion,
+        diagnosticsVersion: 2,
         ideLauncher: agyFound.ideLauncher || null,
         models: agyModels,
         authHint: agyAuthHint,
@@ -2307,9 +2377,14 @@ class ChatManager {
       }
     }
 
+    const childEnv = {
+      ...process.env,
+      BOARDPILOT_URL: this.serverUrl,
+      ...(thread.provider === 'agy' ? { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' } : {}),
+    };
     const launchSpec = useWsl
-      ? { cmd: spawnCmd, args: spawnArgs, shell: false, env: { ...process.env, BOARDPILOT_URL: this.serverUrl } }
-      : resolveSpawnCommand(spawnCmd, spawnArgs, { ...process.env, BOARDPILOT_URL: this.serverUrl });
+      ? { cmd: spawnCmd, args: spawnArgs, shell: false, env: childEnv }
+      : resolveSpawnCommand(spawnCmd, spawnArgs, childEnv);
 
     let proc;
     try {
@@ -2349,6 +2424,7 @@ class ChatManager {
     let gotFinalText = false;
     let streamError = null;
     let receivedStdoutLines = 0;
+    const rawStdoutSamples = [];
     let lastEventWasTool = false;
     const seenToolIds = new Set();
     let resultGraceTimer = null;
@@ -2357,6 +2433,8 @@ class ChatManager {
       const line = rawLine.trim();
       if (!line) return;
       receivedStdoutLines += 1;
+      rawStdoutSamples.push(line.slice(0, 240));
+      if (rawStdoutSamples.length > 8) rawStdoutSamples.shift();
       const parsed = parseProviderJsonLine(thread.provider, line);
 
       if (parsed.threadId && parsed.threadId !== thread.externalThreadId) {
@@ -2539,20 +2617,39 @@ class ChatManager {
         finalize('failed', detail);
       } else if (code === 0 || gotFinalText) {
         if (!assistantMsg.text.trim()) {
+          thread.externalThreadId = null;
           const errTail = stderrAcc.trim().slice(-800);
+          const verTag = provInfo?.version ? ` (${provInfo.version})` : '';
+          const sampleBlock =
+            rawStdoutSamples.length > 0
+              ? `\nRaw stdout (${receivedStdoutLines} line${receivedStdoutLines === 1 ? '' : 's'}):\n${rawStdoutSamples.join('\n')}`
+              : '';
           if (errTail) {
-            finalize('failed', `[CLI exited with code ${code} and no text output]\n${errTail}`);
+            finalize(
+              'failed',
+              `[${thread.provider} exited with code ${code} and no text output]\nBinary: ${spawnCmd}${verTag}\n${errTail}${sampleBlock}`
+            );
           } else if (receivedStdoutLines === 0) {
             if (thread.provider === 'agy') {
               finalize(
                 'failed',
-                `[agy exited with code ${code} with no output]\nBinary: ${spawnCmd}\nPossible causes: (1) \`agy\` resolved to the Antigravity IDE launcher instead of the standalone Antigravity CLI (\`%LOCALAPPDATA%\\\\agy\\\\bin\\\\agy.exe\`); (2) CLI is not signed in (run \`agy login\` in a terminal); (3) CLI version is outdated (run \`agy update\`).`
+                `[agy exited with code ${code} with no output]\nBinary: ${spawnCmd}${verTag}\nPossible causes: (1) \`agy\` resolved to the Antigravity IDE launcher instead of the standalone Antigravity CLI (\`%LOCALAPPDATA%\\\\agy\\\\bin\\\\agy.exe\`); (2) CLI is not signed in (run \`agy login\` in a terminal); (3) CLI version is outdated (run \`agy update\`).`
               );
             } else {
-              finalize('failed', `[${thread.provider} exited with code ${code} with no output]\nBinary: ${spawnCmd}`);
+              finalize(
+                'failed',
+                `[${thread.provider} exited with code ${code} with no output]\nBinary: ${spawnCmd}${verTag}`
+              );
             }
           } else {
-            finalize('done');
+            const agyHint =
+              thread.provider === 'agy'
+                ? '\nHint: If `agy` is outdated or not signed in, run `agy update` and `agy` once in a terminal, then retry.'
+                : '';
+            finalize(
+              'failed',
+              `[${thread.provider} exited with code ${code} with no text output]\nBinary: ${spawnCmd}${verTag}${sampleBlock}${agyHint}`
+            );
           }
         } else {
           finalize('done');
@@ -2569,8 +2666,9 @@ class ChatManager {
   }
 }
 
-function buildAgyExecArgs({ model = '', externalThreadId = null } = {}) {
+function buildAgyExecArgs({ model = '', externalThreadId = null, skipPermissions = true } = {}) {
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+  if (skipPermissions) args.push('--dangerously-skip-permissions');
   const cleanModel = String(model || '').trim();
   if (cleanModel) args.push('--model', cleanModel);
   if (externalThreadId) args.push('--conversation', String(externalThreadId));

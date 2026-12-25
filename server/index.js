@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
@@ -26,11 +27,28 @@ const { McpDispatcher, MCP_TOOLS, buildMcpConfigs } = require('./mcp-handler');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+const PKG_VERSION = require('../package.json').version || '0.8.2';
 
 function createBoardPilotServer(options = {}) {
   const PORT = Number(options.port ?? process.env.PORT ?? 3456);
   const HOST = options.host ?? process.env.HOST ?? '127.0.0.1';
   const serverUrl = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}`;
+  const startedAt = Date.now();
+  const chatModulePath = path.join(__dirname, 'chat.js');
+  let bootChatMtime = 0;
+  try {
+    bootChatMtime = fs.statSync(chatModulePath).mtimeMs;
+  } catch {
+    bootChatMtime = 0;
+  }
+  const isBackendStale = () => {
+    if (!bootChatMtime) return false;
+    try {
+      return fs.statSync(chatModulePath).mtimeMs !== bootChatMtime;
+    } catch {
+      return false;
+    }
+  };
 
   const eventBus = new EventEmitter();
   eventBus.setMaxListeners(80);
@@ -122,7 +140,11 @@ function createBoardPilotServer(options = {}) {
     res.json({
       ok: true,
       name: 'BoardPilot',
-      version: '0.5.0',
+      version: PKG_VERSION,
+      pid: process.pid,
+      startedAt,
+      staleBackend: isBackendStale(),
+      capabilities: { customApi: true, agyDiagnostics: 2 },
       authRequired,
       activeProject: projectManager.getActive(),
       settings: safeSettings,
@@ -363,7 +385,7 @@ function createBoardPilotServer(options = {}) {
       applyProtectedRegions: req.body.applyProtectedRegions !== false,
     });
     eventBus.emit('project_changed', res.project);
-    eventBus.emit('settings_updated', settingsManager.get());
+    eventBus.emit('settings_updated', settingsManager.getSafe());
     return res;
   }));
   app.get('/api/tests/runs', wrap((req) => ({ runs: testRunner.getRuns(req.query.limit) })));
@@ -649,7 +671,7 @@ function createBoardPilotServer(options = {}) {
           const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
           const url = `http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${actualPort}`;
           const log = options.quiet ? console.error : console.log;
-          log(`\n  BoardPilot v0.5.0 is running!`);
+          log(`\n  BoardPilot v${PKG_VERSION} is running!`);
           log(`  Web Terminal UI : ${url}`);
           log(`  MCP HTTP URL    : ${url}/mcp`);
           log(`  MCP Stdio Entry : node ${path.join(ROOT_DIR, 'mcp', 'server.js')}`);
