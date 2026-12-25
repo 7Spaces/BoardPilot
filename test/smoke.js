@@ -989,6 +989,239 @@ async function main() {
     );
     console.log('[PASS] Codex model probing, non-interactive exec/resume flags & Windows agy.exe path OK');
 
+    // 36. agy/dsh model probing, stream-json/patch CLI args, nested parser & ChatManager queue/interrupt
+    {
+      const { EventEmitter } = require('events');
+      const {
+        ChatManager,
+        parseAgyModelsOutput,
+        probeModelsForDsh,
+        buildAgyExecArgs,
+        buildDshExecArgs,
+        DEFAULT_MODELS: DM,
+      } = require('../server/chat');
+
+      assert.ok(DM.agy.some((m) => m.id === 'gemini-pro-orchestrator'));
+      assert.ok(DM.agy.some((m) => m.id === 'claude-opus-5-5'));
+      assert.ok(DM.dsh.some((m) => m.id === 'deepseek-flash'));
+
+      // agy models JSON & plain-text table parsing
+      const agyJsonParsed = parseAgyModelsOutput(JSON.stringify({
+        models: [
+          { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon' },
+          { slug: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+        ],
+      }));
+      assert.strictEqual(agyJsonParsed.length, 2);
+      assert.strictEqual(agyJsonParsed[0].id, 'gemini-4-neon');
+      assert.strictEqual(agyJsonParsed[1].id, 'claude-opus-5-5');
+
+      const agyTextParsed = parseAgyModelsOutput([
+        'MODEL                  NAME',
+        '---------------------  ----------------------',
+        'gemini-4-neon-high     Gemini 4 Neon (High)',
+        'claude-opus-5-5        Claude Opus 5.5',
+        '- gemini-helium-xhigh  Gemini Helium (Extra)',
+      ].join('\n'));
+      assert.strictEqual(agyTextParsed.length, 3, `Unexpected agy text parse: ${JSON.stringify(agyTextParsed)}`);
+      assert.strictEqual(agyTextParsed[0].id, 'gemini-4-neon-high');
+      assert.strictEqual(agyTextParsed[0].label, 'Gemini 4 Neon (High)');
+      assert.strictEqual(agyTextParsed[1].id, 'claude-opus-5-5');
+      assert.strictEqual(agyTextParsed[2].id, 'gemini-helium-xhigh');
+
+      // dsh Cordis YAML model probing
+      const tmpDshProbe = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-dsh-probe-'));
+      try {
+        const patchFile = path.join(tmpDshProbe, 'profiles', 'web', 'cordis.patch.yml');
+        fs.mkdirSync(path.dirname(patchFile), { recursive: true });
+        fs.writeFileSync(
+          patchFile,
+          [
+            "- id: agent-default-model",
+            "  name: '@deepseek-ai/dsh-agent-default-model'",
+            "  config:",
+            "    provider: deepseek-official",
+            "    model: deepseek-v4-pro",
+            "- id: custom-provider",
+            "  config:",
+            "    models:",
+            "      - id: my-custom-r1",
+            "        name: My Custom R1",
+          ].join('\n'),
+          'utf8'
+        );
+        const dshModels = probeModelsForDsh(tmpDshProbe);
+        assert.ok(dshModels[0].label.includes('deepseek-v4-pro'), `Expected auto label to show configured default, got ${dshModels[0].label}`);
+        assert.ok(dshModels.some((m) => m.id === 'deepseek-flash'));
+        assert.ok(dshModels.some((m) => m.id === 'deepseek-v4-pro'));
+        assert.ok(dshModels.some((m) => m.id === 'deepseek-v4-flash'));
+        assert.ok(dshModels.some((m) => m.id === 'my-custom-r1'));
+      } finally {
+        fs.rmSync(tmpDshProbe, { recursive: true, force: true });
+      }
+
+      // buildAgyExecArgs & buildDshExecArgs (no --model flag on dsh!)
+      const agyArgs = buildAgyExecArgs({ model: 'gemini-4-neon', externalThreadId: 'conv-42' });
+      assert.deepStrictEqual(agyArgs, [
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--model', 'gemini-4-neon',
+        '--conversation', 'conv-42',
+      ]);
+      const dshArgs = buildDshExecArgs({ externalThreadId: 'session-99', patchPath: '/tmp/override.yml' });
+      assert.deepStrictEqual(dshArgs, [
+        '--profile', 'headless',
+        '--patch', '/tmp/override.yml',
+        '--json',
+        '--approval-policy', 'never',
+        '--session-id', 'session-99',
+        '-',
+      ]);
+      assert.ok(!dshArgs.includes('--model'), 'dsh headless must never receive --model');
+
+      // Nested agy stream-json & dsh final.reason parsing
+      assert.strictEqual(
+        parseProviderJsonLine('agy', JSON.stringify({ event: 'init', conversation_id: 'conv-init-1' })).threadId,
+        'conv-init-1'
+      );
+      const toolActive = parseProviderJsonLine('agy', JSON.stringify({
+        event: 'step_update',
+        step_update: { conversation_id: 'conv-init-1', state: 'ACTIVE', step_type: 'tool', tool_name: 'boardpilot_read' },
+      }));
+      assert.strictEqual(toolActive.toolEvent, undefined, 'ACTIVE tool step_update should not emit duplicate chip');
+      const toolDone = parseProviderJsonLine('agy', JSON.stringify({
+        event: 'step_update',
+        step_update: { conversation_id: 'conv-init-1', state: 'DONE', step_type: 'tool', tool_name: 'boardpilot_read' },
+      }));
+      assert.strictEqual(toolDone.toolEvent, 'tool: boardpilot_read');
+      const deltaNested = parseProviderJsonLine('agy', JSON.stringify({
+        event: 'step_update',
+        step_update: { conversation_id: 'conv-init-1', state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Hi!' },
+      }));
+      assert.strictEqual(deltaNested.text, 'Hi!');
+      const resOk = parseProviderJsonLine('agy', JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'conv-init-1', status: 'SUCCESS', response: 'Done.' },
+      }));
+      assert.strictEqual(resOk.finalText, 'Done.');
+      assert.strictEqual(resOk.error, null);
+      const resErr = parseProviderJsonLine('agy', JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'conv-init-1', status: 'ERROR', error: 'Quota exceeded' },
+      }));
+      assert.strictEqual(resErr.error, 'Quota exceeded');
+      const dshReasonErr = parseProviderJsonLine('dsh', JSON.stringify({
+        type: 'final',
+        sessionId: 'session-err',
+        reason: { kind: 'aborted', message: 'User aborted' },
+      }));
+      assert.strictEqual(dshReasonErr.error, 'User aborted');
+
+      // Live ChatManager Queue + Remove + Auto-Drain + Interrupt test
+      const chatsFilePath = path.join(__dirname, '..', 'data', 'chats.json');
+      const hadChatsFile = fs.existsSync(chatsFilePath);
+      const origChatsContent = hadChatsFile ? fs.readFileSync(chatsFilePath, 'utf8') : null;
+      const fakeDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-fake-cli-'));
+      const fakeBin = path.join(fakeDir, 'fake-agy');
+      fs.writeFileSync(
+        fakeBin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const convIdx = args.indexOf('--conversation');
+const convId = convIdx >= 0 ? args[convIdx + 1] : 'conv-smoke-1';
+let buf = '';
+process.stdin.on('data', (c) => buf += c.toString('utf8'));
+process.stdin.on('end', () => {
+  const line = JSON.parse(buf.trim());
+  const text = line.message.content || '';
+  console.log(JSON.stringify({ event: 'init', conversation_id: convId }));
+  const emitAndExit = (label) => {
+    console.log(JSON.stringify({
+      event: 'step_update',
+      step_update: { conversation_id: convId, state: 'DONE', step_type: 'agent_response', text_delta: label }
+    }));
+    console.log(JSON.stringify({
+      event: 'result',
+      result: { conversation_id: convId, status: 'SUCCESS', response: label }
+    }));
+    process.exit(0);
+  };
+  if (text.includes('SLOW_TURN')) {
+    const t = setTimeout(() => emitAndExit('SLOW_DONE:' + convId), 1200);
+    process.on('SIGTERM', () => { clearTimeout(t); process.exit(143); });
+  } else if (text.includes('QUEUE_KEEP')) {
+    setTimeout(() => emitAndExit('KEEP_DONE:' + convId), 60);
+  } else if (text.includes('INTERRUPT_NOW')) {
+    setTimeout(() => emitAndExit('INT_DONE:' + convId), 60);
+  } else {
+    emitAndExit('ECHO:' + convId);
+  }
+});
+`,
+        { mode: 0o755 }
+      );
+
+      try {
+        const eb = new EventEmitter();
+        const doneMsgs = [];
+        eb.on('chat_done', ({ assistantMsg }) => doneMsgs.push(assistantMsg));
+        const cm = new ChatManager({
+          eventBus: eb,
+          projectManager: { getActive: () => null },
+          sessionManager: { list: () => [] },
+          serverUrl: BASE_URL,
+        });
+        cm.providers.agy = { id: 'agy', name: 'Fake AGY', available: true, binary: fakeBin, models: DM.agy };
+        const thr = cm.createThread({ title: 'Queue Test', provider: 'agy' });
+
+        // 1. Start slow turn, queue two items, remove first, verify second auto-drains with resumed convId
+        const r1 = await cm.sendMessage(thr.id, { text: 'SLOW_TURN' });
+        assert.strictEqual(r1.queued, false);
+        const rDrop = await cm.sendMessage(thr.id, { text: 'QUEUE_DROP' });
+        assert.strictEqual(rDrop.queued, true);
+        const rKeep = await cm.sendMessage(thr.id, { text: 'QUEUE_KEEP' });
+        assert.strictEqual(rKeep.queued, true);
+        cm.removeQueuedMessage(thr.id, rDrop.item.id);
+        assert.strictEqual(cm.getOverview().threads.find((x) => x.id === thr.id).queue.length, 1);
+
+        const waitUntil = async (fn, ms = 4000) => {
+          const end = Date.now() + ms;
+          while (Date.now() < end) {
+            if (fn()) return true;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return false;
+        };
+
+        assert.ok(await waitUntil(() => doneMsgs.length >= 2), `Expected 2 completed turns after auto-drain, got ${doneMsgs.length}`);
+        assert.strictEqual(doneMsgs[0].status, 'done');
+        assert.strictEqual(doneMsgs[0].text, 'SLOW_DONE:conv-smoke-1');
+        assert.strictEqual(doneMsgs[1].status, 'done');
+        assert.strictEqual(doneMsgs[1].text, 'KEEP_DONE:conv-smoke-1');
+        assert.strictEqual(thr.externalThreadId, 'conv-smoke-1');
+
+        // 2. Start another slow turn and interrupt immediately with INTERRUPT_NOW
+        doneMsgs.length = 0;
+        await cm.sendMessage(thr.id, { text: 'SLOW_TURN' });
+        await new Promise((r) => setTimeout(r, 80));
+        const rInt = await cm.sendMessage(thr.id, { text: 'INTERRUPT_NOW', mode: 'interrupt' });
+        assert.strictEqual(rInt.queued, true);
+        assert.strictEqual(rInt.interrupting, true);
+        assert.ok(await waitUntil(() => doneMsgs.length >= 2), `Expected stopped turn + interrupted turn, got ${doneMsgs.length}`);
+        assert.strictEqual(doneMsgs[0].status, 'stopped', `Expected first turn to be stopped, got ${doneMsgs[0].status}`);
+        assert.strictEqual(doneMsgs[1].status, 'done');
+        assert.strictEqual(doneMsgs[1].text, 'INT_DONE:conv-smoke-1');
+      } finally {
+        fs.rmSync(fakeDir, { recursive: true, force: true });
+        if (hadChatsFile) {
+          fs.writeFileSync(chatsFilePath, origChatsContent, 'utf8');
+        } else if (fs.existsSync(chatsFilePath)) {
+          fs.unlinkSync(chatsFilePath);
+        }
+      }
+      console.log('[PASS] agy/dsh model probing, CLI args, nested parser & ChatManager queue/interrupt/auto-drain OK');
+    }
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

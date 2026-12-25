@@ -144,7 +144,11 @@ function createBoardPilotServer(options = {}) {
   // Embedded AI Chat (Antigravity agy / Codex CLI — auto-detected, multi-thread, context quoting)
   app.get('/api/chat', wrap(() => chatManager.getOverview()));
   app.post('/api/chat/detect', wrap((req) => ({
-    providers: chatManager.detectProviders({ autoLink: req.body?.autoLink !== false }),
+    providers: chatManager.detectProviders({
+      autoLink: req.body?.autoLink !== false,
+      useWsl: Boolean(req.body?.useWsl),
+      wslDistro: req.body?.wslDistro || '',
+    }),
     overview: chatManager.getOverview(),
   })));
   app.post('/api/chat/threads', wrap((req) => chatManager.createThread(req.body || {})));
@@ -152,7 +156,10 @@ function createBoardPilotServer(options = {}) {
   app.post('/api/chat/threads/:id/select', wrap((req) => chatManager.selectThread(req.params.id)));
   app.delete('/api/chat/threads/:id', wrap((req) => chatManager.deleteThread(req.params.id)));
   app.post('/api/chat/threads/:id/messages', wrap((req) => chatManager.sendMessage(req.params.id, req.body || {})));
-  app.post('/api/chat/threads/:id/stop', wrap((req) => chatManager.stopThread(req.params.id)));
+  app.post('/api/chat/threads/:id/stop', wrap((req) => chatManager.stopThread(req.params.id, req.body || {})));
+  app.delete('/api/chat/threads/:id/queue', wrap((req) => chatManager.clearQueue(req.params.id)));
+  app.delete('/api/chat/threads/:id/queue/:qid', wrap((req) => chatManager.removeQueuedMessage(req.params.id, req.params.qid)));
+  app.post('/api/chat/threads/:id/queue/:qid/send-now', wrap((req) => chatManager.sendQueuedNow(req.params.id, req.params.qid)));
 
   // Projects
   app.get('/api/projects', wrap(() => projectManager.list()));
@@ -515,6 +522,7 @@ function createBoardPilotServer(options = {}) {
     'chat_tool',
     'chat_done',
     'chat_stopped',
+    'chat_queue_updated',
     'control_mode_changed',
     'trigger_updated',
     'trigger_fired',

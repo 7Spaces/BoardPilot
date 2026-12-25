@@ -215,9 +215,9 @@
       }
       const savedLeftW = localStorage.getItem('bp_sidebar_width');
       if (savedLeftW && $('#left-sidebar')) $('#left-sidebar').style.width = `${savedLeftW}px`;
-      const savedRightW = localStorage.getItem('bp_inspector_width');
+      const savedRightW = localStorage.getItem('bp_inspector_width_v2');
       if (savedRightW && $('#inspector-drawer')) {
-        const clampedW = Math.min(680, Math.max(260, Number(savedRightW) || 332));
+        const clampedW = Math.min(560, Math.max(260, Number(savedRightW) || 316));
         $('#inspector-drawer').style.width = `${Math.round(clampedW)}px`;
       }
       const savedLeftRaw = localStorage.getItem('bp_sidebar_collapsed');
@@ -551,6 +551,15 @@
       if (t) {
         t.running = false;
         if (t.id === state.chat.activeThreadId) renderChatSendState();
+      }
+      return;
+    }
+
+    if (type === 'chat_queue_updated') {
+      const t = state.chat.threads.find((x) => x.id === payload.threadId);
+      if (t) {
+        t.queue = payload.queue || [];
+        if (t.id === state.chat.activeThreadId) renderChatQueue();
       }
     }
   }
@@ -2673,24 +2682,186 @@
     });
   }
 
-  function renderChatModels(providerId, selectedModel) {
-    const sel = $('#chat-model-select');
-    if (!sel) return;
-    const prov = state.chat.providers?.[providerId];
-    const models = prov?.models || [{ id: '', label: 'Auto (CLI default)' }];
-    const hasSelected = models.some((m) => m.id === selectedModel);
-    const list =
-      selectedModel && !hasSelected
-        ? [...models, { id: selectedModel, label: `${selectedModel} (custom)` }]
-        : models;
+  const CHAT_PROVIDER_META = {
+    agy: { short: 'AGY', name: 'Antigravity' },
+    codex: { short: 'Codex', name: 'Codex' },
+    dsh: { short: 'DSH', name: 'DeepSeek Harness' },
+  };
 
-    sel.innerHTML =
-      list
-        .map(
-          (m) =>
-            `<option value="${escapeHtml(m.id)}" ${m.id === (selectedModel || '') ? 'selected' : ''}>${escapeHtml(m.label)}</option>`
-        )
-        .join('') + `<option value="__custom__">Custom model…</option>`;
+  function closeChatPickers() {
+    $('#chat-provider-menu')?.classList.add('hidden');
+    $('#chat-model-menu')?.classList.add('hidden');
+    $('#chat-provider-btn')?.setAttribute('aria-expanded', 'false');
+    $('#chat-model-btn')?.setAttribute('aria-expanded', 'false');
+  }
+
+  function openChatPickerMenu(btnEl, menuEl) {
+    if (!btnEl || !menuEl) return;
+    const isAlreadyOpen = !menuEl.classList.contains('hidden');
+    closeChatPickers();
+    if (isAlreadyOpen) return;
+
+    menuEl.style.visibility = 'hidden';
+    menuEl.classList.remove('hidden');
+    const rect = btnEl.getBoundingClientRect();
+    const menuW = Math.min(296, Math.max(220, menuEl.offsetWidth || 240));
+    const left = Math.min(window.innerWidth - menuW - 8, Math.max(8, rect.left));
+    const bottom = Math.max(8, window.innerHeight - rect.top + 6);
+    menuEl.style.left = `${Math.round(left)}px`;
+    menuEl.style.bottom = `${Math.round(bottom)}px`;
+    menuEl.style.top = 'auto';
+    menuEl.style.visibility = 'visible';
+    btnEl.setAttribute('aria-expanded', 'true');
+  }
+
+  function formatShortModelLabel(modelId, models) {
+    if (!modelId) return 'Auto';
+    const match = (models || []).find((m) => m.id === modelId);
+    const raw = match ? match.label : modelId;
+    return raw
+      .replace(/\s*\((Latest|Fast|Antigravity default|Codex default[^)]*|DSH default[^)]*)\)\s*/gi, '')
+      .trim() || modelId;
+  }
+
+  async function refreshChatProviders({ showToast = true } = {}) {
+    const t = getActiveChatThread();
+    try {
+      const res = await api('/api/chat/detect', {
+        method: 'POST',
+        body: JSON.stringify({
+          autoLink: true,
+          useWsl: Boolean(t?.useWsl),
+          wslDistro: t?.wslDistro || '',
+        }),
+      });
+      state.chat.providers = res.providers;
+      if (res.overview?.threads) state.chat.threads = res.overview.threads;
+      renderChatAll();
+      if (showToast) toast('Re-scanned local agy/codex/dsh CLIs & models');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function renderChatPickers() {
+    const t = getActiveChatThread();
+    const p = state.chat.providers;
+    const activeProv = t?.provider || 'agy';
+    const activeModel = t?.model || '';
+    const useWsl = Boolean(t?.useWsl && p?.wsl?.supported);
+    const meta = CHAT_PROVIDER_META[activeProv] || { short: activeProv.toUpperCase(), name: activeProv };
+    const provInfo = p?.[activeProv];
+    const models = provInfo?.models || [{ id: '', label: 'Auto (CLI default)' }];
+
+    // Trigger buttons
+    const provLabel = $('#chat-provider-label');
+    if (provLabel) provLabel.textContent = meta.short;
+    const provDot = $('#chat-provider-dot');
+    if (provDot) {
+      provDot.classList.remove('ok', 'miss', 'wsl');
+      provDot.classList.add(useWsl ? 'wsl' : provInfo?.available ? 'ok' : 'miss');
+    }
+    const modelLabel = $('#chat-model-label');
+    if (modelLabel) {
+      modelLabel.textContent = formatShortModelLabel(activeModel, models);
+    }
+    const modelBtn = $('#chat-model-btn');
+    if (modelBtn) {
+      modelBtn.title = activeModel ? `Model: ${activeModel}` : 'Model: Auto (CLI default)';
+    }
+
+    // Provider popover menu
+    const provMenu = $('#chat-provider-menu');
+    if (provMenu) {
+      provMenu.innerHTML =
+        `<div class="chat-picker-head"><span>AI Agent</span></div>` +
+        ['agy', 'codex', 'dsh']
+          .map((pid) => {
+            const pm = CHAT_PROVIDER_META[pid];
+            const info = p?.[pid];
+            const dotCls = useWsl ? 'wsl' : info?.available ? 'ok' : 'miss';
+            const statusText = useWsl ? 'WSL' : info?.available ? 'ready' : 'not found';
+            const activeCls = pid === activeProv ? 'active' : '';
+            return `<button type="button" class="chat-picker-item ${activeCls}" role="option" aria-selected="${pid === activeProv}" data-pick-provider="${pid}"><span class="chat-picker-item-main"><span class="chat-status-dot ${dotCls}"></span><span class="chat-picker-item-text"><span class="chat-picker-item-title">${escapeHtml(pm.name)}</span><span class="chat-picker-item-sub">${escapeHtml(pid)}</span></span></span><span class="chat-picker-item-right ${dotCls}"><span>${escapeHtml(statusText)}</span>${pid === activeProv ? '<span class="chat-picker-check">✓</span>' : ''}</span></button>`;
+          })
+          .join('');
+      provMenu.querySelectorAll('[data-pick-provider]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const provider = btn.dataset.pickProvider;
+          closeChatPickers();
+          const cur = getActiveChatThread();
+          if (!cur || cur.provider === provider) return;
+          cur.provider = provider;
+          cur.model = '';
+          renderChatPickers();
+          renderChatStatus();
+          try {
+            await api(`/api/chat/threads/${cur.id}`, {
+              method: 'PUT',
+              body: JSON.stringify({ provider, model: '' }),
+            });
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    }
+
+    // Model popover menu
+    const modelMenu = $('#chat-model-menu');
+    if (modelMenu) {
+      const hasSelected = models.some((m) => m.id === activeModel);
+      const list =
+        activeModel && !hasSelected
+          ? [...models, { id: activeModel, label: `${activeModel} (custom)` }]
+          : models;
+      modelMenu.innerHTML =
+        `<div class="chat-picker-head"><span>${escapeHtml(meta.name)} Models</span><button type="button" class="chat-picker-refresh" id="btn-chat-models-refresh" title="Re-scan installed CLI models">↻ Refresh</button></div>` +
+        list
+          .map((m) => {
+            const isSel = m.id === activeModel;
+            const subHtml = m.id ? `<span class="chat-picker-item-sub">${escapeHtml(m.id)}</span>` : '';
+            return `<button type="button" class="chat-picker-item ${isSel ? 'active' : ''}" role="option" aria-selected="${isSel}" data-pick-model="${escapeHtml(m.id)}"><span class="chat-picker-item-main"><span class="chat-picker-item-text"><span class="chat-picker-item-title">${escapeHtml(m.label)}</span>${subHtml}</span></span><span class="chat-picker-item-right">${isSel ? '<span class="chat-picker-check">✓</span>' : ''}</span></button>`;
+          })
+          .join('') +
+        `<div class="chat-picker-divider"></div>` +
+        `<button type="button" class="chat-picker-item" data-pick-model="__custom__"><span class="chat-picker-item-main"><span class="chat-picker-item-title">+ Custom model ID…</span></span></button>`;
+
+      $('#btn-chat-models-refresh')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        refreshChatProviders({ showToast: true });
+      });
+      modelMenu.querySelectorAll('[data-pick-model]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const cur = getActiveChatThread();
+          if (!cur) return;
+          let model = btn.dataset.pickModel;
+          closeChatPickers();
+          if (model === '__custom__') {
+            const entered = window.prompt(
+              'Enter model ID (e.g. gemini-4-neon-xhigh, gpt-6.3-astra, deepseek-flash):',
+              cur.model || ''
+            );
+            if (entered === null) return;
+            model = entered.trim();
+          }
+          cur.model = model;
+          renderChatPickers();
+          try {
+            await api(`/api/chat/threads/${cur.id}`, {
+              method: 'PUT',
+              body: JSON.stringify({ model }),
+            });
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+      });
+    }
+  }
+
+  function renderChatModels() {
+    renderChatPickers();
   }
 
   function renderChatStatus() {
@@ -2699,7 +2870,7 @@
     if (!p) return;
 
     const t = getActiveChatThread();
-    const activeProv = $('#chat-provider-select')?.value || t?.provider || 'agy';
+    const activeProv = t?.provider || 'agy';
     const activeInfo = p[activeProv];
     const useWsl = Boolean(t?.useWsl && p.wsl?.supported);
 
@@ -2748,11 +2919,68 @@
     }
   }
 
+  function renderChatQueue() {
+    const tray = $('#chat-queue-tray');
+    const t = getActiveChatThread();
+    if (!tray) return;
+    const queue = Array.isArray(t?.queue) ? t.queue : [];
+    if (queue.length === 0) {
+      tray.innerHTML = '';
+      tray.classList.add('hidden');
+      return;
+    }
+    tray.classList.remove('hidden');
+    tray.innerHTML =
+      `<div class="chat-queue-head"><span>Queued (${queue.length})</span><button type="button" class="chat-queue-clear" id="btn-chat-queue-clear">Clear</button></div>` +
+      queue
+        .map(
+          (item) =>
+            `<div class="chat-queue-item" title="${escapeHtml(item.text)}"><span class="chat-queue-badge">Queued</span><span class="chat-queue-text">${escapeHtml(item.text)}</span><button type="button" class="chat-queue-act now" data-q-now="${escapeHtml(item.id)}" title="Interrupt current reply &amp; send now">Now</button><button type="button" class="chat-queue-act rm" data-q-rm="${escapeHtml(item.id)}" title="Remove from queue">&times;</button></div>`
+        )
+        .join('');
+
+    $('#btn-chat-queue-clear')?.addEventListener('click', async () => {
+      if (!t) return;
+      await api(`/api/chat/threads/${t.id}/queue`, { method: 'DELETE' }).catch(() => {});
+    });
+    tray.querySelectorAll('[data-q-now]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!t) return;
+        await api(`/api/chat/threads/${t.id}/queue/${btn.dataset.qNow}/send-now`, { method: 'POST' }).catch((err) =>
+          toast(err.message, true)
+        );
+      });
+    });
+    tray.querySelectorAll('[data-q-rm]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!t) return;
+        await api(`/api/chat/threads/${t.id}/queue/${btn.dataset.qRm}`, { method: 'DELETE' }).catch((err) =>
+          toast(err.message, true)
+        );
+      });
+    });
+  }
+
   function renderChatSendState() {
     const t = getActiveChatThread();
     const running = Boolean(t?.running);
-    $('#btn-chat-send')?.classList.toggle('hidden', running);
-    $('#btn-chat-stop')?.classList.toggle('hidden', !running);
+    const sendBtn = $('#btn-chat-send');
+    const stopBtn = $('#btn-chat-stop');
+    const input = $('#chat-input');
+    stopBtn?.classList.toggle('hidden', !running);
+    if (sendBtn) {
+      sendBtn.classList.remove('hidden');
+      sendBtn.classList.toggle('queued-mode', running);
+      sendBtn.title = running
+        ? 'Queue follow-up (Enter) · Ctrl+Enter to interrupt & send now'
+        : 'Send (Enter)';
+      sendBtn.setAttribute('aria-label', running ? 'Queue follow-up' : 'Send');
+    }
+    if (input) {
+      input.placeholder = running
+        ? 'Queue follow-up (Enter) · Ctrl+Enter to send now…'
+        : 'Ask AI to debug or patch…';
+    }
   }
 
   function renderChatMessages() {
@@ -2801,7 +3029,7 @@
     box.innerHTML = t.messages
       .map((m) => {
         const isUser = m.role === 'user';
-        const errCls = m.status === 'error' ? 'error' : '';
+        const stateCls = m.status === 'error' ? 'error' : m.status === 'stopped' ? 'stopped' : '';
         const quotesHtml =
           m.quotes && m.quotes.length > 0
             ? `<div class="chat-msg-tools">${m.quotes
@@ -2809,12 +3037,7 @@
                 .join('')}</div>`
             : '';
         if (isUser) {
-          return `
-            <div class="chat-msg user" title="${escapeHtml(formatTimeMs(m.ts))}">
-              ${quotesHtml}
-              <div data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div>
-            </div>
-          `;
+          return `<div class="chat-msg user" title="${escapeHtml(formatTimeMs(m.ts))}">${quotesHtml}<div class="chat-user-text" data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div></div>`;
         }
 
         const toolsHtml =
@@ -2824,29 +3047,26 @@
                 .join('')}</div>`
             : '';
         const author = `${providerLabel(m.provider)}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
-        const statusStr = m.status === 'streaming' ? 'streaming…' : shortTime(m.ts);
-        const dotCls = m.status === 'error' ? 'miss' : m.status === 'streaming' ? 'wsl' : 'ok';
+        const statusStr =
+          m.status === 'streaming'
+            ? 'streaming…'
+            : m.status === 'stopped'
+              ? 'stopped'
+              : shortTime(m.ts);
+        const dotCls =
+          m.status === 'error'
+            ? 'miss'
+            : m.status === 'streaming'
+              ? 'wsl'
+              : m.status === 'stopped'
+                ? ''
+                : 'ok';
         const bodyHtml = m.text
           ? renderChatMarkdown(m.text)
           : m.status === 'streaming'
             ? '<span class="chat-thinking"><span>Thinking</span><span class="chat-thinking-dots"><i></i><i></i><i></i></span></span>'
             : '';
-        return `
-          <div class="chat-msg assistant ${errCls}">
-            <div class="chat-msg-meta">
-              <span class="chat-msg-author">
-                <span class="chat-status-dot ${dotCls}"></span>
-                <span>${escapeHtml(author)}</span>
-              </span>
-              <span class="chat-msg-meta-right">
-                <button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button>
-                <span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span>
-              </span>
-            </div>
-            ${toolsHtml}
-            <div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div>
-          </div>
-        `;
+        return `<div class="chat-msg assistant ${stateCls}"><div class="chat-msg-meta"><span class="chat-msg-author"><span class="chat-status-dot ${dotCls}"></span><span>${escapeHtml(author)}</span></span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span></span></div>${toolsHtml}<div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div></div>`;
       })
       .join('');
 
@@ -2873,19 +3093,15 @@
         )
         .join('');
     }
-    const t = getActiveChatThread();
-    if (t) {
-      const provSel = $('#chat-provider-select');
-      if (provSel) provSel.value = t.provider || 'agy';
-      renderChatModels(t.provider || 'agy', t.model || '');
-    }
+    renderChatPickers();
     renderChatStatus();
     renderChatQuotes();
+    renderChatQueue();
     renderChatMessages();
     renderChatSendState();
   }
 
-  async function sendChatMessage() {
+  async function sendChatMessage({ mode = 'queue' } = {}) {
     const t = getActiveChatThread();
     if (!t) return;
     const input = $('#chat-input');
@@ -2898,16 +3114,20 @@
     renderChatQuotes();
 
     try {
-      await api(`/api/chat/threads/${t.id}/messages`, {
+      const res = await api(`/api/chat/threads/${t.id}/messages`, {
         method: 'POST',
         body: JSON.stringify({
           text,
           quotes,
           activeSessionId: state.activeSessionId,
-          provider: $('#chat-provider-select').value,
-          model: $('#chat-model-select').value === '__custom__' ? t.model : $('#chat-model-select').value,
+          provider: t.provider || 'agy',
+          model: t.model || '',
+          mode,
         }),
       });
+      if (res?.queued) {
+        toast(res.interrupting ? 'Interrupting & sending…' : 'Queued follow-up');
+      }
     } catch (err) {
       toast(err.message, true);
     }
@@ -3193,7 +3413,7 @@
     };
 
     attachVerticalResizer('#resizer-left', '#left-sidebar', 'left', 160, 440, 'bp_sidebar_width', toggleSidebar);
-    attachVerticalResizer('#resizer-right', '#inspector-drawer', 'right', 260, 680, 'bp_inspector_width', toggleInspector);
+    attachVerticalResizer('#resizer-right', '#inspector-drawer', 'right', 260, 560, 'bp_inspector_width_v2', toggleInspector);
 
     $$('.itab').forEach((tab) => {
       tab.addEventListener('click', () => switchInspectorTab(tab.dataset.tab));
@@ -3262,12 +3482,13 @@
     });
 
     $('#btn-chat-new')?.addEventListener('click', async () => {
+      const t = getActiveChatThread();
       try {
         await api('/api/chat/threads', {
           method: 'POST',
           body: JSON.stringify({
-            provider: $('#chat-provider-select')?.value || undefined,
-            model: $('#chat-model-select')?.value === '__custom__' ? '' : $('#chat-model-select')?.value || '',
+            provider: t?.provider || undefined,
+            model: t?.model || '',
           }),
         });
         toast('Started new conversation');
@@ -3307,57 +3528,38 @@
       }
     });
 
-    $('#chat-provider-select')?.addEventListener('change', async (e) => {
-      const t = getActiveChatThread();
-      if (!t) return;
-      const provider = e.target.value;
-      renderChatModels(provider, '');
-      renderChatStatus();
-      try {
-        await api(`/api/chat/threads/${t.id}`, {
-          method: 'PUT',
-          body: JSON.stringify({ provider, model: '' }),
-        });
-      } catch (err) {
-        toast(err.message, true);
-      }
+    $('#chat-provider-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      renderChatPickers();
+      openChatPickerMenu($('#chat-provider-btn'), $('#chat-provider-menu'));
     });
 
-    $('#chat-model-select')?.addEventListener('change', async (e) => {
-      const t = getActiveChatThread();
-      if (!t) return;
-      let model = e.target.value;
-      if (model === '__custom__') {
-        const entered = window.prompt('Enter model ID (e.g. gemini-4-neon, gpt-6.2-sol, deepseek-v4-pro):', t.model || '');
-        if (entered === null) {
-          renderChatModels(t.provider, t.model);
-          return;
-        }
-        model = entered.trim();
-      }
-      try {
-        await api(`/api/chat/threads/${t.id}`, {
-          method: 'PUT',
-          body: JSON.stringify({ model }),
-        });
-      } catch (err) {
-        toast(err.message, true);
-      }
+    $('#chat-model-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      renderChatPickers();
+      openChatPickerMenu($('#chat-model-btn'), $('#chat-model-menu'));
     });
 
-    $('#btn-chat-detect')?.addEventListener('click', async () => {
-      try {
-        const res = await api('/api/chat/detect', {
-          method: 'POST',
-          body: JSON.stringify({ autoLink: true }),
-        });
-        state.chat.providers = res.providers;
-        renderChatAll();
-        toast('Re-scanned local agy/codex/dsh CLIs & linked MCP');
-      } catch (err) {
-        toast(err.message, true);
+    document.addEventListener('mousedown', (e) => {
+      const target = e.target;
+      if (
+        target.closest?.('#chat-provider-menu') ||
+        target.closest?.('#chat-model-menu') ||
+        target.closest?.('#chat-provider-btn') ||
+        target.closest?.('#chat-model-btn')
+      ) {
+        return;
       }
+      closeChatPickers();
     });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeChatPickers();
+    });
+
+    window.addEventListener('resize', closeChatPickers);
+
+    $('#btn-chat-detect')?.addEventListener('click', () => refreshChatProviders({ showToast: true }));
 
     const saveWslOpts = async () => {
       const t = getActiveChatThread();
@@ -3379,15 +3581,20 @@
 
     $('#form-chat')?.addEventListener('submit', (e) => {
       e.preventDefault();
-      sendChatMessage();
+      sendChatMessage({ mode: 'queue' });
     });
 
     $('#chat-input')?.addEventListener('input', autoResizeChatInput);
 
     $('#chat-input')?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey || e.altKey) && e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        sendChatMessage({ mode: 'interrupt' });
+        return;
+      }
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
-        sendChatMessage();
+        sendChatMessage({ mode: 'queue' });
       }
     });
 

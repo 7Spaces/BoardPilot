@@ -176,33 +176,39 @@
           <div id="chat-messages" class="chat-messages"></div>
 
           <div class="chat-composer">
+            <div id="chat-queue-tray" class="chat-queue-tray hidden"></div>
             <form id="form-chat" class="chat-composer-card">
               <div id="chat-quotes" class="chat-quotes hidden"></div>
               <textarea id="chat-input" class="chat-textarea" rows="1" placeholder="Ask AI to debug or patch…"></textarea>
               <div class="chat-composer-foot">
                 <div class="chat-composer-left">
                   <button id="btn-quote-terminal" type="button" class="chat-pill-btn" title="Quote selected terminal text (or recent logs)">+ Log</button>
-                  <select id="chat-provider-select" class="chat-inline-select" title="Local CLI Provider (Antigravity / Codex / DeepSeek Harness)">
-                    <option value="agy">AGY</option>
-                    <option value="codex">Codex</option>
-                    <option value="dsh">DSH</option>
-                  </select>
-                  <select id="chat-model-select" class="chat-inline-select chat-model-select" title="Model"></select>
+                  <button id="chat-provider-btn" type="button" class="chat-picker-btn" aria-haspopup="listbox" aria-expanded="false" title="Switch AI Agent (Antigravity / Codex / DeepSeek Harness)">
+                    <span id="chat-provider-dot" class="chat-status-dot"></span>
+                    <span id="chat-provider-label" class="chat-picker-label">AGY</span>
+                    <span class="chat-picker-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <button id="chat-model-btn" type="button" class="chat-picker-btn chat-model-btn" aria-haspopup="listbox" aria-expanded="false" title="Choose model">
+                    <span id="chat-model-label" class="chat-picker-label">Auto</span>
+                    <span class="chat-picker-caret" aria-hidden="true">▾</span>
+                  </button>
                 </div>
                 <div class="chat-composer-right">
-                  <button id="btn-chat-send" type="submit" class="chat-send-circle" title="Send (Enter)" aria-label="Send">
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M8 13V3M8 3L3.5 7.5M8 3L12.5 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  </button>
                   <button id="btn-chat-stop" type="button" class="chat-send-circle stop hidden" title="Stop generation" aria-label="Stop">
                     <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                       <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
                     </svg>
                   </button>
+                  <button id="btn-chat-send" type="submit" class="chat-send-circle" title="Send (Enter)" aria-label="Send">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M8 13V3M8 3L3.5 7.5M8 3L12.5 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
                 </div>
               </div>
             </form>
+            <div id="chat-provider-menu" class="chat-picker-menu hidden" role="listbox" aria-label="AI Agents"></div>
+            <div id="chat-model-menu" class="chat-picker-menu chat-model-menu hidden" role="listbox" aria-label="Models"></div>
           </div>
         </div>
 
