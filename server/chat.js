@@ -5,12 +5,14 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
+const { buildDshPatchYaml } = require('./mcp-handler');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
 const MCP_ENTRY = path.join(ROOT_DIR, 'mcp', 'server.js');
 const SKILL_SRC = path.join(ROOT_DIR, 'skills', 'boardpilot-debug', 'SKILL.md');
+const VALID_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
 
 const DEFAULT_MODELS = {
   agy: [
@@ -25,6 +27,11 @@ const DEFAULT_MODELS = {
     { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
     { id: 'gpt-5-codex', label: 'GPT-5 Codex' },
     { id: 'o3', label: 'o3' },
+  ],
+  dsh: [
+    { id: '', label: 'Auto (DSH default)' },
+    { id: 'deepseek-chat', label: 'DeepSeek Chat' },
+    { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner' },
   ],
 };
 
@@ -239,8 +246,102 @@ function probeModelsForAgy(agyBin) {
   return DEFAULT_MODELS.agy;
 }
 
+function getDshHome(customHome) {
+  return customHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+}
+
+function upsertDshCordisPatch(filePath, yamlBlock, { overwrite = false } = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const normalizedBlock = String(yamlBlock || '').trim();
+  const existedFile = fs.existsSync(filePath);
+  const existing = existedFile ? fs.readFileSync(filePath, 'utf8') : '';
+
+  if (!existing.trim()) {
+    fs.writeFileSync(filePath, normalizedBlock + '\n', 'utf8');
+    return { filePath, updated: true, existed: false };
+  }
+
+  const lines = existing.split(/\r?\n/);
+  const blocks = [];
+  let current = [];
+  let seenListItem = false;
+
+  for (const line of lines) {
+    if (/^-\s+/.test(line)) {
+      if (current.length > 0) blocks.push(current.join('\n'));
+      current = [line];
+      seenListItem = true;
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) blocks.push(current.join('\n'));
+
+  const bpRe = /^\s+id:\s*['"]?mcp-boardpilot['"]?\s*$/m;
+  const matchIdx = blocks.findIndex((b) => /^-\s+/.test(b) && bpRe.test(b));
+
+  if (matchIdx >= 0) {
+    if (!overwrite) {
+      return { filePath, updated: false, existed: true };
+    }
+    blocks[matchIdx] = normalizedBlock;
+    const out = blocks.map((b) => b.trimEnd()).filter(Boolean).join('\n\n') + '\n';
+    fs.writeFileSync(filePath, out, 'utf8');
+    return { filePath, updated: true, existed: true };
+  }
+
+  const prefix = seenListItem ? existing.trimEnd() + '\n\n' : existing.trimEnd() + '\n';
+  fs.writeFileSync(filePath, prefix + normalizedBlock + '\n', 'utf8');
+  return { filePath, updated: true, existed: false };
+}
+
+function linkDeepSeekHarness({
+  serverUrl = 'http://127.0.0.1:3456',
+  transport = 'stdio',
+  dshHome,
+  profiles = ['web', 'headless'],
+  overwrite = true,
+  nodeBin = process.execPath,
+} = {}) {
+  const homeDir = getDshHome(dshHome);
+  const yamlBlock = buildDshPatchYaml({
+    transport,
+    serverUrl,
+    mcpEntry: MCP_ENTRY,
+    nodeBin,
+  });
+
+  const results = [];
+  for (const prof of profiles) {
+    const patchFile = path.join(homeDir, 'profiles', prof, 'cordis.patch.yml');
+    results.push({
+      profile: prof,
+      ...upsertDshCordisPatch(patchFile, yamlBlock, { overwrite }),
+    });
+  }
+
+  let skillInstalled = null;
+  if (fs.existsSync(SKILL_SRC)) {
+    const skillDir = path.join(homeDir, 'skills', 'boardpilot-debug');
+    fs.mkdirSync(skillDir, { recursive: true });
+    const dest = path.join(skillDir, 'SKILL.md');
+    fs.copyFileSync(SKILL_SRC, dest);
+    skillInstalled = dest;
+  }
+
+  return {
+    ok: true,
+    dshHome: homeDir,
+    transport: transport === 'http' || transport === 'streamable-http' ? 'streamable-http' : 'stdio',
+    serverUrl,
+    profiles: results,
+    skillPath: skillInstalled,
+  };
+}
+
 function autoLinkMcpConfigs(serverUrl, providers) {
-  const linked = { agy: false, codex: false };
+  const linked = { agy: false, codex: false, dsh: false };
 
   // Auto-link Antigravity MCP + Skill if ~/.gemini exists or agy is installed
   try {
@@ -297,11 +398,29 @@ function autoLinkMcpConfigs(serverUrl, providers) {
     // non-fatal
   }
 
+  // Auto-link DeepSeek Harness (dsh) MCP + Skill if ~/.dsh exists or dsh is installed
+  try {
+    const dshHome = getDshHome();
+    if (providers.dsh?.available || fs.existsSync(dshHome)) {
+      linkDeepSeekHarness({
+        serverUrl,
+        transport: 'stdio',
+        dshHome,
+        profiles: ['web', 'headless'],
+        overwrite: false,
+        nodeBin: process.execPath,
+      });
+      linked.dsh = true;
+    }
+  } catch {
+    // non-fatal
+  }
+
   return linked;
 }
 
 /**
- * Extract readable text delta / tool step / thread id from agy stream-json or codex --json JSONL lines.
+ * Extract readable text delta / tool step / thread id from agy stream-json, codex --json, or dsh --profile headless --json JSONL lines.
  */
 function parseProviderJsonLine(provider, line) {
   let obj;
@@ -333,6 +452,74 @@ function parseProviderJsonLine(provider, line) {
       return { error: obj.message || obj.error };
     }
     return {};
+  }
+
+  if (provider === 'dsh') {
+    const ev = obj.type || obj.event || '';
+    const sessionId =
+      obj.sessionId || obj.session_id || obj.session?.id || obj.data?.sessionId || null;
+
+    if (ev === 'session' || ev === 'session.started' || ev === 'session_started') {
+      return { threadId: sessionId };
+    }
+    if (
+      ev === 'tool_call' ||
+      ev === 'tool_use' ||
+      ev === 'tool_start' ||
+      ev === 'tool.started' ||
+      ev === 'tool.call'
+    ) {
+      const tName = obj.name || obj.tool || obj.toolName || obj.tool_name || obj.data?.name || 'tool';
+      return { toolEvent: `tool: ${tName}`, threadId: sessionId };
+    }
+    if (
+      ev === 'text_delta' ||
+      ev === 'assistant_delta' ||
+      ev === 'content_block_delta' ||
+      ev === 'delta'
+    ) {
+      const delta =
+        typeof obj.delta === 'string'
+          ? obj.delta
+          : obj.delta?.text ?? obj.text ?? obj.content ?? obj.data?.text ?? '';
+      return { text: String(delta), threadId: sessionId };
+    }
+    if (
+      ev === 'result' ||
+      ev === 'done' ||
+      ev === 'completed' ||
+      ev === 'final' ||
+      ev === 'assistant_message' ||
+      ev === 'turn.completed'
+    ) {
+      const resp =
+        obj.text ??
+        obj.answer ??
+        obj.output ??
+        obj.response ??
+        obj.result?.text ??
+        obj.message?.content ??
+        obj.content ??
+        '';
+      return {
+        finalText: typeof resp === 'string' ? resp : '',
+        threadId: sessionId,
+        error: obj.status === 'error' || obj.ok === false ? obj.error || obj.message || 'DSH error' : null,
+      };
+    }
+    if (ev === 'error' || obj.error) {
+      return {
+        error:
+          typeof obj.error === 'string'
+            ? obj.error
+            : obj.error?.message || obj.message || 'DSH error',
+        threadId: sessionId,
+      };
+    }
+    if (typeof obj.text === 'string') {
+      return { text: obj.text, threadId: sessionId };
+    }
+    return { threadId: sessionId };
   }
 
   // Antigravity (agy --output-format stream-json)
@@ -404,6 +591,7 @@ class ChatManager {
   detectProviders({ autoLink = false } = {}) {
     const agyBin = findBinary('agy');
     const codexBin = findBinary('codex');
+    const dshBin = findBinary('dsh');
     const wslDistros = detectWslDistros();
 
     const agyModels = probeModelsForAgy(agyBin);
@@ -424,12 +612,20 @@ class ChatManager {
         models: DEFAULT_MODELS.codex,
         authHint: 'Uses your local ChatGPT/Codex account login (run `codex login` once).',
       },
+      dsh: {
+        id: 'dsh',
+        name: 'DeepSeek Harness (dsh)',
+        available: Boolean(dshBin),
+        binary: dshBin,
+        models: DEFAULT_MODELS.dsh,
+        authHint: 'Uses your local DeepSeek Harness config (~/.dsh/). Install with `npm i -g @deepseek-ai/dsh`.',
+      },
       wsl: {
         supported: process.platform === 'win32' && wslDistros.length > 0,
         distros: wslDistros,
       },
-      defaultProvider: agyBin ? 'agy' : codexBin ? 'codex' : 'agy',
-      mcpLinked: { agy: false, codex: false },
+      defaultProvider: agyBin ? 'agy' : codexBin ? 'codex' : dshBin ? 'dsh' : 'agy',
+      mcpLinked: { agy: false, codex: false, dsh: false },
     };
 
     if (autoLink) {
@@ -474,7 +670,7 @@ class ChatManager {
     const thread = {
       id,
       title: String(title || `Debug Chat #${num}`).trim(),
-      provider: prov === 'codex' ? 'codex' : 'agy',
+      provider: VALID_PROVIDERS.has(prov) ? prov : 'agy',
       model: String(model || '').trim(),
       useWsl: Boolean(useWsl),
       wslDistro: String(wslDistro || '').trim(),
@@ -495,7 +691,7 @@ class ChatManager {
     const t = this.getThread(id);
     if (!t) throw new Error(`Chat thread not found: ${id}`);
     if (patch.title !== undefined) t.title = String(patch.title).trim() || t.title;
-    if (patch.provider !== undefined && (patch.provider === 'agy' || patch.provider === 'codex')) {
+    if (patch.provider !== undefined && VALID_PROVIDERS.has(patch.provider)) {
       if (t.provider !== patch.provider) {
         t.provider = patch.provider;
         t.externalThreadId = null; // reset CLI thread id when switching provider
@@ -583,7 +779,7 @@ class ChatManager {
       throw new Error('This chat is already waiting for a response. Click Stop first or open a new chat.');
     }
 
-    if (provider && (provider === 'agy' || provider === 'codex')) {
+    if (provider && VALID_PROVIDERS.has(provider)) {
       this.updateThread(threadId, { provider });
     }
     if (model !== undefined) {
@@ -637,13 +833,15 @@ class ChatManager {
     const useWsl = Boolean(thread.useWsl && process.platform === 'win32');
 
     if (!useWsl && (!provInfo || !provInfo.available)) {
-      const cliName = thread.provider === 'codex' ? 'codex' : 'agy';
+      const cliName = thread.provider === 'codex' ? 'codex' : thread.provider === 'dsh' ? 'dsh' : 'agy';
       assistantMsg.status = 'error';
-      assistantMsg.text =
-        `Local CLI \`${cliName}\` was not found on this machine.\n\n` +
-        (thread.provider === 'codex'
-          ? 'Install Codex CLI (`npm i -g @openai/codex`) and sign in with `codex login`, or switch the provider dropdown to Antigravity / enable WSL mode.'
-          : 'Install Antigravity CLI (`agy`) and sign in once with `agy`, or switch the provider dropdown to Codex / enable WSL mode.');
+      const installHint =
+        thread.provider === 'codex'
+          ? 'Install Codex CLI (`npm i -g @openai/codex`) and sign in with `codex login`, or switch the provider dropdown / enable WSL mode.'
+          : thread.provider === 'dsh'
+            ? 'Install DeepSeek Harness (`npm i -g @deepseek-ai/dsh`) and configure your model key via `dsh web` (or `~/.dsh/.credentials.yaml`), or switch the provider dropdown / enable WSL mode.'
+            : 'Install Antigravity CLI (`agy`) and sign in once with `agy`, or switch the provider dropdown / enable WSL mode.';
+      assistantMsg.text = `Local CLI \`${cliName}\` was not found on this machine.\n\n${installHint}`;
       this._save();
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       return;
@@ -669,6 +867,27 @@ class ChatManager {
         if (thread.wslDistro) spawnArgs.push('-d', thread.wslDistro);
         if (thread.wslPath) spawnArgs.push('--cd', thread.wslPath);
         spawnArgs.push('--', 'codex', ...cliArgs);
+      } else {
+        spawnCmd = provInfo.binary;
+        spawnArgs = cliArgs;
+      }
+    } else if (thread.provider === 'dsh') {
+      // DeepSeek Harness (dsh) headless NDJSON mode
+      const cliArgs = ['--profile', 'headless', '--json'];
+      if (thread.externalThreadId) {
+        cliArgs.push('--session-id', thread.externalThreadId);
+      }
+      if (thread.model) {
+        cliArgs.push('--model', thread.model);
+      }
+      cliArgs.push(fullPrompt);
+
+      if (useWsl) {
+        spawnCmd = 'wsl.exe';
+        spawnArgs = [];
+        if (thread.wslDistro) spawnArgs.push('-d', thread.wslDistro);
+        if (thread.wslPath) spawnArgs.push('--cd', thread.wslPath);
+        spawnArgs.push('--', 'dsh', ...cliArgs);
       } else {
         spawnCmd = provInfo.binary;
         spawnArgs = cliArgs;
@@ -803,4 +1022,13 @@ class ChatManager {
   }
 }
 
-module.exports = { ChatManager, DEFAULT_MODELS, pickBestBinaryCandidate, parseNpmCmdShim, resolveSpawnCommand };
+module.exports = {
+  ChatManager,
+  DEFAULT_MODELS,
+  pickBestBinaryCandidate,
+  parseNpmCmdShim,
+  resolveSpawnCommand,
+  upsertDshCordisPatch,
+  linkDeepSeekHarness,
+  parseProviderJsonLine,
+};

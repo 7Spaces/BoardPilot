@@ -1,11 +1,13 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { analyzeLogs } = require('./analyzer');
 const { symbolizeCrash } = require('./symbolizer');
 
 const PROTOCOL_VERSION = '2024-11-05';
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const WORKBENCH_URI = 'ui://boardpilot/workbench.html';
 const WORKBENCH_HTML_PATH = path.resolve(__dirname, '..', 'mcp', 'ui-workbench.html');
 
@@ -824,8 +826,73 @@ const PLUGIN_CORE_TOOLS = new Set([
   'boardpilot_ui_resolve_prompt',
 ]);
 
+function yamlSingleQuote(value) {
+  return `'${String(value ?? '').replace(/'/g, "''")}'`;
+}
+
+function buildDshPatchYaml({ transport = 'stdio', serverUrl = 'http://127.0.0.1:3456', mcpEntry, nodeBin = 'node' } = {}) {
+  const entry = mcpEntry || path.resolve(__dirname, '..', 'mcp', 'server.js');
+  if (transport === 'http' || transport === 'streamable-http') {
+    const cleanBase = String(serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+    const mcpUrl = cleanBase.endsWith('/mcp') ? cleanBase : `${cleanBase}/mcp`;
+    return [
+      '- insert:',
+      '    id: mcp-boardpilot',
+      "    name: '@deepseek-ai/dsh-mcp-client'",
+      '    config:',
+      '      serverName: boardpilot',
+      '      transport: streamable-http',
+      `      url: ${yamlSingleQuote(mcpUrl)}`,
+      '      toolCallTimeoutMs: 120000',
+    ].join('\n');
+  }
+  return [
+    '- insert:',
+    '    id: mcp-boardpilot',
+    "    name: '@deepseek-ai/dsh-mcp-client'",
+    '    config:',
+    '      serverName: boardpilot',
+    '      transport: stdio',
+    `      command: ${yamlSingleQuote(nodeBin || 'node')}`,
+    '      args:',
+    `        - ${yamlSingleQuote(entry)}`,
+    '      env:',
+    `        BOARDPILOT_URL: ${yamlSingleQuote(serverUrl)}`,
+    '      toolCallTimeoutMs: 120000',
+  ].join('\n');
+}
+
+function getNetworkMcpUrls(serverUrl) {
+  let port = 3456;
+  try {
+    const parsed = new URL(serverUrl);
+    port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  } catch {
+    port = 3456;
+  }
+  const urls = [];
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const [name, addrs] of Object.entries(ifaces || {})) {
+      for (const addr of addrs || []) {
+        if (addr.family === 'IPv4' && !addr.internal && addr.address) {
+          urls.push({
+            interface: name,
+            address: addr.address,
+            url: `http://${addr.address}:${port}/mcp`,
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return urls;
+}
+
 function buildMcpConfigs(serverUrl) {
   const mcpEntry = path.resolve(__dirname, '..', 'mcp', 'server.js');
+  const skillPath = path.resolve(__dirname, '..', 'skills', 'boardpilot-debug', 'SKILL.md');
   const codexToml = `[mcp_servers.boardpilot]
 command = "node"
 args = ["${mcpEntry}"]
@@ -849,7 +916,29 @@ env = { BOARDPILOT_URL = "${serverUrl}" }
     null,
     2
   );
-  return { serverUrl, mcpEntry, codexToml, antigravityJson };
+  const dshStdioYaml = buildDshPatchYaml({ transport: 'stdio', serverUrl, mcpEntry, nodeBin: 'node' }) + '\n';
+  const dshHttpYaml = buildDshPatchYaml({ transport: 'streamable-http', serverUrl, mcpEntry }) + '\n';
+  const networkUrls = getNetworkMcpUrls(serverUrl);
+  const dshSelfInstallPrompt = [
+    'Please connect BoardPilot MCP to my DeepSeek Harness environment:',
+    '1. Append the following entry to ~/.dsh/profiles/web/cordis.patch.yml (and ~/.dsh/profiles/headless/cordis.patch.yml if it exists), keeping all existing entries:',
+    '```yaml',
+    dshHttpYaml.trimEnd(),
+    '```',
+    `2. If running on the same machine as BoardPilot, you may alternatively use transport: stdio with command: node and args: [${yamlSingleQuote(mcpEntry)}], and copy ${skillPath} to ~/.dsh/skills/boardpilot-debug/SKILL.md.`,
+    '3. Verify the config is valid YAML and test calling mcp__boardpilot__boardpilot_status (make sure session mode is Standard or Code).',
+  ].join('\n');
+
+  return {
+    serverUrl,
+    mcpEntry,
+    codexToml,
+    antigravityJson,
+    dshStdioYaml,
+    dshHttpYaml,
+    dshSelfInstallPrompt,
+    networkUrls,
+  };
 }
 
 class McpDispatcher {
@@ -1648,18 +1737,23 @@ class McpDispatcher {
 
     try {
       if (method === 'initialize') {
+        const requestedVersion = params?.protocolVersion;
+        const negotiatedVersion =
+          requestedVersion && SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
+            ? requestedVersion
+            : PROTOCOL_VERSION;
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            protocolVersion: PROTOCOL_VERSION,
+            protocolVersion: negotiatedVersion,
             capabilities: {
               tools: { listChanged: false },
               resources: { listChanged: false },
             },
             serverInfo: {
               name: 'BoardPilot MCP',
-              version: '0.8.1',
+              version: '0.8.2',
             },
           },
         };
@@ -1758,4 +1852,14 @@ class McpDispatcher {
   }
 }
 
-module.exports = { MCP_TOOLS, MCP_RESOURCES, WORKBENCH_URI, McpDispatcher, buildMcpConfigs, PROTOCOL_VERSION };
+module.exports = {
+  MCP_TOOLS,
+  MCP_RESOURCES,
+  WORKBENCH_URI,
+  McpDispatcher,
+  buildMcpConfigs,
+  buildDshPatchYaml,
+  getNetworkMcpUrls,
+  PROTOCOL_VERSION,
+  SUPPORTED_PROTOCOL_VERSIONS,
+};

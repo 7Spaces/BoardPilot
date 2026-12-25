@@ -771,6 +771,155 @@ async function main() {
     }
     console.log('[PASS] Windows npm .cmd shim resolution (prevents ENOENT -4058) OK');
 
+    // 32. Standard MCP Streamable HTTP compliance (initialize, 202 notification, 405 GET, batch, 204 DELETE)
+    const initHttpRes = await fetch(`${BASE_URL}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3201,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'dsh-test-client', version: '0.1.0' },
+        },
+      }),
+    });
+    assert.strictEqual(initHttpRes.status, 200);
+    const mcpSid = initHttpRes.headers.get('mcp-session-id');
+    assert.ok(mcpSid && mcpSid.length > 8, 'initialize must return Mcp-Session-Id header');
+    const initHttpBody = await initHttpRes.json();
+    assert.strictEqual(initHttpBody.result.protocolVersion, '2025-03-26');
+
+    const notifRes = await fetch(`${BASE_URL}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Mcp-Session-Id': mcpSid,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.strictEqual(notifRes.status, 202, 'Streamable HTTP notifications must return 202 Accepted');
+
+    const getMcpRes = await fetch(`${BASE_URL}/mcp`, { method: 'GET' });
+    assert.strictEqual(getMcpRes.status, 405, 'GET /mcp without SSE must return 405 Method Not Allowed');
+    assert.ok((getMcpRes.headers.get('allow') || '').includes('POST'));
+
+    const batchRes = await fetch(`${BASE_URL}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 3202, method: 'ping' },
+        { jsonrpc: '2.0', id: 3203, method: 'tools/list' },
+      ]),
+    });
+    assert.strictEqual(batchRes.status, 200);
+    const batchBody = await batchRes.json();
+    assert.ok(Array.isArray(batchBody) && batchBody.length === 2);
+    assert.ok(batchBody[1].result.tools.length >= 60);
+
+    const delMcpRes = await fetch(`${BASE_URL}/mcp`, {
+      method: 'DELETE',
+      headers: { 'Mcp-Session-Id': mcpSid },
+    });
+    assert.strictEqual(delMcpRes.status, 204);
+    console.log('[PASS] Standard MCP Streamable HTTP compliance OK');
+
+    // 33. DeepSeek Harness (dsh) MCP config, /api/mcp/link-dsh, and YAML patch preservation
+    const mcpInfo = await req('/api/mcp/info');
+    assert.ok(mcpInfo.dshStdioYaml.includes("'@deepseek-ai/dsh-mcp-client'"));
+    assert.ok(mcpInfo.dshStdioYaml.includes('transport: stdio'));
+    assert.ok(mcpInfo.dshHttpYaml.includes('transport: streamable-http'));
+    assert.ok(mcpInfo.dshHttpYaml.includes('/mcp'));
+    assert.ok(mcpInfo.dshSelfInstallPrompt.includes('cordis.patch.yml'));
+    assert.ok(Array.isArray(mcpInfo.networkUrls));
+
+    const tmpDshHome = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-dsh-test-'));
+    try {
+      // Seed an existing unrelated plugin entry in web/cordis.patch.yml to verify preservation
+      const webPatch = path.join(tmpDshHome, 'profiles', 'web', 'cordis.patch.yml');
+      fs.mkdirSync(path.dirname(webPatch), { recursive: true });
+      fs.writeFileSync(
+        webPatch,
+        "- insert:\n    id: mcp-existing\n    name: '@deepseek-ai/dsh-mcp-client'\n    config:\n      serverName: existing\n      transport: stdio\n      command: echo\n",
+        'utf8'
+      );
+
+      const linkStdio = await req('/api/mcp/link-dsh', {
+        method: 'POST',
+        body: JSON.stringify({
+          transport: 'stdio',
+          dshHome: tmpDshHome,
+        }),
+      });
+      assert.strictEqual(linkStdio.ok, true);
+      assert.strictEqual(linkStdio.transport, 'stdio');
+      assert.ok(fs.existsSync(path.join(tmpDshHome, 'skills', 'boardpilot-debug', 'SKILL.md')));
+
+      const webAfterStdio = fs.readFileSync(webPatch, 'utf8');
+      assert.ok(webAfterStdio.includes('id: mcp-existing'), 'existing DSH plugin entry must be preserved');
+      assert.ok(webAfterStdio.includes('id: mcp-boardpilot'));
+      assert.ok(webAfterStdio.includes('transport: stdio'));
+
+      // Switch to streamable-http and ensure mcp-boardpilot is replaced cleanly without duplicating
+      const linkHttp = await req('/api/mcp/link-dsh', {
+        method: 'POST',
+        body: JSON.stringify({
+          transport: 'streamable-http',
+          dshHome: tmpDshHome,
+          serverUrl: 'http://192.168.1.50:3456',
+        }),
+      });
+      assert.strictEqual(linkHttp.transport, 'streamable-http');
+      const webAfterHttp = fs.readFileSync(webPatch, 'utf8');
+      assert.ok(webAfterHttp.includes('id: mcp-existing'), 'existing DSH plugin entry still preserved');
+      assert.strictEqual((webAfterHttp.match(/id: mcp-boardpilot/g) || []).length, 1, 'no duplicate mcp-boardpilot blocks');
+      assert.ok(webAfterHttp.includes("url: 'http://192.168.1.50:3456/mcp'"));
+      assert.ok(fs.existsSync(path.join(tmpDshHome, 'profiles', 'headless', 'cordis.patch.yml')));
+    } finally {
+      fs.rmSync(tmpDshHome, { recursive: true, force: true });
+    }
+    console.log('[PASS] DeepSeek Harness (dsh) MCP auto-link & YAML preservation OK');
+
+    // 34. DeepSeek Harness (dsh) built-in AI Chat provider & NDJSON stream parser
+    const dshChatOverview = await req('/api/chat');
+    assert.ok(dshChatOverview.providers.dsh, 'dsh provider must be listed');
+    assert.ok(Array.isArray(dshChatOverview.providers.dsh.models) && dshChatOverview.providers.dsh.models.length >= 2);
+    const dshThread = await req('/api/chat/threads', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: 'DSH Smoke Thread',
+        provider: 'dsh',
+        model: 'deepseek-chat',
+      }),
+    });
+    assert.strictEqual(dshThread.provider, 'dsh');
+    assert.strictEqual(dshThread.model, 'deepseek-chat');
+    await req(`/api/chat/threads/${dshThread.id}`, { method: 'DELETE' });
+
+    const { parseProviderJsonLine } = require('../server/chat');
+    assert.strictEqual(
+      parseProviderJsonLine('dsh', JSON.stringify({ type: 'session', sessionId: 'session-abc123' })).threadId,
+      'session-abc123'
+    );
+    assert.strictEqual(
+      parseProviderJsonLine('dsh', JSON.stringify({ type: 'tool_call', name: 'mcp__boardpilot__boardpilot_read' })).toolEvent,
+      'tool: mcp__boardpilot__boardpilot_read'
+    );
+    assert.strictEqual(
+      parseProviderJsonLine('dsh', JSON.stringify({ type: 'text_delta', delta: 'Board booted.' })).text,
+      'Board booted.'
+    );
+    assert.strictEqual(
+      parseProviderJsonLine('dsh', JSON.stringify({ type: 'result', text: 'SYSTEM_READY verified' })).finalText,
+      'SYSTEM_READY verified'
+    );
+    console.log('[PASS] DeepSeek Harness (dsh) AI Chat provider & NDJSON parser OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

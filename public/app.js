@@ -2214,14 +2214,35 @@
   }
 
   // ===== MCP Info & Activity =====
+  function renderDshMcpSnippet() {
+    const pre = $('#dsh-config-pre');
+    if (!pre || !state.mcpInfo) return;
+    const mode = $('#dsh-transport-select')?.value || 'stdio';
+    pre.textContent = mode === 'streamable-http' ? state.mcpInfo.dshHttpYaml || '' : state.mcpInfo.dshStdioYaml || '';
+  }
+
   async function loadMcpInfo() {
     try {
       const info = await api('/api/mcp/info');
       state.mcpInfo = info;
       $('#mcp-http-url').textContent = `${info.serverUrl}/mcp`;
       $('#mcp-stdio-entry').textContent = info.mcpEntry;
+      const lanRow = $('#mcp-lan-row');
+      const lanEl = $('#mcp-lan-url');
+      if (lanRow && lanEl) {
+        const net = Array.isArray(info.networkUrls) ? info.networkUrls : [];
+        if (net.length > 0) {
+          lanRow.classList.remove('hidden');
+          lanEl.textContent = info.bindAll
+            ? net.map((n) => n.url).join(' , ')
+            : `${net[0].url} (start with HOST=0.0.0.0 for WSL/LAN)`;
+        } else {
+          lanRow.classList.add('hidden');
+        }
+      }
       $('#codex-config-pre').textContent = info.codexToml;
       $('#antigravity-config-pre').textContent = info.antigravityJson;
+      renderDshMcpSnippet();
       state.mcpActivity = info.activity || [];
       renderMcpActivity();
     } catch (err) {
@@ -2232,7 +2253,7 @@
   function renderMcpActivity() {
     const el = $('#mcp-activity-list');
     if (!state.mcpActivity || state.mcpActivity.length === 0) {
-      el.innerHTML = '<div class="muted">Waiting for Codex / Antigravity MCP calls...</div>';
+      el.innerHTML = '<div class="muted">Waiting for Codex / Antigravity / DeepSeek Harness MCP calls...</div>';
       return;
     }
     el.innerHTML = state.mcpActivity
@@ -2471,11 +2492,13 @@
     if (!bar || !p) return;
     const agyCls = p.agy?.available ? 'ok' : 'miss';
     const codexCls = p.codex?.available ? 'ok' : 'miss';
-    const linked = p.mcpLinked?.agy || p.mcpLinked?.codex;
+    const dshCls = p.dsh?.available ? 'ok' : 'miss';
+    const linkedList = ['agy', 'codex', 'dsh'].filter((k) => p.mcpLinked?.[k]);
     bar.innerHTML = `
       <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${p.agy?.available ? 'ready' : 'not found'}</span>
       <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? 'ready' : 'not found'}</span>
-      ${linked ? '<span class="cli-pill ok">MCP auto-linked</span>' : ''}
+      <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? 'ready' : 'not found'}</span>
+      ${linkedList.length ? `<span class="cli-pill ok" title="Auto-linked MCP: ${escapeHtml(linkedList.join(', '))}">MCP linked (${escapeHtml(linkedList.join('/'))})</span>` : ''}
     `;
 
     // Show WSL box when running on Windows with WSL distros
@@ -2511,7 +2534,7 @@
       box.innerHTML = `
         <div class="chat-empty">
           <div style="font-size:13px;color:var(--text);font-weight:600;">Direct Embedded AI Chat</div>
-          <div class="muted">Reuses your local signed-in Antigravity (agy) or Codex (codex) account — no API key needed. Highlight any terminal output to quote it here.</div>
+          <div class="muted">Reuses your local Antigravity (agy), Codex (codex), or DeepSeek Harness (dsh) CLI. Highlight any terminal output to quote it here.</div>
           <div class="chat-quick-prompts">
             <button type="button" class="chat-quick-btn" data-quick-prompt="Analyze the current serial logs, identify the root cause in the project code, fix it, rebuild/flash and verify boot.">⚡ Diagnose serial error, patch code &amp; verify</button>
             <button type="button" class="chat-quick-btn" data-quick-prompt="Inspect the project build &amp; flash instructions (including any U-Boot/TFTP commands) and summarize how to build and flash this board.">🔍 Inspect project board, build &amp; U-Boot/TFTP flow</button>
@@ -3089,6 +3112,39 @@
         toast(`Saved ${state.selectedFilePath}`);
       } catch (err) {
         toast(err.message, true);
+      }
+    });
+
+    $('#dsh-transport-select')?.addEventListener('change', () => {
+      renderDshMcpSnippet();
+    });
+
+    $('#btn-link-dsh')?.addEventListener('click', async () => {
+      try {
+        const transport = $('#dsh-transport-select')?.value || 'stdio';
+        const res = await api('/api/mcp/link-dsh', {
+          method: 'POST',
+          body: JSON.stringify({
+            transport,
+            serverUrl: state.mcpInfo?.serverUrl || undefined,
+          }),
+        });
+        toast(`Linked DeepSeek Harness (${res.transport}) -> ${res.dshHome}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-copy-dsh')?.addEventListener('click', () => {
+      navigator.clipboard?.writeText($('#dsh-config-pre').textContent);
+      toast('Copied DeepSeek Harness YAML config');
+    });
+
+    $('#btn-copy-dsh-prompt')?.addEventListener('click', () => {
+      const promptText = state.mcpInfo?.dshSelfInstallPrompt || '';
+      if (promptText) {
+        navigator.clipboard?.writeText(promptText);
+        toast('Copied self-install prompt — paste into DeepSeek Harness chat');
       }
     });
 

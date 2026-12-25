@@ -102,11 +102,40 @@ function setupCodex() {
   console.log(`  url   : ${boardpilotUrl}`);
 }
 
+function setupDeepSeekHarness() {
+  const { linkDeepSeekHarness } = require('../server/chat');
+  const useHttp = args.includes('--http') || args.includes('--streamable-http');
+  const transport = useHttp ? 'streamable-http' : 'stdio';
+  const result = linkDeepSeekHarness({
+    serverUrl: boardpilotUrl,
+    transport,
+    profiles: ['web', 'headless'],
+    overwrite: true,
+    nodeBin: process.execPath,
+  });
+
+  console.log(`[BoardPilot] Configured DeepSeek Harness MCP (${result.transport})`);
+  for (const p of result.profiles) {
+    console.log(`  ${p.profile.padEnd(8)}: ${p.filePath}`);
+  }
+  if (result.skillPath) {
+    console.log(`  skill   : ${result.skillPath}`);
+  }
+  console.log(`  url     : ${boardpilotUrl}`);
+  if (isWsl()) {
+    console.log('\n[WSL Tip] If BoardPilot runs on Windows holding COM ports, run with:');
+    console.log('          node scripts/setup-mcp.js dsh --http --url http://<windows-ip>:3456');
+  }
+  console.log('\n[DSH Tip] Switch your DSH session mode to Standard or Code (Minimal hides MCP tools).');
+}
+
 if (target === 'antigravity' || target === 'agy') {
   setupAntigravity();
 } else if (target === 'codex') {
   setupCodex();
+} else if (target === 'dsh' || target === 'deepseek' || target === 'deepseek-harness') {
+  setupDeepSeekHarness();
 } else {
-  console.error('Usage: node scripts/setup-mcp.js <antigravity|codex> [--url http://127.0.0.1:3456]');
+  console.error('Usage: node scripts/setup-mcp.js <antigravity|codex|dsh> [--http] [--url http://127.0.0.1:3456]');
   process.exit(1);
 }

@@ -146,12 +146,13 @@
               <button id="btn-chat-del" class="btn btn-xs btn-ghost" title="Delete current conversation">&times;</button>
             </div>
             <div class="chat-row">
-              <select id="chat-provider-select" class="chat-select-sm" title="Local CLI Provider (uses your signed-in account)">
+              <select id="chat-provider-select" class="chat-select-sm" title="Local CLI Provider (Antigravity / Codex / DeepSeek Harness)">
                 <option value="agy">Antigravity (agy)</option>
                 <option value="codex">Codex (codex)</option>
+                <option value="dsh">DeepSeek Harness (dsh)</option>
               </select>
               <select id="chat-model-select" class="chat-select" title="Model"></select>
-              <button id="btn-chat-detect" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex CLIs & auto-link MCP">↻</button>
+              <button id="btn-chat-detect" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex/dsh CLIs & auto-link MCP">↻</button>
             </div>
             <div id="chat-provider-status" class="chat-status-bar"></div>
             <details id="chat-wsl-box" class="chat-wsl-box hidden">
@@ -159,7 +160,7 @@
               <div class="chat-wsl-inner">
                 <label class="checkbox-field">
                   <input id="chat-use-wsl" type="checkbox" />
-                  <span>Run agy/codex inside WSL</span>
+                  <span>Run agy/codex/dsh inside WSL</span>
                 </label>
                 <div class="field-row">
                   <select id="chat-wsl-distro" class="chat-select-sm"></select>
@@ -177,7 +178,7 @@
               <button id="btn-quote-terminal" type="button" class="btn btn-xs btn-ghost" title="Quote selected terminal text (or last 40 lines if nothing selected)">+ Quote Log</button>
             </div>
             <form id="form-chat" class="chat-input-wrap">
-              <textarea id="chat-input" class="chat-textarea" rows="2" placeholder="Ask Antigravity / Codex to debug, edit code, flash via U-Boot/TFTP... (Enter to send, Shift+Enter newline)"></textarea>
+              <textarea id="chat-input" class="chat-textarea" rows="2" placeholder="Ask Antigravity / Codex / DeepSeek Harness to debug, edit code, flash via U-Boot/TFTP... (Enter to send, Shift+Enter newline)"></textarea>
               <div class="chat-send-col">
                 <button id="btn-chat-send" type="submit" class="btn btn-sm btn-primary">Send</button>
                 <button id="btn-chat-stop" type="button" class="btn btn-sm btn-danger hidden">Stop</button>
@@ -327,17 +328,40 @@
         <!-- Tab: AI / MCP -->
         <div id="panel-mcp" class="ipanel">
           <div class="panel-block">
-            <div class="block-title">MCP Integration (Codex &amp; Antigravity)</div>
+            <div class="block-title">MCP Integration (Codex, Antigravity &amp; DeepSeek Harness)</div>
             <p class="muted">
-              BoardPilot auto-links local Antigravity and Codex MCP configs on startup. You can also copy configs manually below for remote/WSL environments.
+              BoardPilot auto-links local Antigravity, Codex, and DeepSeek Harness (~/.dsh) MCP configs on startup. You can also copy configs manually below for remote/WSL environments.
             </p>
             <div class="kv-row">
               <span class="kv-key">HTTP MCP</span>
               <code id="mcp-http-url" class="kv-val">—</code>
             </div>
+            <div id="mcp-lan-row" class="kv-row hidden">
+              <span class="kv-key">WSL / LAN</span>
+              <code id="mcp-lan-url" class="kv-val">—</code>
+            </div>
             <div class="kv-row">
               <span class="kv-key">Stdio Entry</span>
               <code id="mcp-stdio-entry" class="kv-val">—</code>
+            </div>
+          </div>
+
+          <div class="panel-block">
+            <div class="block-head">
+              <span class="block-title">DeepSeek Harness (~/.dsh/profiles/web/cordis.patch.yml)</span>
+              <div class="side-actions">
+                <select id="dsh-transport-select" class="chat-select-sm" style="width:auto;padding:2px 6px;font-size:11px;" title="DeepSeek Harness MCP transport">
+                  <option value="stdio">Stdio</option>
+                  <option value="streamable-http">Streamable HTTP</option>
+                </select>
+                <button id="btn-link-dsh" class="btn btn-xs btn-primary" title="Write cordis.patch.yml (web &amp; headless) and copy SKILL.md into ~/.dsh">Auto-Link ~/.dsh</button>
+                <button id="btn-copy-dsh" class="btn btn-xs btn-secondary">Copy</button>
+              </div>
+            </div>
+            <pre id="dsh-config-pre" class="code-box"></pre>
+            <div class="block-head" style="margin-top:6px;">
+              <span class="muted" style="font-size:11px;">Use <b>Standard</b> or <b>Code</b> mode in DSH (Minimal hides MCP tools).</span>
+              <button id="btn-copy-dsh-prompt" class="btn btn-xs btn-ghost" title="Copy a ready-to-paste prompt so DSH installs BoardPilot MCP automatically (ideal for WSL/remote)">Copy Self-Install Prompt</button>
             </div>
           </div>
 

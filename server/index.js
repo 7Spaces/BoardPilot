@@ -3,6 +3,7 @@
 
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const express = require('express');
 const { WebSocketServer } = require('ws');
@@ -13,7 +14,7 @@ const { SessionManager } = require('./sessions');
 const { CommandGuard } = require('./guard');
 const { UserActionQueue } = require('./prompts');
 const { BuildFlashRunner } = require('./builder');
-const { ChatManager } = require('./chat');
+const { ChatManager, linkDeepSeekHarness } = require('./chat');
 const { TimelineAggregator } = require('./timeline');
 const { DebugWorkflowEngine } = require('./workflow');
 const { ProfileManager } = require('./profiles');
@@ -357,20 +358,118 @@ function createBoardPilotServer(options = {}) {
   })));
   app.post('/api/prompts/:id/resolve', wrap((req) => prompts.resolveAction(req.params.id, req.body || {})));
 
-  // MCP Info, Config Snippets, Activity & HTTP JSON-RPC endpoint
+  // MCP Info, Config Snippets, One-Click DSH Linker & Streamable HTTP JSON-RPC endpoint
+  const mcpHttpSessions = new Map(); // sessionId -> { createdAt, protocolVersion }
+
   app.get('/api/mcp/info', (req, res) => {
     const reqUrl = `http://${req.headers.host || `${HOST}:${PORT}`}`;
     res.json({
       ...buildMcpConfigs(reqUrl),
+      host: HOST,
+      bindAll: HOST === '0.0.0.0' || HOST === '::',
+      activeHttpSessions: mcpHttpSessions.size,
       tools: MCP_TOOLS,
       activity: mcpDispatcher.getActivity(),
     });
   });
 
+  app.post('/api/mcp/link-dsh', wrap((req) => {
+    const transport = req.body?.transport === 'streamable-http' || req.body?.transport === 'http'
+      ? 'streamable-http'
+      : 'stdio';
+    const targetUrl = String(req.body?.serverUrl || serverUrl).trim() || serverUrl;
+    const result = linkDeepSeekHarness({
+      serverUrl: targetUrl,
+      transport,
+      dshHome: req.body?.dshHome || undefined,
+      overwrite: true,
+    });
+    const providers = chatManager.detectProviders({ autoLink: false });
+    providers.mcpLinked = { ...(providers.mcpLinked || {}), dsh: true };
+    eventBus.emit('chat_threads_updated', chatManager.getOverview());
+    return result;
+  }));
+
+  function setMcpCorsHeaders(res) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, GET, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, X-BoardPilot-Token, Mcp-Session-Id, Mcp-Protocol-Version');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version');
+  }
+
+  app.options('/mcp', (req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+
+  app.get('/mcp', (req, res) => {
+    setMcpCorsHeaders(res);
+    res.setHeader('Allow', 'POST, DELETE');
+    res.status(405).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method Not Allowed: use POST for Streamable HTTP JSON-RPC requests' },
+      id: null,
+    });
+  });
+
+  app.delete('/mcp', (req, res) => {
+    setMcpCorsHeaders(res);
+    const sid = req.headers['mcp-session-id'];
+    if (sid) mcpHttpSessions.delete(String(sid));
+    res.status(204).end();
+  });
+
   app.post('/mcp', async (req, res) => {
+    setMcpCorsHeaders(res);
+    const incomingSid = req.headers['mcp-session-id'] ? String(req.headers['mcp-session-id']) : null;
+
+    if (Array.isArray(req.body)) {
+      const responses = [];
+      let negotiatedVersion = null;
+      let sessionId = incomingSid;
+      for (const msg of req.body) {
+        const r = await mcpDispatcher.handleJsonRpc(msg);
+        if (r !== null) {
+          if (msg?.method === 'initialize' && r?.result?.protocolVersion) {
+            negotiatedVersion = r.result.protocolVersion;
+            if (!sessionId) {
+              sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+              mcpHttpSessions.set(sessionId, { createdAt: Date.now(), protocolVersion: negotiatedVersion });
+            }
+          }
+          responses.push(r);
+        }
+      }
+      if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
+      if (negotiatedVersion) res.setHeader('Mcp-Protocol-Version', negotiatedVersion);
+      if (responses.length === 0) {
+        res.status(202).end();
+        return;
+      }
+      res.json(responses);
+      return;
+    }
+
     const response = await mcpDispatcher.handleJsonRpc(req.body);
+    let sessionId = incomingSid;
+    if (req.body?.method === 'initialize' && response?.result?.protocolVersion) {
+      if (!sessionId) {
+        sessionId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+      }
+      mcpHttpSessions.set(sessionId, {
+        createdAt: Date.now(),
+        protocolVersion: response.result.protocolVersion,
+      });
+      res.setHeader('Mcp-Protocol-Version', response.result.protocolVersion);
+    } else if (sessionId && mcpHttpSessions.has(sessionId)) {
+      const sess = mcpHttpSessions.get(sessionId);
+      if (sess?.protocolVersion) res.setHeader('Mcp-Protocol-Version', sess.protocolVersion);
+    }
+    if (sessionId) {
+      res.setHeader('Mcp-Session-Id', sessionId);
+    }
     if (response === null) {
-      res.status(204).end();
+      res.status(202).end();
       return;
     }
     res.json(response);

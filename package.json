@@ -42,6 +42,7 @@
     "benchmark": "node scripts/benchmark.js",
     "setup:antigravity": "node scripts/setup-mcp.js antigravity",
     "setup:codex": "node scripts/setup-mcp.js codex",
+    "setup:dsh": "node scripts/setup-mcp.js dsh",
     "pack:release": "node scripts/pack-release.js"
   },
   "build": {
