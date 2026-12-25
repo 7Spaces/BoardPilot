@@ -46,12 +46,6 @@ function createBoardPilotServer(options = {}) {
   const profiles = new ProfileManager({ projectManager, settingsManager });
   const testRunner = new HilTestRunner({ eventBus, sessionManager, profileManager: profiles });
   const transferManager = new FileTransferManager({ eventBus, sessionManager, projectManager });
-  const chatManager = new ChatManager({
-    eventBus,
-    projectManager,
-    sessionManager,
-    serverUrl,
-  });
   const mcpDispatcher = new McpDispatcher({
     eventBus,
     settingsManager,
@@ -65,6 +59,14 @@ function createBoardPilotServer(options = {}) {
     profiles,
     testRunner,
     transferManager,
+  });
+  const chatManager = new ChatManager({
+    eventBus,
+    projectManager,
+    sessionManager,
+    serverUrl,
+    settingsManager,
+    mcpDispatcher,
   });
 
   const app = express();
@@ -108,7 +110,7 @@ function createBoardPilotServer(options = {}) {
 
   // Health & overview
   app.get('/api/health', (req, res) => {
-    const cfg = settingsManager.get();
+    const cfg = settingsManager.getSafe();
     const authRequired = Boolean(settingsManager.getEffectiveToken());
     const safeSettings = {
       ...cfg,
@@ -134,15 +136,35 @@ function createBoardPilotServer(options = {}) {
   });
 
   // Global Settings (log dir, max lines, ms timestamps, guard toggle)
-  app.get('/api/settings', wrap(() => settingsManager.get()));
+  app.get('/api/settings', wrap(() => settingsManager.getSafe()));
   app.put('/api/settings', wrap((req) => {
-    const updated = settingsManager.update(req.body || {});
-    eventBus.emit('settings_updated', updated);
-    return updated;
+    settingsManager.update(req.body || {});
+    const safe = settingsManager.getSafe();
+    eventBus.emit('settings_updated', safe);
+    if (req.body && req.body.customApi) {
+      chatManager.detectProviders({ autoLink: false });
+      eventBus.emit('chat_threads_updated', chatManager.getOverview());
+    }
+    return safe;
   }));
 
-  // Embedded AI Chat (Antigravity agy / Codex CLI — auto-detected, multi-thread, context quoting)
+  // Embedded AI Chat (Antigravity agy / Codex CLI / DSH / Custom API relay — auto-detected, multi-thread, context quoting)
   app.get('/api/chat', wrap(() => chatManager.getOverview()));
+  app.put('/api/chat/custom-api', wrap((req) => {
+    settingsManager.update({ customApi: req.body || {} });
+    chatManager.detectProviders({ autoLink: false });
+    const overview = chatManager.getOverview();
+    const safeSettings = settingsManager.getSafe();
+    eventBus.emit('settings_updated', safeSettings);
+    eventBus.emit('chat_threads_updated', overview);
+    return {
+      ok: true,
+      custom: overview.providers.custom,
+      overview,
+      settings: safeSettings,
+    };
+  }));
+  app.post('/api/chat/custom-api/models', wrap((req) => chatManager.fetchCustomApiModels(req.body || {})));
   app.post('/api/chat/detect', wrap((req) => ({
     providers: chatManager.detectProviders({
       autoLink: req.body?.autoLink !== false,
@@ -558,7 +580,7 @@ function createBoardPilotServer(options = {}) {
         payload: {
           mode: runtimeMode,
           projects: projectManager.list(),
-          settings: settingsManager.get(),
+          settings: settingsManager.getSafe(),
           chat: chatManager.getOverview(),
           sessions: sessionManager.list(),
           controlMode: sessionManager.getControlMode().mode,

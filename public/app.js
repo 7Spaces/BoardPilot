@@ -122,6 +122,33 @@
       .replace(/"/g, '&quot;');
   }
 
+  async function copyToClipboard(text) {
+    const value = String(text ?? '');
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+        // Fallback below for non-secure origins or denied permissions
+      }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   function stripAnsi(str) {
     // eslint-disable-next-line no-control-regex
     return String(str).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
@@ -2686,6 +2713,7 @@
     agy: { short: 'AGY', name: 'Antigravity' },
     codex: { short: 'Codex', name: 'Codex' },
     dsh: { short: 'DSH', name: 'DeepSeek Harness' },
+    custom: { short: 'API', name: 'Custom API' },
   };
 
   function closeChatPickers() {
@@ -2719,7 +2747,7 @@
     const match = (models || []).find((m) => m.id === modelId);
     const raw = match ? match.label : modelId;
     return raw
-      .replace(/\s*\((Latest|Fast|Antigravity default|Codex default[^)]*|DSH default[^)]*)\)\s*/gi, '')
+      .replace(/\s*\((Latest|Fast|Antigravity default|Codex default[^)]*|DSH default[^)]*|Default:[^)]*)\)\s*/gi, '')
       .trim() || modelId;
   }
 
@@ -2748,7 +2776,7 @@
     const p = state.chat.providers;
     const activeProv = t?.provider || 'agy';
     const activeModel = t?.model || '';
-    const useWsl = Boolean(t?.useWsl && p?.wsl?.supported);
+    const useWsl = activeProv !== 'custom' && Boolean(t?.useWsl && p?.wsl?.supported);
     const meta = CHAT_PROVIDER_META[activeProv] || { short: activeProv.toUpperCase(), name: activeProv };
     const provInfo = p?.[activeProv];
     const models = provInfo?.models || [{ id: '', label: 'Auto (CLI default)' }];
@@ -2767,7 +2795,7 @@
     }
     const modelBtn = $('#chat-model-btn');
     if (modelBtn) {
-      modelBtn.title = activeModel ? `Model: ${activeModel}` : 'Model: Auto (CLI default)';
+      modelBtn.title = activeModel ? `Model: ${activeModel}` : 'Model: Auto (default)';
     }
 
     // Provider popover menu
@@ -2775,14 +2803,24 @@
     if (provMenu) {
       provMenu.innerHTML =
         `<div class="chat-picker-head"><span>AI Agent</span></div>` +
-        ['agy', 'codex', 'dsh']
+        ['agy', 'codex', 'dsh', 'custom']
           .map((pid) => {
             const pm = CHAT_PROVIDER_META[pid];
             const info = p?.[pid];
-            const dotCls = useWsl ? 'wsl' : info?.available ? 'ok' : 'miss';
-            const statusText = useWsl ? 'WSL' : info?.available ? 'ready' : 'not found';
+            const isCustom = pid === 'custom';
+            const dotCls = !isCustom && useWsl ? 'wsl' : info?.available ? 'ok' : 'miss';
+            const statusText = isCustom
+              ? info?.available
+                ? 'ready'
+                : 'setup'
+              : useWsl
+                ? 'WSL'
+                : info?.available
+                  ? 'ready'
+                  : 'not found';
             const activeCls = pid === activeProv ? 'active' : '';
-            return `<button type="button" class="chat-picker-item ${activeCls}" role="option" aria-selected="${pid === activeProv}" data-pick-provider="${pid}"><span class="chat-picker-item-main"><span class="chat-status-dot ${dotCls}"></span><span class="chat-picker-item-text"><span class="chat-picker-item-title">${escapeHtml(pm.name)}</span><span class="chat-picker-item-sub">${escapeHtml(pid)}</span></span></span><span class="chat-picker-item-right ${dotCls}"><span>${escapeHtml(statusText)}</span>${pid === activeProv ? '<span class="chat-picker-check">✓</span>' : ''}</span></button>`;
+            const subLabel = isCustom ? info?.protocol || 'openai' : pid;
+            return `<button type="button" class="chat-picker-item ${activeCls}" role="option" aria-selected="${pid === activeProv}" data-pick-provider="${pid}"><span class="chat-picker-item-main"><span class="chat-status-dot ${dotCls}"></span><span class="chat-picker-item-text"><span class="chat-picker-item-title">${escapeHtml(isCustom && info?.name ? info.name : pm.name)}</span><span class="chat-picker-item-sub">${escapeHtml(subLabel)}</span></span></span><span class="chat-picker-item-right ${dotCls}"><span>${escapeHtml(statusText)}</span>${pid === activeProv ? '<span class="chat-picker-check">✓</span>' : ''}</span></button>`;
           })
           .join('');
       provMenu.querySelectorAll('[data-pick-provider]').forEach((btn) => {
@@ -2795,6 +2833,16 @@
           cur.model = '';
           renderChatPickers();
           renderChatStatus();
+          if (provider === 'custom' && !state.chat.providers?.custom?.available) {
+            const dr = $('#chat-env-drawer');
+            if (dr) {
+              dr.classList.remove('hidden');
+              $('#btn-chat-env-toggle')?.classList.add('active');
+            }
+            const box = $('#chat-custom-api-box');
+            if (box) box.open = true;
+            $('#custom-api-url')?.focus();
+          }
           try {
             await api(`/api/chat/threads/${cur.id}`, {
               method: 'PUT',
@@ -2872,7 +2920,7 @@
     const t = getActiveChatThread();
     const activeProv = t?.provider || 'agy';
     const activeInfo = p[activeProv];
-    const useWsl = Boolean(t?.useWsl && p.wsl?.supported);
+    const useWsl = activeProv !== 'custom' && Boolean(t?.useWsl && p.wsl?.supported);
 
     const dot = $('#chat-active-dot');
     if (dot) {
@@ -2882,7 +2930,13 @@
 
     const notice = $('#chat-cli-missing-hint');
     if (notice) {
-      if (!useWsl && activeInfo && !activeInfo.available) {
+      if (activeProv === 'custom' && !activeInfo?.available) {
+        notice.textContent = 'Custom API not configured — click to set Base URL & API Key';
+        notice.classList.remove('hidden');
+      } else if (!useWsl && activeProv === 'agy' && activeInfo?.ideLauncher && !activeInfo?.available) {
+        notice.textContent = 'Detected Antigravity IDE launcher, not standalone agy CLI — click to check setup';
+        notice.classList.remove('hidden');
+      } else if (!useWsl && activeInfo && !activeInfo.available) {
         notice.textContent = `${activeProv} CLI not found — click to check setup / switch`;
         notice.classList.remove('hidden');
       } else {
@@ -2892,15 +2946,46 @@
 
     if (bar) {
       const agyCls = p.agy?.available ? 'ok' : 'miss';
+      const agyStatus = p.agy?.available ? 'ready' : p.agy?.ideLauncher ? 'IDE only' : 'not found';
       const codexCls = p.codex?.available ? 'ok' : 'miss';
       const dshCls = p.dsh?.available ? 'ok' : 'miss';
+      const customCls = p.custom?.available ? 'ok' : 'miss';
+      const customStatus = p.custom?.available ? 'ready' : 'setup';
       const linkedList = ['agy', 'codex', 'dsh'].filter((k) => p.mcpLinked?.[k]);
       bar.innerHTML = `
-        <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${p.agy?.available ? 'ready' : 'not found'}</span>
+        <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${agyStatus}</span>
         <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? 'ready' : 'not found'}</span>
         <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? 'ready' : 'not found'}</span>
+        <span class="cli-pill ${customCls}" title="${escapeHtml(p.custom?.baseUrl || p.custom?.authHint || '')}">api: ${customStatus}</span>
         ${linkedList.length ? `<span class="cli-pill ok" title="Auto-linked MCP: ${escapeHtml(linkedList.join(', '))}">MCP linked (${escapeHtml(linkedList.join('/'))})</span>` : ''}
       `;
+    }
+
+    // Populate Custom API form without overwriting actively edited inputs
+    if (p.custom) {
+      const protoEl = $('#custom-api-protocol');
+      if (protoEl && document.activeElement !== protoEl) {
+        protoEl.value = p.custom.protocol === 'anthropic' ? 'anthropic' : 'openai';
+      }
+      const urlEl = $('#custom-api-url');
+      if (urlEl && document.activeElement !== urlEl) {
+        urlEl.value = p.custom.baseUrl || '';
+      }
+      const modelEl = $('#custom-api-model');
+      if (modelEl && document.activeElement !== modelEl) {
+        modelEl.value = p.custom.defaultModel || '';
+      }
+      const toolsEl = $('#custom-api-tools');
+      if (toolsEl && document.activeElement !== toolsEl) {
+        toolsEl.checked = p.custom.enableTools !== false;
+      }
+      const keyEl = $('#custom-api-key');
+      if (keyEl) {
+        keyEl.placeholder = p.custom.hasApiKey
+          ? `Saved (${p.custom.apiKeyMasked}) — leave blank to keep`
+          : 'API Key (sk-...)';
+      }
+      $('#btn-custom-api-clear-key')?.classList.toggle('hidden', !p.custom.hasApiKey);
     }
 
     // Show WSL box when running on Windows with WSL distros
@@ -3015,6 +3100,7 @@
       if (id === 'agy') return 'Antigravity';
       if (id === 'codex') return 'Codex';
       if (id === 'dsh') return 'DSH';
+      if (id === 'custom') return state.chat.providers?.custom?.name || 'Custom API';
       return id ? String(id).toUpperCase() : 'AI';
     };
 
@@ -3037,7 +3123,7 @@
                 .join('')}</div>`
             : '';
         if (isUser) {
-          return `<div class="chat-msg user" title="${escapeHtml(formatTimeMs(m.ts))}">${quotesHtml}<div class="chat-user-text" data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div></div>`;
+          return `<div class="chat-msg user"><div class="chat-msg-meta chat-user-meta"><span class="chat-msg-author">You</span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy message">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(shortTime(m.ts))}</span></span></div>${quotesHtml}<div class="chat-user-text" data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div></div>`;
         }
 
         const toolsHtml =
@@ -3071,11 +3157,21 @@
       .join('');
 
     box.querySelectorAll('[data-copy-msg]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const msg = t.messages.find((x) => x.id === btn.dataset.copyMsg);
-        if (msg?.text) {
-          navigator.clipboard?.writeText(msg.text);
-          toast('Copied reply');
+        if (!msg?.text) return;
+        const ok = await copyToClipboard(msg.text);
+        if (ok) {
+          btn.textContent = 'Copied';
+          btn.classList.add('copied');
+          clearTimeout(btn._copyTimer);
+          btn._copyTimer = setTimeout(() => {
+            btn.textContent = 'Copy';
+            btn.classList.remove('copied');
+          }, 1200);
+          toast(msg.role === 'user' ? 'Copied message' : 'Copied reply');
+        } else {
+          toast('Copy failed', true);
         }
       });
     });
@@ -3519,12 +3615,22 @@
     $('#chat-cli-missing-hint')?.addEventListener('click', () => {
       const dr = $('#chat-env-drawer');
       if (dr?.classList.contains('hidden')) toggleChatEnvDrawer();
+      if (getActiveChatThread()?.provider === 'custom') {
+        const box = $('#chat-custom-api-box');
+        if (box) box.open = true;
+        $('#custom-api-url')?.focus();
+      }
     });
     $('#chat-cli-missing-hint')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         const dr = $('#chat-env-drawer');
         if (dr?.classList.contains('hidden')) toggleChatEnvDrawer();
+        if (getActiveChatThread()?.provider === 'custom') {
+          const box = $('#chat-custom-api-box');
+          if (box) box.open = true;
+          $('#custom-api-url')?.focus();
+        }
       }
     });
 
@@ -3560,6 +3666,93 @@
     window.addEventListener('resize', closeChatPickers);
 
     $('#btn-chat-detect')?.addEventListener('click', () => refreshChatProviders({ showToast: true }));
+
+    $('#btn-custom-api-save')?.addEventListener('click', async () => {
+      const payload = {
+        protocol: $('#custom-api-protocol')?.value === 'anthropic' ? 'anthropic' : 'openai',
+        baseUrl: $('#custom-api-url')?.value.trim() || '',
+        apiKey: $('#custom-api-key')?.value.trim() || '',
+        model: $('#custom-api-model')?.value.trim() || '',
+        enableTools: $('#custom-api-tools')?.checked !== false,
+      };
+      try {
+        const res = await api('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        if ($('#custom-api-key')) $('#custom-api-key').value = '';
+        if (res.overview) {
+          state.chat.providers = res.overview.providers;
+          state.chat.threads = res.overview.threads || state.chat.threads;
+        }
+        renderChatAll();
+        toast('Saved Custom API settings');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    $('#btn-custom-api-models')?.addEventListener('click', async () => {
+      const protocol = $('#custom-api-protocol')?.value === 'anthropic' ? 'anthropic' : 'openai';
+      const baseUrl = $('#custom-api-url')?.value.trim() || '';
+      const apiKey = $('#custom-api-key')?.value.trim() || '';
+      const curModel = $('#custom-api-model')?.value.trim() || '';
+      const btn = $('#btn-custom-api-models');
+      if (btn) btn.disabled = true;
+      try {
+        const fetched = await api('/api/chat/custom-api/models', {
+          method: 'POST',
+          body: JSON.stringify({ protocol, baseUrl, apiKey }),
+        });
+        const models = Array.isArray(fetched.models) ? fetched.models : [];
+        if (models.length === 0) {
+          toast('Relay returned 0 models', true);
+          return;
+        }
+        const defaultModel = curModel || models[0];
+        const saved = await api('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify({
+            protocol,
+            baseUrl,
+            apiKey,
+            model: defaultModel,
+            models,
+            enableTools: $('#custom-api-tools')?.checked !== false,
+          }),
+        });
+        if ($('#custom-api-key')) $('#custom-api-key').value = '';
+        if ($('#custom-api-model')) $('#custom-api-model').value = defaultModel;
+        if (saved.overview) {
+          state.chat.providers = saved.overview.providers;
+          state.chat.threads = saved.overview.threads || state.chat.threads;
+        }
+        renderChatAll();
+        toast(`Fetched ${models.length} models`);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    $('#btn-custom-api-clear-key')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify({ clearApiKey: true }),
+        });
+        if ($('#custom-api-key')) $('#custom-api-key').value = '';
+        if (res.overview) {
+          state.chat.providers = res.overview.providers;
+          state.chat.threads = res.overview.threads || state.chat.threads;
+        }
+        renderChatAll();
+        toast('Cleared saved API Key');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
 
     const saveWslOpts = async () => {
       const t = getActiveChatThread();

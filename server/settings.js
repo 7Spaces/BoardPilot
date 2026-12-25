@@ -44,6 +44,23 @@ const DEFAULT_HIGHLIGHTS = [
   },
 ];
 
+const DEFAULT_CUSTOM_API = {
+  name: 'Custom API',
+  protocol: 'openai', // 'openai' | 'anthropic'
+  baseUrl: '',
+  apiKey: '',
+  model: '',
+  models: [],
+  enableTools: true,
+};
+
+function maskSecret(secret) {
+  const s = String(secret || '').trim();
+  if (!s) return '';
+  if (s.length <= 8) return '***';
+  return `${s.slice(0, 4)}…${s.slice(-4)}`;
+}
+
 function defaultSettings() {
   return {
     logDir: DEFAULT_LOG_DIR,
@@ -53,6 +70,7 @@ function defaultSettings() {
     guardEnabled: true,
     customGuardPatterns: [],
     highlights: DEFAULT_HIGHLIGHTS.map((h) => ({ ...h })),
+    customApi: { ...DEFAULT_CUSTOM_API, models: [] },
     security: {
       mode: 'supervised', // 'read_only' | 'supervised' | 'autonomous'
       permissions: { ...DEFAULT_PERMISSIONS },
@@ -79,6 +97,13 @@ class SettingsManager {
           ...def,
           ...parsed,
           highlights: Array.isArray(parsed.highlights) ? parsed.highlights : def.highlights,
+          customApi: {
+            ...DEFAULT_CUSTOM_API,
+            ...(parsed.customApi || {}),
+            models: Array.isArray(parsed.customApi?.models)
+              ? parsed.customApi.models.map((s) => String(s || '').trim()).filter(Boolean)
+              : [],
+          },
           security: {
             ...def.security,
             ...(parsed.security || {}),
@@ -116,6 +141,20 @@ class SettingsManager {
 
   get() {
     return JSON.parse(JSON.stringify(this.settings));
+  }
+
+  getSafe() {
+    const out = this.get();
+    const rawKey = String(out.customApi?.apiKey || '').trim();
+    out.customApi = {
+      ...DEFAULT_CUSTOM_API,
+      ...(out.customApi || {}),
+      models: Array.isArray(out.customApi?.models) ? out.customApi.models : [],
+      apiKey: '',
+      hasApiKey: Boolean(rawKey),
+      apiKeyMasked: maskSecret(rawKey),
+    };
+    return out;
   }
 
   getEffectiveToken() {
@@ -172,6 +211,46 @@ class SettingsManager {
         }))
         .slice(0, 50);
     }
+    if (patch.customApi && typeof patch.customApi === 'object') {
+      const ca = patch.customApi;
+      next.customApi = {
+        ...DEFAULT_CUSTOM_API,
+        ...(next.customApi || {}),
+      };
+      if (ca.name !== undefined) {
+        next.customApi.name = String(ca.name || '').trim().slice(0, 40) || 'Custom API';
+      }
+      if (ca.protocol === 'openai' || ca.protocol === 'anthropic') {
+        next.customApi.protocol = ca.protocol;
+      }
+      if (ca.baseUrl !== undefined) {
+        next.customApi.baseUrl = String(ca.baseUrl || '').trim().replace(/\/+$/, '');
+      }
+      if (ca.clearApiKey === true) {
+        next.customApi.apiKey = '';
+      } else if (ca.apiKey !== undefined && String(ca.apiKey).trim() !== '') {
+        next.customApi.apiKey = String(ca.apiKey).trim();
+      }
+      if (ca.model !== undefined) {
+        next.customApi.model = String(ca.model || '').trim();
+      }
+      if (Array.isArray(ca.models)) {
+        const seen = new Set();
+        const models = [];
+        for (const item of ca.models) {
+          const id = String(item || '').trim();
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            models.push(id);
+            if (models.length >= 100) break;
+          }
+        }
+        next.customApi.models = models;
+      }
+      if (ca.enableTools !== undefined) {
+        next.customApi.enableTools = Boolean(ca.enableTools);
+      }
+    }
     if (patch.security && typeof patch.security === 'object') {
       const sec = patch.security;
       if (sec.mode && ['read_only', 'supervised', 'autonomous'].includes(sec.mode)) {
@@ -207,4 +286,11 @@ class SettingsManager {
   }
 }
 
-module.exports = { SettingsManager, DEFAULT_LOG_DIR, DEFAULT_PERMISSIONS, DEFAULT_PROTECTED_REGIONS };
+module.exports = {
+  SettingsManager,
+  DEFAULT_LOG_DIR,
+  DEFAULT_PERMISSIONS,
+  DEFAULT_PROTECTED_REGIONS,
+  DEFAULT_CUSTOM_API,
+  maskSecret,
+};

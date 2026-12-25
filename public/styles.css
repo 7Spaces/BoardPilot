@@ -1451,6 +1451,36 @@ body.mode-plugin .itab[data-tab="mcp"] {
   margin-top: 6px;
 }
 
+.chat-custom-api-form {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.chat-custom-api-form input[type="text"],
+.chat-custom-api-form input[type="password"] {
+  width: 100%;
+  padding: 4px 7px;
+  font-size: 11px;
+  background: var(--bg-0);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-family: var(--font-mono);
+}
+
+.chat-custom-api-form select.full-width {
+  width: 100%;
+}
+
+.chat-custom-api-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
 .chat-cli-notice {
   flex-shrink: 0;
   padding: 5px 10px;
@@ -1555,9 +1585,14 @@ body.mode-plugin .itab[data-tab="mcp"] {
   background: rgba(255, 255, 255, 0.045);
   border: 1px solid rgba(255, 255, 255, 0.075);
   border-radius: 9px;
-  padding: 7px 10px;
+  padding: 6px 10px 8px;
   margin: 0;
   line-height: 1.48;
+}
+
+.chat-user-meta {
+  margin-bottom: 3px;
+  font-size: 10px;
 }
 
 .chat-user-text {
@@ -1627,18 +1662,23 @@ body.mode-plugin .itab[data-tab="mcp"] {
   font-size: 10px;
   font-family: var(--font-sans);
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.55;
   transition: opacity 0.12s, background 0.12s, color 0.12s;
 }
 
 .chat-msg:hover .chat-copy-btn,
-.chat-copy-btn:focus {
+.chat-copy-btn:focus,
+.chat-copy-btn.copied {
   opacity: 1;
 }
 
 .chat-copy-btn:hover {
   background: rgba(255, 255, 255, 0.08);
   color: var(--text);
+}
+
+.chat-copy-btn.copied {
+  color: var(--accent);
 }
 
 .chat-msg-tools {

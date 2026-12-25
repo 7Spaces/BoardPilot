@@ -5,25 +5,120 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
-const { buildDshPatchYaml } = require('./mcp-handler');
+const { buildDshPatchYaml, MCP_TOOLS } = require('./mcp-handler');
+const { maskSecret } = require('./settings');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
 const MCP_ENTRY = path.join(ROOT_DIR, 'mcp', 'server.js');
 const SKILL_SRC = path.join(ROOT_DIR, 'skills', 'boardpilot-debug', 'SKILL.md');
-const VALID_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
+const VALID_PROVIDERS = new Set(['agy', 'codex', 'dsh', 'custom']);
+
+const CUSTOM_API_TOOL_NAMES = new Set([
+  'boardpilot_snapshot',
+  'boardpilot_list_sessions',
+  'boardpilot_list_ports',
+  'boardpilot_read',
+  'boardpilot_send',
+  'boardpilot_exec',
+  'boardpilot_wait_for',
+  'boardpilot_enter_uboot',
+  'boardpilot_analyze_logs',
+  'boardpilot_symbolize_crash',
+  'boardpilot_search_saved_logs',
+  'boardpilot_list_files',
+  'boardpilot_read_file',
+  'boardpilot_write_file',
+  'boardpilot_run_command',
+  'boardpilot_build_flash_verify',
+  'boardpilot_disconnect',
+  'boardpilot_request_user_action',
+]);
+
+function buildCustomEndpointUrl(baseUrl, protocol = 'openai') {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  if (protocol === 'anthropic') {
+    if (/\/messages$/i.test(clean)) return clean;
+    if (/\/v\d+$/i.test(clean)) return `${clean}/messages`;
+    return `${clean}/v1/messages`;
+  }
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (/\/(?:v\d+(?:beta)?|openai)(?:\/openai)?$/i.test(clean)) return `${clean}/chat/completions`;
+  return `${clean}/v1/chat/completions`;
+}
+
+function buildCustomModelsUrl(baseUrl) {
+  let clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  clean = clean.replace(/\/(?:chat\/completions|messages)$/i, '').replace(/\/+$/, '');
+  if (!clean) return '';
+  if (/\/models$/i.test(clean)) return clean;
+  if (/\/(?:v\d+(?:beta)?|openai)(?:\/openai)?$/i.test(clean)) return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
+function buildCustomApiTools(protocol = 'openai') {
+  const selected = (MCP_TOOLS || []).filter((t) => CUSTOM_API_TOOL_NAMES.has(t.name));
+  return selected.map((t) => {
+    const schema = t.inputSchema || {};
+    const params = {
+      type: 'object',
+      properties: schema.properties || {},
+    };
+    if (Array.isArray(schema.required) && schema.required.length > 0) {
+      params.required = schema.required;
+    }
+    if (protocol === 'anthropic') {
+      return {
+        name: t.name,
+        description: t.description || '',
+        input_schema: params,
+      };
+    }
+    return {
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description || '',
+        parameters: params,
+      },
+    };
+  });
+}
+
+function buildCustomModelsList(cfg = {}) {
+  const seen = new Set();
+  const ids = [];
+  const rawList = [cfg.model, ...(Array.isArray(cfg.models) ? cfg.models : [])];
+  for (const raw of rawList) {
+    const id = String(raw || '').trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  const autoLabel = cfg.model
+    ? `Auto (Default: ${cfg.model})`
+    : 'Auto (Custom API default)';
+  return [
+    { id: '', label: autoLabel },
+    ...ids.map((id) => ({ id, label: id })),
+  ];
+}
 
 const DEFAULT_MODELS = {
   agy: [
     { id: '', label: 'Auto (Antigravity default)' },
-    { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Plan + Execute)' },
-    { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-    { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (Extra)' },
-    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
-    { id: 'gemini-helium', label: 'Gemini Helium' },
-    { id: 'gemini-helium-xhigh', label: 'Gemini Helium (Extra)' },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+    { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
+    { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+    { id: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)' },
+    { id: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)' },
+    { id: 'gemini-helium-high', label: 'Gemini Helium (High)' },
+    { id: 'gemini-helium-xhigh', label: 'Gemini Helium (XHigh)' },
+    { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)' },
     { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
     { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
   ],
@@ -110,13 +205,6 @@ function getExtraBinaryPaths(name, platform = process.platform, homeDir = os.hom
       path.join(localAppData, 'Programs', name, `${name}.exe`),
       path.join(localAppData, 'Programs', name, 'bin', `${name}.exe`),
     ];
-    if (name === 'agy') {
-      paths.push(
-        path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
-        path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
-        path.join(localAppData, 'Antigravity', 'bin', 'agy.exe')
-      );
-    }
     if (name === 'dsh') {
       paths.push(
         path.join(localAppData, 'Programs', 'DeepSeek Harness', 'resources', 'bin', 'dsh.exe'),
@@ -156,6 +244,127 @@ function findBinary(name) {
     if (fs.existsSync(p)) return p;
   }
   return null;
+}
+
+function isAntigravityIdeLauncher(binPath, platform = process.platform) {
+  const norm = String(binPath || '').trim().replace(/\\/g, '/');
+  if (!norm) return false;
+  if (/\/programs\/antigravity\/bin\/agy(?:\.(?:cmd|bat|exe))?$/i.test(norm) || /\/antigravity\.app\//i.test(norm)) {
+    return true;
+  }
+  try {
+    if (fs.existsSync(binPath)) {
+      const ext = path.extname(binPath).toLowerCase();
+      if (ext === '.cmd' || ext === '.bat' || !ext) {
+        const stat = fs.statSync(binPath);
+        if (stat.isFile() && stat.size <= 16384) {
+          const content = fs.readFileSync(binPath, 'utf8');
+          if (/antigravity\.exe|resources[\\/]app[\\/]out[\\/]cli\.js/i.test(content)) {
+            return true;
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore read errors
+  }
+  return false;
+}
+
+function isIdeLauncherByHelp(binPath) {
+  try {
+    const spec = resolveSpawnCommand(binPath, ['--help'], process.env);
+    const out = execFileSync(spec.cmd, spec.args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      shell: spec.shell,
+      env: spec.env,
+      windowsHide: true,
+      timeout: 2000,
+    });
+    return /--install-extension|--list-extensions|--disable-extensions/i.test(out) && !/--output-format/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function findAgyBinary() {
+  const isWin = process.platform === 'win32';
+  const rawCandidates = [];
+
+  try {
+    const out = isWin
+      ? execFileSync('where', ['agy'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 3000,
+        })
+      : (() => {
+          try {
+            return execFileSync('which', ['-a', 'agy'], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+              timeout: 3000,
+            });
+          } catch {
+            return execFileSync('which', ['agy'], {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'ignore'],
+              timeout: 3000,
+            });
+          }
+        })();
+    rawCandidates.push(...out.split(/\r?\n/));
+  } catch {
+    // fallback to common install paths below
+  }
+
+  rawCandidates.push(...getExtraBinaryPaths('agy'));
+
+  const seen = new Set();
+  const existing = [];
+  for (const raw of rawCandidates) {
+    const p = String(raw || '').trim();
+    if (!p) continue;
+    const key = isWin ? p.toLowerCase() : p;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (fs.existsSync(p)) existing.push(p);
+  }
+
+  const ideLaunchers = [];
+  const cliCandidates = [];
+  for (const p of existing) {
+    if (isAntigravityIdeLauncher(p)) ideLaunchers.push(p);
+    else cliCandidates.push(p);
+  }
+
+  if (isWin) {
+    const rank = (p) => {
+      const ext = path.extname(p).toLowerCase();
+      if (ext === '.exe') return 0;
+      if (ext === '.cmd') return 1;
+      if (ext === '.bat') return 2;
+      if (ext === '.com') return 3;
+      return 9;
+    };
+    cliCandidates.sort((a, b) => rank(a) - rank(b));
+  }
+
+  let chosenCli = null;
+  for (const p of cliCandidates) {
+    if (isIdeLauncherByHelp(p)) {
+      ideLaunchers.push(p);
+      continue;
+    }
+    chosenCli = p;
+    break;
+  }
+
+  return {
+    binary: chosenCli || null,
+    ideLauncher: chosenCli ? null : ideLaunchers[0] || null,
+  };
 }
 
 /**
@@ -780,35 +989,60 @@ function parseProviderJsonLine(provider, line) {
   try {
     obj = JSON.parse(line);
   } catch {
-    return { text: line + '\n' };
+    return { text: line + '\n', _isJson: false };
   }
 
   if (provider === 'codex') {
     if (obj.type === 'thread.started' && obj.thread_id) {
-      return { threadId: obj.thread_id };
+      return { threadId: obj.thread_id, _isJson: true };
     }
     // Codex JSONL events: item.completed / item.updated / agent_message / delta
     const item = obj.item || obj;
-    if (obj.type === 'item.completed' && item.type === 'agent_message' && item.text) {
-      return { finalText: item.text };
+    if (obj.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+      return { textBlock: item.text, finalText: item.text, _isJson: true };
     }
     if (item.type === 'command_execution' && item.command) {
-      return { toolEvent: `cmd: ${item.command}` };
+      return {
+        toolEvent: `cmd: ${item.command}`,
+        toolId: item.id || null,
+        toolPhase: obj.type === 'item.completed' ? 'completed' : obj.type === 'item.started' ? 'started' : '',
+        _isJson: true,
+      };
     }
     if (item.type === 'mcp_tool_call' && (item.tool || item.name)) {
-      return { toolEvent: `mcp: ${item.tool || item.name}` };
+      return {
+        toolEvent: `mcp: ${item.tool || item.name}`,
+        toolId: item.id || null,
+        toolPhase: obj.type === 'item.completed' ? 'completed' : obj.type === 'item.started' ? 'started' : '',
+        _isJson: true,
+      };
+    }
+    if (obj.type === 'item.completed' && item.type === 'file_change' && Array.isArray(item.changes) && item.changes.length > 0) {
+      const paths = item.changes.map((c) => c?.path).filter(Boolean).slice(0, 3).join(', ');
+      if (paths) {
+        return {
+          toolEvent: `edit: ${paths}`,
+          toolId: item.id || null,
+          toolPhase: 'completed',
+          _isJson: true,
+        };
+      }
+    }
+    if (obj.type === 'item.completed' && item.type === 'error' && item.message) {
+      return { error: String(item.message), nonFatal: true, _isJson: true };
     }
     if (obj.delta && typeof obj.delta === 'string') {
-      return { text: obj.delta };
+      return { text: obj.delta, _isJson: true };
     }
     if (obj.type === 'turn.failed' || obj.type === 'error') {
       const errMsg =
         typeof obj.error === 'string'
           ? obj.error
           : obj.error?.message || obj.message || 'Codex turn failed';
-      return { error: errMsg };
+      const nonFatal = obj.type === 'error' && /^reconnecting\b/i.test(String(errMsg).trim());
+      return { error: errMsg, nonFatal, _isJson: true };
     }
-    return {};
+    return { _isJson: true };
   }
 
   if (provider === 'dsh') {
@@ -817,7 +1051,7 @@ function parseProviderJsonLine(provider, line) {
       obj.sessionId || obj.session_id || obj.session?.id || obj.data?.sessionId || null;
 
     if (ev === 'session' || ev === 'session.started' || ev === 'session_started') {
-      return { threadId: sessionId };
+      return { threadId: sessionId, _isJson: true };
     }
     if (
       ev === 'tool_call' ||
@@ -827,7 +1061,7 @@ function parseProviderJsonLine(provider, line) {
       ev === 'tool.call'
     ) {
       const tName = obj.name || obj.tool || obj.toolName || obj.tool_name || obj.data?.name || 'tool';
-      return { toolEvent: `tool: ${tName}`, threadId: sessionId };
+      return { toolEvent: `tool: ${tName}`, threadId: sessionId, _isJson: true };
     }
     if (
       ev === 'text_delta' ||
@@ -839,7 +1073,7 @@ function parseProviderJsonLine(provider, line) {
         typeof obj.delta === 'string'
           ? obj.delta
           : obj.delta?.text ?? obj.text ?? obj.content ?? obj.data?.text ?? '';
-      return { text: String(delta), threadId: sessionId };
+      return { text: String(delta), threadId: sessionId, _isJson: true };
     }
     if (
       ev === 'result' ||
@@ -862,13 +1096,18 @@ function parseProviderJsonLine(provider, line) {
         ev === 'final' && obj.reason && obj.reason.kind && obj.reason.kind !== 'completed'
           ? obj.reason.message || obj.reason.code || obj.reason.kind
           : null;
-      return {
+      const out = {
         finalText: typeof resp === 'string' ? resp : '',
         threadId: sessionId,
         error:
           reasonErr ||
           (obj.status === 'error' || obj.ok === false ? obj.error || obj.message || 'DSH error' : null),
+        _isJson: true,
       };
+      if (ev === 'assistant_message' && typeof resp === 'string' && resp) {
+        out.textBlock = resp;
+      }
+      return out;
     }
     if (ev === 'error' || obj.error) {
       return {
@@ -877,18 +1116,19 @@ function parseProviderJsonLine(provider, line) {
             ? obj.error
             : obj.error?.message || obj.message || 'DSH error',
         threadId: sessionId,
+        _isJson: true,
       };
     }
     if (typeof obj.text === 'string') {
-      return { text: obj.text, threadId: sessionId };
+      return { text: obj.text, threadId: sessionId, _isJson: true };
     }
-    return { threadId: sessionId };
+    return { threadId: sessionId, _isJson: true };
   }
 
   // Antigravity (agy --input-format stream-json --output-format stream-json)
   const ev = obj.event || obj.type || '';
   if (ev === 'init') {
-    return { threadId: obj.conversation_id || obj.init?.conversation_id || null };
+    return { threadId: obj.conversation_id || obj.init?.conversation_id || null, _isJson: true };
   }
 
   const su =
@@ -908,31 +1148,45 @@ function parseProviderJsonLine(provider, line) {
   if (stepType === 'tool' || ev === 'tool_use' || ev === 'tool_call' || ev === 'tool_start') {
     // Skip duplicate ACTIVE step_update notifications; emit when DONE (or flat events with no state)
     if (ev === 'step_update' && su.state === 'ACTIVE') {
-      return { threadId: sessionId };
+      return { threadId: sessionId, _isJson: true };
     }
     const tName = su.tool_name || su.tool_info?.name || su.name || su.tool || 'tool';
-    return { toolEvent: `tool: ${tName}`, threadId: sessionId };
+    return { toolEvent: `tool: ${tName}`, threadId: sessionId, _isJson: true };
   }
   if (stepType === 'agent_response') {
     if (typeof su.text_delta === 'string' && su.text_delta) {
-      return { text: su.text_delta, threadId: sessionId };
+      return { text: su.text_delta, threadId: sessionId, _isJson: true };
     }
     if (su.state === 'DONE' && typeof su.text === 'string' && su.text) {
-      return { finalText: su.text, threadId: sessionId };
+      return { textBlock: su.text, finalText: su.text, threadId: sessionId, _isJson: true };
     }
   }
   if (ev === 'text_delta' || ev === 'content_block_delta') {
     const delta = su.delta?.text ?? su.text_delta ?? su.text ?? su.content ?? '';
-    return { text: String(delta), threadId: sessionId };
+    return { text: String(delta), threadId: sessionId, _isJson: true };
   }
   if (ev === 'result' || ev === 'turn_complete' || ev === 'completed') {
     const resObj = obj.result && typeof obj.result === 'object' ? obj.result : obj;
     const resp = resObj.response ?? resObj.text ?? obj.response ?? obj.message?.content ?? '';
     const isErr = resObj.status && !/^(success|ok|completed)$/i.test(String(resObj.status));
+    const deniedErr =
+      !isErr &&
+      !String(resp || '').trim() &&
+      Array.isArray(resObj.denied_actions) &&
+      resObj.denied_actions.length > 0
+        ? `Tool permission denied in headless mode: ${resObj.denied_actions
+            .map((a) => (typeof a === 'string' ? a : a?.tool || a?.action || JSON.stringify(a)))
+            .join(', ')}`
+        : null;
+    const errStr = isErr
+      ? resObj.error || obj.error || `Antigravity ended with status: ${resObj.status}`
+      : deniedErr || null;
     return {
       finalText: typeof resp === 'string' ? resp : '',
       threadId: sessionId,
-      error: isErr ? resObj.error || obj.error || 'Agent error' : null,
+      error: errStr,
+      isTerminalResult: ev === 'result',
+      _isJson: true,
     };
   }
   if (ev === 'error' || obj.error || su.error) {
@@ -940,26 +1194,50 @@ function parseProviderJsonLine(provider, line) {
     return {
       error: typeof errVal === 'string' ? errVal : errVal?.message || obj.message || 'CLI error',
       threadId: sessionId,
+      _isJson: true,
     };
   }
   if (typeof su.text === 'string' && su.text) {
-    return { text: su.text, threadId: sessionId };
+    return { text: su.text, threadId: sessionId, _isJson: true };
   }
-  return { threadId: sessionId };
+  return { threadId: sessionId, _isJson: true };
 }
 
 class ChatManager {
-  constructor({ eventBus, projectManager, sessionManager, serverUrl }) {
+  constructor({ eventBus, projectManager, sessionManager, serverUrl, settingsManager = null, mcpDispatcher = null }) {
     this.eventBus = eventBus;
     this.projectManager = projectManager;
     this.sessionManager = sessionManager;
     this.serverUrl = serverUrl || 'http://127.0.0.1:3456';
+    this.settingsManager = settingsManager;
+    this.mcpDispatcher = mcpDispatcher;
 
     this.runningProcs = new Map(); // chatId -> { proc, assistantMsg, interrupted, pauseQueue, closed, killTimer, cleanup }
     this.queues = new Map(); // chatId -> Array<{ id, text, quotes, activeSessionId, provider, model, ts }>
     this.state = this._load();
     this.providers = null;
     this.detectProviders({ autoLink: true });
+  }
+
+  getCustomApiConfig() {
+    const saved = this.settingsManager?.get()?.customApi || {};
+    const protocolRaw = String(saved.protocol || process.env.BOARDPILOT_CUSTOM_API_PROTOCOL || 'openai').trim().toLowerCase();
+    const protocol = protocolRaw === 'anthropic' ? 'anthropic' : 'openai';
+    const baseUrl = String(saved.baseUrl || process.env.BOARDPILOT_CUSTOM_API_URL || '').trim().replace(/\/+$/, '');
+    const apiKey = String(saved.apiKey || process.env.BOARDPILOT_CUSTOM_API_KEY || '').trim();
+    const model = String(saved.model || process.env.BOARDPILOT_CUSTOM_API_MODEL || '').trim();
+    const models = Array.isArray(saved.models)
+      ? saved.models.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+    return {
+      name: String(saved.name || 'Custom API').trim() || 'Custom API',
+      protocol,
+      baseUrl,
+      apiKey,
+      model,
+      models,
+      enableTools: saved.enableTools !== false,
+    };
   }
 
   _load() {
@@ -987,7 +1265,8 @@ class ChatManager {
   }
 
   detectProviders({ autoLink = false, useWsl = false, wslDistro = '' } = {}) {
-    const agyBin = findBinary('agy');
+    const agyFound = findAgyBinary();
+    const agyBin = agyFound.binary;
     const codexBin = findBinary('codex');
     const dshBin = findBinary('dsh');
     const wslDistros = detectWslDistros();
@@ -997,14 +1276,20 @@ class ChatManager {
     const dshModels = probeModelsForDsh();
     const codexModelIds = new Set(codexModels.map((m) => m.id).filter(Boolean));
     const dshModelIds = new Set(dshModels.map((m) => m.id).filter(Boolean));
+    const agyAuthHint = !agyBin && agyFound.ideLauncher
+      ? `Detected Antigravity IDE launcher (${agyFound.ideLauncher}), not the standalone Antigravity CLI (agy). Install standalone CLI via \`irm https://antigravity.google/cli/install.ps1 | iex\` (Windows) or \`curl -fsSL https://antigravity.google/cli/install.sh | bash\` (macOS/Linux), run \`agy\` once to sign in, then click ↻ Re-scan.`
+      : 'Install via `irm https://antigravity.google/cli/install.ps1 | iex` (Windows) or `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), then run `agy` once to sign in.';
+    const customCfg = this.getCustomApiConfig();
+    const customReady = Boolean(customCfg.baseUrl && customCfg.apiKey);
     const providers = {
       agy: {
         id: 'agy',
         name: 'Antigravity CLI (agy)',
         available: Boolean(agyBin),
         binary: agyBin,
+        ideLauncher: agyFound.ideLauncher || null,
         models: agyModels,
-        authHint: 'Install via `irm https://antigravity.google/cli/install.ps1 | iex` (Windows) or `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), then run `agy` once to sign in.',
+        authHint: agyAuthHint,
       },
       codex: {
         id: 'codex',
@@ -1022,11 +1307,25 @@ class ChatManager {
         models: dshModels,
         authHint: 'Uses your local DeepSeek Harness config (~/.dsh/). Install with `npm i -g @deepseek-ai/dsh`.',
       },
+      custom: {
+        id: 'custom',
+        name: customCfg.name || 'Custom API',
+        available: customReady,
+        binary: customCfg.baseUrl || null,
+        protocol: customCfg.protocol,
+        baseUrl: customCfg.baseUrl,
+        hasApiKey: Boolean(customCfg.apiKey),
+        apiKeyMasked: maskSecret(customCfg.apiKey),
+        defaultModel: customCfg.model,
+        enableTools: customCfg.enableTools !== false,
+        models: buildCustomModelsList(customCfg),
+        authHint: 'Configure your company relay Base URL & API Key in the AI Chat settings drawer (supports OpenAI Chat Completions & Anthropic Messages with built-in BoardPilot MCP tools).',
+      },
       wsl: {
         supported: process.platform === 'win32' && wslDistros.length > 0,
         distros: wslDistros,
       },
-      defaultProvider: agyBin ? 'agy' : codexBin ? 'codex' : dshBin ? 'dsh' : 'agy',
+      defaultProvider: agyBin ? 'agy' : codexBin ? 'codex' : dshBin ? 'dsh' : customReady ? 'custom' : 'agy',
       mcpLinked: { agy: false, codex: false, dsh: false },
     };
 
@@ -1074,6 +1373,78 @@ class ChatManager {
     }
 
     return providers;
+  }
+
+  async fetchCustomApiModels({ baseUrl, apiKey, protocol } = {}) {
+    const saved = this.getCustomApiConfig();
+    const resolvedBaseUrl = String(baseUrl !== undefined && String(baseUrl).trim() ? baseUrl : saved.baseUrl)
+      .trim()
+      .replace(/\/+$/, '');
+    const resolvedKey = String(apiKey !== undefined && String(apiKey).trim() ? apiKey : saved.apiKey).trim();
+    const resolvedProtocol = protocol === 'anthropic' || protocol === 'openai' ? protocol : saved.protocol;
+
+    if (!resolvedBaseUrl) {
+      throw new Error('Base URL is required to fetch models');
+    }
+    if (!resolvedKey) {
+      throw new Error('API Key is required to fetch models');
+    }
+
+    const url = buildCustomModelsUrl(resolvedBaseUrl);
+    if (!url) {
+      throw new Error('Invalid Base URL');
+    }
+
+    const headers =
+      resolvedProtocol === 'anthropic'
+        ? {
+            'x-api-key': resolvedKey,
+            'anthropic-version': '2023-06-01',
+            Authorization: `Bearer ${resolvedKey}`,
+          }
+        : {
+            Authorization: `Bearer ${resolvedKey}`,
+          };
+
+    const res = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(10000),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const snippet = rawText.slice(0, 300).split(resolvedKey).join('[redacted]');
+      throw new Error(`HTTP ${res.status} from ${url}: ${snippet || res.statusText}`);
+    }
+
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(`Invalid JSON response from ${url}`);
+    }
+
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.data)
+        ? data.data
+        : Array.isArray(data?.models)
+          ? data.models
+          : [];
+    const seen = new Set();
+    const models = [];
+    for (const item of list) {
+      const id =
+        typeof item === 'string'
+          ? item.trim()
+          : String(item?.id || item?.name || item?.slug || '').trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        models.push(id);
+      }
+    }
+    models.sort((a, b) => a.localeCompare(b));
+    return { ok: true, url, models };
   }
 
   getOverview() {
@@ -1365,11 +1736,455 @@ class ChatManager {
     this.eventBus.emit('chat_message_added', { threadId, userMsg, assistantMsg });
 
     const fullPrompt = this._buildPromptPayload(cleanText, cleanQuotes, activeSessionId);
+    if (thread.provider === 'custom') {
+      this._runCustomApiTurn({ thread, userMsg, assistantMsg, fullPrompt });
+      return { userMsg, assistantMsg };
+    }
+
     const project = this.projectManager.getActive();
     const cwd = project && fs.existsSync(project.rootPath) ? project.rootPath : ROOT_DIR;
 
     this._spawnCliTurn({ thread, assistantMsg, fullPrompt, cwd });
     return { userMsg, assistantMsg };
+  }
+
+  async _runCustomApiTurn({ thread, userMsg, assistantMsg, fullPrompt }) {
+    const cfg = this.getCustomApiConfig();
+    const effectiveModel = String(thread.model || cfg.model || '').trim();
+    const missing = [];
+    if (!cfg.baseUrl) missing.push('Base URL');
+    if (!cfg.apiKey) missing.push('API Key');
+    if (!effectiveModel) missing.push('Model ID');
+
+    if (missing.length > 0) {
+      assistantMsg.status = 'error';
+      assistantMsg.text = `Custom API 尚未配置完整（缺少：${missing.join('、')}）。\n\n请点击 AI Chat 右上角设置按钮，展开 **Custom API / 公司中转站**，填写 Base URL、API Key 与 Model ID 后点击 Save。`;
+      this._save();
+      this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
+      this._drainQueue(thread.id);
+      return;
+    }
+
+    assistantMsg.model = effectiveModel;
+    const abortController = new AbortController();
+    const entry = {
+      proc: {
+        kill: () => {
+          try {
+            abortController.abort();
+          } catch {
+            // ignore
+          }
+        },
+      },
+      assistantMsg,
+      interrupted: false,
+      pauseQueue: false,
+      closed: false,
+      killTimer: null,
+      cleanup: () => {},
+    };
+    this.runningProcs.set(thread.id, entry);
+
+    const emitDelta = (delta) => {
+      if (!delta) return;
+      assistantMsg.text += delta;
+      this.eventBus.emit('chat_delta', {
+        threadId: thread.id,
+        messageId: assistantMsg.id,
+        delta,
+      });
+    };
+
+    const project = this.projectManager.getActive();
+    const sessions = this.sessionManager.list();
+    const systemPrompt = [
+      'You are BoardPilot AI, an embedded debugging assistant integrated directly into the BoardPilot multi-serial & Telnet workbench.',
+      `Active Project: ${project ? `${project.name} (${project.rootPath})` : 'none'}`,
+      `Open Sessions: ${sessions.map((s) => `${s.id} (${s.name}, ${s.type}, ${s.status})`).join(', ') || 'none'}`,
+      'Use the provided BoardPilot tools to read logs, analyze errors, inspect/patch project files, execute commands, or request user hardware actions.',
+      'Reply concisely in the same language as the user.',
+    ].join('\n');
+
+    const priorMsgs = (thread.messages || [])
+      .filter((m) => m.id !== userMsg?.id && m.id !== assistantMsg.id && (m.role === 'user' || m.role === 'assistant'))
+      .filter((m) => m.status !== 'error' && String(m.text || '').trim())
+      .slice(-20)
+      .map((m) => ({ role: m.role, content: String(m.text) }));
+
+    const messages = [...priorMsgs, { role: 'user', content: fullPrompt }];
+    const tools = cfg.enableTools !== false && this.mcpDispatcher ? buildCustomApiTools(cfg.protocol) : [];
+    const endpointUrl = buildCustomEndpointUrl(cfg.baseUrl, cfg.protocol);
+    const MAX_TOOL_ROUNDS = 12;
+
+    const { StringDecoder } = require('string_decoder');
+
+    const readResponseEvents = async (res, onEventData) => {
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        const text = await res.text();
+        return { isSse: false, rawText: text };
+      }
+      const reader = res.body.getReader();
+      const decoder = new StringDecoder('utf8');
+      let isSse = ctype.includes('text/event-stream');
+      let decided = isSse;
+      let buf = '';
+      let rawText = '';
+
+      const flushSseLines = (final = false) => {
+        const lines = buf.split(/\r?\n/);
+        buf = final ? '' : lines.pop() || '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith(':')) continue;
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let parsed;
+          try {
+            parsed = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          onEventData(parsed);
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunk = decoder.write(Buffer.from(value));
+        if (!decided) {
+          rawText += chunk;
+          const trimmed = rawText.trimStart();
+          if (!trimmed) continue;
+          if (trimmed.startsWith('data:')) {
+            isSse = true;
+            decided = true;
+            buf = rawText;
+            rawText = '';
+            flushSseLines(false);
+          } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            isSse = false;
+            decided = true;
+          } else {
+            isSse = false;
+            decided = true;
+          }
+        } else if (isSse) {
+          buf += chunk;
+          flushSseLines(false);
+        } else {
+          rawText += chunk;
+        }
+      }
+
+      const tail = decoder.end();
+      if (isSse) {
+        buf += tail;
+        flushSseLines(true);
+        return { isSse: true, rawText: '' };
+      }
+      rawText += tail;
+      return { isSse: false, rawText };
+    };
+
+    const execToolCall = async (toolName, rawArgs) => {
+      const toolLabel = `mcp: ${toolName}`;
+      assistantMsg.tools.push(toolLabel);
+      this.eventBus.emit('chat_tool', {
+        threadId: thread.id,
+        messageId: assistantMsg.id,
+        toolEvent: toolLabel,
+      });
+
+      let parsedArgs = {};
+      if (rawArgs && typeof rawArgs === 'object') {
+        parsedArgs = rawArgs;
+      } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
+        try {
+          parsedArgs = JSON.parse(rawArgs);
+        } catch {
+          parsedArgs = {};
+        }
+      }
+      try {
+        const result = await this.mcpDispatcher.callTool(toolName, parsedArgs);
+        return JSON.stringify(result).slice(0, 24000);
+      } catch (err) {
+        return `Error: ${err.message || 'Tool execution failed'}`;
+      }
+    };
+
+    const sanitizeErr = (text) =>
+      String(text || '')
+        .slice(0, 600)
+        .split(cfg.apiKey)
+        .join('[redacted]');
+
+    let caughtErr = null;
+    try {
+      for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+        if (entry.interrupted) break;
+        let roundNeedSep = round > 0 && Boolean(assistantMsg.text) && !assistantMsg.text.endsWith('\n');
+
+        const emitRoundText = (txt) => {
+          if (!txt) return;
+          if (roundNeedSep && !txt.startsWith('\n')) {
+            emitDelta('\n\n' + txt);
+          } else {
+            emitDelta(txt);
+          }
+          roundNeedSep = false;
+        };
+
+        if (cfg.protocol === 'anthropic') {
+          const body = {
+            model: effectiveModel,
+            max_tokens: 4096,
+            system: systemPrompt,
+            messages,
+            stream: true,
+          };
+          if (tools.length > 0) body.tools = tools;
+
+          const res = await fetch(endpointUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': cfg.apiKey,
+              'anthropic-version': '2023-06-01',
+            },
+            body: JSON.stringify(body),
+            signal: abortController.signal,
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(`HTTP ${res.status}: ${sanitizeErr(errText) || res.statusText}`);
+          }
+
+          const blocksByIdx = new Map();
+          const { isSse, rawText } = await readResponseEvents(res, (ev) => {
+            if (ev.type === 'content_block_start' && typeof ev.index === 'number' && ev.content_block) {
+              const blk = ev.content_block;
+              if (blk.type === 'tool_use') {
+                blocksByIdx.set(ev.index, {
+                  type: 'tool_use',
+                  id: blk.id || `toolu_${ev.index}`,
+                  name: blk.name || '',
+                  inputJson: '',
+                });
+              } else if (blk.type === 'text') {
+                blocksByIdx.set(ev.index, { type: 'text', text: String(blk.text || '') });
+                if (blk.text) emitRoundText(String(blk.text));
+              }
+            } else if (ev.type === 'content_block_delta' && typeof ev.index === 'number' && ev.delta) {
+              const target = blocksByIdx.get(ev.index);
+              if (ev.delta.type === 'text_delta' && ev.delta.text) {
+                if (target) target.text += ev.delta.text;
+                emitRoundText(ev.delta.text);
+              } else if (ev.delta.type === 'input_json_delta' && ev.delta.partial_json !== undefined) {
+                if (target && target.type === 'tool_use') {
+                  target.inputJson += ev.delta.partial_json;
+                }
+              }
+            } else if (ev.type === 'error' && ev.error) {
+              throw new Error(sanitizeErr(ev.error.message || JSON.stringify(ev.error)));
+            }
+          });
+
+          const assistantBlocks = [];
+          const toolUseBlocks = [];
+          if (!isSse && rawText.trim()) {
+            const json = JSON.parse(rawText);
+            if (json.error) {
+              throw new Error(sanitizeErr(json.error.message || JSON.stringify(json.error)));
+            }
+            for (const blk of Array.isArray(json.content) ? json.content : []) {
+              if (blk.type === 'text' && blk.text) {
+                emitRoundText(blk.text);
+                assistantBlocks.push({ type: 'text', text: blk.text });
+              } else if (blk.type === 'tool_use') {
+                assistantBlocks.push(blk);
+                toolUseBlocks.push(blk);
+              }
+            }
+          } else {
+            const ordered = [...blocksByIdx.entries()].sort((a, b) => a[0] - b[0]);
+            for (const [, blk] of ordered) {
+              if (blk.type === 'text' && blk.text) {
+                assistantBlocks.push({ type: 'text', text: blk.text });
+              } else if (blk.type === 'tool_use') {
+                let parsedInput = {};
+                if (blk.inputJson && blk.inputJson.trim()) {
+                  try {
+                    parsedInput = JSON.parse(blk.inputJson);
+                  } catch {
+                    parsedInput = {};
+                  }
+                }
+                const toolObj = { type: 'tool_use', id: blk.id, name: blk.name, input: parsedInput };
+                assistantBlocks.push(toolObj);
+                toolUseBlocks.push(toolObj);
+              }
+            }
+          }
+
+          if (toolUseBlocks.length > 0 && this.mcpDispatcher) {
+            messages.push({ role: 'assistant', content: assistantBlocks });
+            const toolResultBlocks = [];
+            for (const blk of toolUseBlocks) {
+              if (entry.interrupted) break;
+              const resultStr = await execToolCall(blk.name, blk.input);
+              toolResultBlocks.push({
+                type: 'tool_result',
+                tool_use_id: blk.id,
+                content: resultStr,
+              });
+            }
+            messages.push({ role: 'user', content: toolResultBlocks });
+            continue;
+          }
+          break;
+        }
+
+        // OpenAI-compatible Chat Completions protocol
+        const body = {
+          model: effectiveModel,
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+          stream: true,
+        };
+        if (tools.length > 0) {
+          body.tools = tools;
+          body.tool_choice = 'auto';
+        }
+
+        const res = await fetch(endpointUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfg.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: abortController.signal,
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status}: ${sanitizeErr(errText) || res.statusText}`);
+        }
+
+        let roundText = '';
+        const toolCallsMap = new Map();
+        const { isSse, rawText } = await readResponseEvents(res, (ev) => {
+          if (ev.error) {
+            throw new Error(sanitizeErr(ev.error.message || JSON.stringify(ev.error)));
+          }
+          const choice = Array.isArray(ev.choices) ? ev.choices[0] : null;
+          const delta = choice?.delta || {};
+          if (typeof delta.content === 'string' && delta.content) {
+            roundText += delta.content;
+            emitRoundText(delta.content);
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = typeof tc.index === 'number' ? tc.index : 0;
+              const cur = toolCallsMap.get(idx) || {
+                id: '',
+                type: 'function',
+                function: { name: '', arguments: '' },
+              };
+              if (tc.id) cur.id = tc.id;
+              if (tc.function?.name) cur.function.name += tc.function.name;
+              if (tc.function?.arguments) cur.function.arguments += tc.function.arguments;
+              toolCallsMap.set(idx, cur);
+            }
+          }
+        });
+
+        let toolCalls = [];
+        if (!isSse && rawText.trim()) {
+          const json = JSON.parse(rawText);
+          if (json.error) {
+            throw new Error(sanitizeErr(json.error.message || JSON.stringify(json.error)));
+          }
+          const msg = json.choices?.[0]?.message || {};
+          if (typeof msg.content === 'string' && msg.content) {
+            roundText = msg.content;
+            emitRoundText(msg.content);
+          }
+          if (Array.isArray(msg.tool_calls)) {
+            toolCalls = msg.tool_calls.map((tc, idx) => ({
+              id: tc.id || `call_${round}_${idx}`,
+              type: 'function',
+              function: {
+                name: tc.function?.name || '',
+                arguments:
+                  typeof tc.function?.arguments === 'string'
+                    ? tc.function.arguments
+                    : JSON.stringify(tc.function?.arguments || {}),
+              },
+            }));
+          }
+        } else {
+          toolCalls = [...toolCallsMap.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .map(([idx, tc]) => ({
+              id: tc.id || `call_${round}_${idx}`,
+              type: 'function',
+              function: {
+                name: tc.function.name,
+                arguments: tc.function.arguments,
+              },
+            }));
+        }
+
+        if (toolCalls.length > 0 && this.mcpDispatcher) {
+          messages.push({ role: 'assistant', content: roundText || null, tool_calls: toolCalls });
+          for (const tc of toolCalls) {
+            if (entry.interrupted) break;
+            const resultStr = await execToolCall(tc.function.name, tc.function.arguments);
+            messages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: resultStr,
+            });
+          }
+          continue;
+        }
+        break;
+      }
+    } catch (err) {
+      caughtErr = err;
+    } finally {
+      entry.closed = true;
+      if (entry.killTimer) {
+        clearTimeout(entry.killTimer);
+        entry.killTimer = null;
+      }
+      if (this.runningProcs.get(thread.id) === entry) {
+        this.runningProcs.delete(thread.id);
+      }
+
+      if (entry.interrupted || caughtErr?.name === 'AbortError') {
+        assistantMsg.status = 'stopped';
+        if (!assistantMsg.text.trim()) assistantMsg.text = '(Stopped)';
+      } else if (caughtErr) {
+        assistantMsg.status = 'error';
+        const errLine = `[Custom API error] ${sanitizeErr(caughtErr.message || String(caughtErr))}`;
+        assistantMsg.text += (assistantMsg.text ? '\n\n' : '') + errLine;
+      } else {
+        assistantMsg.status = 'done';
+        if (!assistantMsg.text.trim()) assistantMsg.text = '(Completed with no text output.)';
+      }
+
+      thread.updatedAt = Date.now();
+      this._save();
+      this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
+      if (!entry.pauseQueue) {
+        this._drainQueue(thread.id);
+      }
+    }
   }
 
   _spawnCliTurn({ thread, assistantMsg, fullPrompt, cwd }) {
@@ -1389,7 +2204,10 @@ class ChatManager {
           : thread.provider === 'dsh'
             ? 'Install DeepSeek Harness (`npm i -g @deepseek-ai/dsh`) and configure your model key via `dsh web` (or `~/.dsh/.credentials.yaml`), or switch the provider dropdown / enable WSL mode.'
             : `Antigravity CLI (\`agy\`) is separate from Antigravity IDE/App.\nInstall via ${agyInstallCmd}, run \`agy\` once to sign in, then click ↻ to re-detect (or switch to Codex / DeepSeek Harness / WSL mode).`;
-      assistantMsg.text = `Local CLI \`${cliName}\` was not found on this machine.\n\n${installHint}`;
+      assistantMsg.text =
+        thread.provider === 'agy' && provInfo?.ideLauncher
+          ? `Detected Antigravity IDE editor launcher (\`${provInfo.ideLauncher}\`), not the standalone Antigravity CLI (\`agy\`).\n\n${installHint}`
+          : `Local CLI \`${cliName}\` was not found on this machine.\n\n${installHint}`;
       this._save();
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       this._drainQueue(thread.id);
@@ -1529,10 +2347,16 @@ class ChatManager {
     let stdoutBuf = '';
     let stderrAcc = '';
     let gotFinalText = false;
+    let streamError = null;
+    let receivedStdoutLines = 0;
+    let lastEventWasTool = false;
+    const seenToolIds = new Set();
+    let resultGraceTimer = null;
 
     const handleLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line) return;
+      receivedStdoutLines += 1;
       const parsed = parseProviderJsonLine(thread.provider, line);
 
       if (parsed.threadId && parsed.threadId !== thread.externalThreadId) {
@@ -1540,40 +2364,116 @@ class ChatManager {
         this._save();
       }
       if (parsed.toolEvent) {
-        assistantMsg.tools.push(parsed.toolEvent);
-        this.eventBus.emit('chat_tool', {
-          threadId: thread.id,
-          messageId: assistantMsg.id,
-          toolEvent: parsed.toolEvent,
-        });
+        const isDupById = parsed.toolId && seenToolIds.has(parsed.toolId);
+        const isDupByPhase =
+          !parsed.toolId &&
+          parsed.toolPhase === 'completed' &&
+          assistantMsg.tools.length > 0 &&
+          assistantMsg.tools[assistantMsg.tools.length - 1] === parsed.toolEvent;
+        if (!isDupById && !isDupByPhase) {
+          if (parsed.toolId) seenToolIds.add(parsed.toolId);
+          assistantMsg.tools.push(parsed.toolEvent);
+          lastEventWasTool = true;
+          this.eventBus.emit('chat_tool', {
+            threadId: thread.id,
+            messageId: assistantMsg.id,
+            toolEvent: parsed.toolEvent,
+          });
+        }
       }
       if (parsed.text) {
-        assistantMsg.text += parsed.text;
+        const prefix =
+          lastEventWasTool && assistantMsg.text && !assistantMsg.text.endsWith('\n') && !parsed.text.startsWith('\n')
+            ? '\n\n'
+            : '';
+        lastEventWasTool = false;
+        const delta = prefix + parsed.text;
+        assistantMsg.text += delta;
         this.eventBus.emit('chat_delta', {
           threadId: thread.id,
           messageId: assistantMsg.id,
-          delta: parsed.text,
+          delta,
         });
       }
-      if (parsed.finalText) {
+      if (parsed.textBlock) {
+        const block = String(parsed.textBlock);
         if (!assistantMsg.text) {
-          assistantMsg.text = parsed.finalText;
+          assistantMsg.text = block;
           this.eventBus.emit('chat_delta', {
             threadId: thread.id,
             messageId: assistantMsg.id,
-            delta: parsed.finalText,
+            delta: block,
+          });
+        } else if (
+          assistantMsg.text.trim() !== block.trim() &&
+          !assistantMsg.text.trimEnd().endsWith(block.trim())
+        ) {
+          const sep = assistantMsg.text.endsWith('\n\n')
+            ? ''
+            : assistantMsg.text.endsWith('\n')
+              ? '\n'
+              : '\n\n';
+          const delta = sep + block;
+          assistantMsg.text += delta;
+          this.eventBus.emit('chat_delta', {
+            threadId: thread.id,
+            messageId: assistantMsg.id,
+            delta,
           });
         }
         gotFinalText = true;
+        lastEventWasTool = false;
+      } else if (parsed.finalText) {
+        const finalStr = String(parsed.finalText);
+        if (!assistantMsg.text.trim()) {
+          assistantMsg.text = finalStr;
+          this.eventBus.emit('chat_delta', {
+            threadId: thread.id,
+            messageId: assistantMsg.id,
+            delta: finalStr,
+          });
+        } else if (finalStr.trim() && !assistantMsg.text.includes(finalStr.trim())) {
+          const sep = assistantMsg.text.endsWith('\n\n')
+            ? ''
+            : assistantMsg.text.endsWith('\n')
+              ? '\n'
+              : '\n\n';
+          const delta = sep + finalStr;
+          assistantMsg.text += delta;
+          this.eventBus.emit('chat_delta', {
+            threadId: thread.id,
+            messageId: assistantMsg.id,
+            delta,
+          });
+        }
+        gotFinalText = true;
+        lastEventWasTool = false;
       }
       if (parsed.error) {
-        stderrAcc += `\n${parsed.error}`;
+        if (!stderrAcc.includes(parsed.error)) {
+          stderrAcc += `\n${parsed.error}`;
+        }
+        if (!parsed.nonFatal) {
+          streamError = parsed.error;
+        }
+      }
+      if (thread.provider === 'agy' && parsed.isTerminalResult && !resultGraceTimer) {
+        resultGraceTimer = setTimeout(() => {
+          if (!entry.closed) {
+            this._killEntry(entry);
+          }
+        }, 5000);
+        if (typeof resultGraceTimer.unref === 'function') resultGraceTimer.unref();
       }
     };
 
     const finalize = (statusOverride, errMsg = null) => {
       if (entry.closed) return;
       entry.closed = true;
+      if (resultGraceTimer) {
+        clearTimeout(resultGraceTimer);
+        resultGraceTimer = null;
+      }
       if (entry.killTimer) {
         clearTimeout(entry.killTimer);
         entry.killTimer = null;
@@ -1591,7 +2491,7 @@ class ChatManager {
       } else if (statusOverride === 'error') {
         assistantMsg.status = 'error';
         assistantMsg.text = errMsg || assistantMsg.text;
-      } else if (statusOverride === 'done' || gotFinalText) {
+      } else if (statusOverride === 'done') {
         assistantMsg.status = 'done';
         if (!assistantMsg.text.trim()) {
           assistantMsg.text = '(Completed with no text output.)';
@@ -1631,8 +2531,32 @@ class ChatManager {
 
     proc.on('close', (code) => {
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
-      if (code === 0 || gotFinalText) {
+      if (entry.interrupted) {
         finalize('done');
+      } else if (streamError) {
+        const errTail = stderrAcc.trim().slice(-800);
+        const detail = errTail && !errTail.includes(streamError) ? `${streamError}\n${errTail}` : errTail || streamError;
+        finalize('failed', detail);
+      } else if (code === 0 || gotFinalText) {
+        if (!assistantMsg.text.trim()) {
+          const errTail = stderrAcc.trim().slice(-800);
+          if (errTail) {
+            finalize('failed', `[CLI exited with code ${code} and no text output]\n${errTail}`);
+          } else if (receivedStdoutLines === 0) {
+            if (thread.provider === 'agy') {
+              finalize(
+                'failed',
+                `[agy exited with code ${code} with no output]\nBinary: ${spawnCmd}\nPossible causes: (1) \`agy\` resolved to the Antigravity IDE launcher instead of the standalone Antigravity CLI (\`%LOCALAPPDATA%\\\\agy\\\\bin\\\\agy.exe\`); (2) CLI is not signed in (run \`agy login\` in a terminal); (3) CLI version is outdated (run \`agy update\`).`
+              );
+            } else {
+              finalize('failed', `[${thread.provider} exited with code ${code} with no output]\nBinary: ${spawnCmd}`);
+            }
+          } else {
+            finalize('done');
+          }
+        } else {
+          finalize('done');
+        }
       } else {
         const errTail = stderrAcc.trim().slice(-800);
         finalize('failed', `[CLI exited with code ${code}]${errTail ? `\n${errTail}` : ''}`);
@@ -1702,6 +2626,8 @@ module.exports = {
   RETIRED_DSH_MODELS,
   pickBestBinaryCandidate,
   getExtraBinaryPaths,
+  isAntigravityIdeLauncher,
+  findAgyBinary,
   parseNpmCmdShim,
   resolveSpawnCommand,
   parseAgyModelsOutput,
@@ -1714,4 +2640,9 @@ module.exports = {
   upsertDshCordisPatch,
   linkDeepSeekHarness,
   parseProviderJsonLine,
+  CUSTOM_API_TOOL_NAMES,
+  buildCustomEndpointUrl,
+  buildCustomModelsUrl,
+  buildCustomApiTools,
+  buildCustomModelsList,
 };

@@ -1222,6 +1222,378 @@ process.stdin.on('end', () => {
       console.log('[PASS] agy/dsh model probing, CLI args, nested parser & ChatManager queue/interrupt/auto-drain OK');
     }
 
+    // 37. Regression tests: agy IDE launcher detection, agy exit-0 error/empty output, Codex multi-message & tool dedup, user copy button
+    {
+      const { EventEmitter } = require('events');
+      const {
+        ChatManager,
+        isAntigravityIdeLauncher,
+        parseProviderJsonLine: parseLine37,
+        DEFAULT_MODELS: DM37,
+      } = require('../server/chat');
+
+      assert.strictEqual(
+        isAntigravityIdeLauncher('C:\\Users\\24641\\AppData\\Local\\Programs\\Antigravity\\bin\\agy.cmd', 'win32'),
+        true
+      );
+      assert.strictEqual(
+        isAntigravityIdeLauncher('C:\\Users\\24641\\AppData\\Local\\Programs\\Antigravity\\bin\\agy.exe', 'win32'),
+        true
+      );
+      assert.strictEqual(
+        isAntigravityIdeLauncher('/Applications/Antigravity.app/Contents/Resources/app/bin/agy', 'darwin'),
+        true
+      );
+      assert.strictEqual(
+        isAntigravityIdeLauncher('C:\\Users\\24641\\AppData\\Local\\agy\\bin\\agy.exe', 'win32'),
+        false
+      );
+
+      const tmpIdeDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-ide-check-'));
+      try {
+        const fakeIdeCmd = path.join(tmpIdeDir, 'agy.cmd');
+        fs.writeFileSync(fakeIdeCmd, '@echo off\r\n"%~dp0..\\Antigravity.exe" %*\r\n', 'utf8');
+        assert.strictEqual(isAntigravityIdeLauncher(fakeIdeCmd, 'win32'), true);
+      } finally {
+        fs.rmSync(tmpIdeDir, { recursive: true, force: true });
+      }
+
+      const agyCanceled = parseLine37(
+        'agy',
+        JSON.stringify({ event: 'result', result: { status: 'CANCELED', response: '' } })
+      );
+      assert.ok(agyCanceled.error && /CANCELED/i.test(agyCanceled.error), `Expected CANCELED error, got ${JSON.stringify(agyCanceled)}`);
+
+      const agyDenied = parseLine37(
+        'agy',
+        JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: ['run_command'] } })
+      );
+      assert.ok(agyDenied.error && /run_command/.test(agyDenied.error), `Expected denied_actions error, got ${JSON.stringify(agyDenied)}`);
+
+      // Live ChatManager checks: Codex multi-message + tool dedup, AGY exit-0 error, AGY exit-0 empty output
+      const chatsFilePath = path.join(__dirname, '..', 'data', 'chats.json');
+      const hadChatsFile = fs.existsSync(chatsFilePath);
+      const origChatsContent = hadChatsFile ? fs.readFileSync(chatsFilePath, 'utf8') : null;
+      const fakeDir37 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-reg37-'));
+      const fakeCodex = path.join(fakeDir37, 'fake-codex');
+      const fakeAgyErr = path.join(fakeDir37, 'fake-agy-err');
+      const fakeAgyEmpty = path.join(fakeDir37, 'fake-agy-empty');
+
+      fs.writeFileSync(
+        fakeCodex,
+        `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr-codex-multi' }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: '我会先读取串口日志。' } }));
+  console.log(JSON.stringify({ type: 'item.started', item: { id: 'item_cmd_1', type: 'command_execution', command: 'Get-Content logs/app.log' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_cmd_1', type: 'command_execution', command: 'Get-Content logs/app.log' } }));
+  console.log(JSON.stringify({ type: 'item.started', item: { id: 'item_mcp_1', type: 'mcp_tool_call', tool: 'boardpilot_read' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'item_mcp_1', type: 'mcp_tool_call', tool: 'boardpilot_read' } }));
+  console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm2', type: 'agent_message', text: '发现 I2C NACK 错误，建议降频到 400kHz。' } }));
+  console.log(JSON.stringify({ type: 'turn.completed' }));
+  process.exit(0);
+});
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        fakeAgyErr,
+        `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  console.log(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: '', error: 'Auth expired' } }));
+  process.exit(0);
+});
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        fakeAgyEmpty,
+        `#!/usr/bin/env node
+process.stdin.resume();
+process.stdin.on('end', () => {
+  process.exit(0);
+});
+`,
+        { mode: 0o755 }
+      );
+
+      try {
+        const eb = new EventEmitter();
+        const doneMsgs = [];
+        eb.on('chat_done', ({ assistantMsg }) => doneMsgs.push(assistantMsg));
+        const cm = new ChatManager({
+          eventBus: eb,
+          projectManager: { getActive: () => null },
+          sessionManager: { list: () => [] },
+          serverUrl: BASE_URL,
+        });
+        const waitUntil = async (fn, ms = 4000) => {
+          const end = Date.now() + ms;
+          while (Date.now() < end) {
+            if (fn()) return true;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return false;
+        };
+
+        cm.providers.codex = { id: 'codex', name: 'Fake Codex', available: true, binary: fakeCodex, models: DM37.codex };
+        const codexThr = cm.createThread({ title: 'Codex Multi Test', provider: 'codex' });
+        await cm.sendMessage(codexThr.id, { text: 'check serial' });
+        assert.ok(await waitUntil(() => doneMsgs.length === 1), 'Expected fake codex turn to finish');
+        assert.strictEqual(doneMsgs[0].status, 'done');
+        assert.ok(doneMsgs[0].text.includes('我会先读取串口日志。'), `Missing preamble in: ${doneMsgs[0].text}`);
+        assert.ok(doneMsgs[0].text.includes('发现 I2C NACK 错误，建议降频到 400kHz。'), `Missing final answer in: ${doneMsgs[0].text}`);
+        assert.deepStrictEqual(doneMsgs[0].tools, ['cmd: Get-Content logs/app.log', 'mcp: boardpilot_read']);
+
+        doneMsgs.length = 0;
+        cm.providers.agy = { id: 'agy', name: 'Fake AGY Err', available: true, binary: fakeAgyErr, models: DM37.agy };
+        const agyErrThr = cm.createThread({ title: 'AGY Err Test', provider: 'agy' });
+        await cm.sendMessage(agyErrThr.id, { text: 'hi' });
+        assert.ok(await waitUntil(() => doneMsgs.length === 1), 'Expected fake agy error turn to finish');
+        assert.strictEqual(doneMsgs[0].status, 'error');
+        assert.ok(doneMsgs[0].text.includes('Auth expired'), `Expected Auth expired error text, got: ${doneMsgs[0].text}`);
+
+        doneMsgs.length = 0;
+        cm.providers.agy = { id: 'agy', name: 'Fake AGY Empty', available: true, binary: fakeAgyEmpty, models: DM37.agy };
+        const agyEmptyThr = cm.createThread({ title: 'AGY Empty Test', provider: 'agy' });
+        await cm.sendMessage(agyEmptyThr.id, { text: 'hi' });
+        assert.ok(await waitUntil(() => doneMsgs.length === 1), 'Expected fake agy empty turn to finish');
+        assert.strictEqual(doneMsgs[0].status, 'error');
+        assert.ok(/no output/i.test(doneMsgs[0].text), `Expected no output error text, got: ${doneMsgs[0].text}`);
+      } finally {
+        fs.rmSync(fakeDir37, { recursive: true, force: true });
+        if (hadChatsFile) {
+          fs.writeFileSync(chatsFilePath, origChatsContent, 'utf8');
+        } else if (fs.existsSync(chatsFilePath)) {
+          fs.unlinkSync(chatsFilePath);
+        }
+      }
+
+      const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+      const userBranchMatch = appJsSrc.match(/if\s*\(isUser\)\s*\{([\s\S]*?)\n\s*\}/);
+      assert.ok(userBranchMatch, 'Could not locate user message rendering branch in public/app.js');
+      assert.ok(userBranchMatch[1].includes('chat-user-meta'), 'User message bubble must include chat-user-meta');
+      assert.ok(userBranchMatch[1].includes('data-copy-msg='), 'User message bubble must include data-copy-msg button');
+
+      console.log('[PASS] Regression tests (agy IDE detector, exit-0 error/empty, Codex multi-message & dedup, user copy button) OK');
+    }
+
+    // 38. End-to-end Custom API relay provider (URL helpers, secret redaction, model fetch, OpenAI & Anthropic SSE + MCP tool loop)
+    {
+      const http = require('http');
+      const { buildCustomEndpointUrl, buildCustomModelsUrl } = require('../server/chat');
+
+      // URL helper checks
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com', 'openai'), 'https://relay.corp.com/v1/chat/completions');
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com/v1/', 'openai'), 'https://relay.corp.com/v1/chat/completions');
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com/v4', 'openai'), 'https://relay.corp.com/v4/chat/completions');
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com/v1/chat/completions', 'openai'), 'https://relay.corp.com/v1/chat/completions');
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com', 'anthropic'), 'https://relay.corp.com/v1/messages');
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com/v1/', 'anthropic'), 'https://relay.corp.com/v1/messages');
+      assert.strictEqual(buildCustomEndpointUrl('https://relay.corp.com/v1/messages', 'anthropic'), 'https://relay.corp.com/v1/messages');
+      assert.strictEqual(buildCustomModelsUrl('https://relay.corp.com'), 'https://relay.corp.com/v1/models');
+      assert.strictEqual(buildCustomModelsUrl('https://relay.corp.com/v1/'), 'https://relay.corp.com/v1/models');
+      assert.strictEqual(buildCustomModelsUrl('https://relay.corp.com/v1/chat/completions'), 'https://relay.corp.com/v1/models');
+      assert.strictEqual(buildCustomModelsUrl('https://relay.corp.com/v1/messages'), 'https://relay.corp.com/v1/models');
+
+      const TEST_KEY = 'sk-test-relay-123';
+      let openaiRound = 0;
+      let anthropicRound = 0;
+
+      const mockRelay = http.createServer((mreq, mres) => {
+        let rawBody = '';
+        mreq.on('data', (chunk) => { rawBody += chunk.toString('utf8'); });
+        mreq.on('end', () => {
+          if (mreq.method === 'GET' && mreq.url === '/v1/models') {
+            if (mreq.headers.authorization !== `Bearer ${TEST_KEY}`) {
+              mres.writeHead(401, { 'Content-Type': 'application/json' });
+              mres.end(JSON.stringify({ error: { message: 'Invalid key' } }));
+              return;
+            }
+            mres.writeHead(200, { 'Content-Type': 'application/json' });
+            mres.end(JSON.stringify({ data: [{ id: 'corp-gpt-4o' }, { id: 'corp-claude-4' }] }));
+            return;
+          }
+
+          if (mreq.method === 'POST' && mreq.url === '/v1/chat/completions') {
+            assert.strictEqual(mreq.headers.authorization, `Bearer ${TEST_KEY}`);
+            const body = JSON.parse(rawBody || '{}');
+            openaiRound += 1;
+            mres.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+            if (openaiRound === 1) {
+              mres.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '正在查询会话列表…' } }] })}\n\n`);
+              mres.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_oa_1', type: 'function', function: { name: 'boardpilot_list_', arguments: '{' } }] } }] })}\n\n`);
+              mres.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'sessions', arguments: '}' } }] } }] })}\n\n`);
+              mres.write('data: [DONE]\n\n');
+              mres.end();
+              return;
+            }
+            const toolMsg = (body.messages || []).find((m) => m.role === 'tool' && m.tool_call_id === 'call_oa_1');
+            assert.ok(toolMsg && toolMsg.content.includes('demo-uart0'), `Expected demo-uart0 in OpenAI tool result, got ${JSON.stringify(toolMsg)}`);
+            mres.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'OpenAI 中转已确认 demo-uart0 在线。' } }] })}\n\n`);
+            mres.write('data: [DONE]\n\n');
+            mres.end();
+            return;
+          }
+
+          if (mreq.method === 'POST' && mreq.url === '/v1/messages') {
+            assert.strictEqual(mreq.headers['x-api-key'], TEST_KEY);
+            assert.strictEqual(mreq.headers['anthropic-version'], '2023-06-01');
+            const body = JSON.parse(rawBody || '{}');
+            anthropicRound += 1;
+            mres.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+            if (anthropicRound === 1) {
+              mres.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_anth_1', name: 'boardpilot_list_sessions' } })}\n\n`);
+              mres.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } })}\n\n`);
+              mres.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+              mres.end();
+              return;
+            }
+            const userToolMsg = (body.messages || []).find(
+              (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((c) => c.type === 'tool_result' && c.tool_use_id === 'toolu_anth_1')
+            );
+            const resultBlock = userToolMsg?.content?.find((c) => c.type === 'tool_result');
+            assert.ok(resultBlock && String(resultBlock.content).includes('demo-uart0'), `Expected demo-uart0 in Anthropic tool_result, got ${JSON.stringify(resultBlock)}`);
+            mres.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+            mres.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Anthropic 中转已确认 demo-uart0 在线。' } })}\n\n`);
+            mres.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+            mres.end();
+            return;
+          }
+
+          mres.writeHead(404);
+          mres.end('Not found');
+        });
+      });
+
+      await new Promise((resolve) => mockRelay.listen(0, '127.0.0.1', resolve));
+      const relayPort = mockRelay.address().port;
+      const relayBaseUrl = `http://127.0.0.1:${relayPort}/v1`;
+
+      const settingsPath = path.join(__dirname, '..', 'data', 'settings.json');
+      const chatsPath = path.join(__dirname, '..', 'data', 'chats.json');
+      const hadSettings = fs.existsSync(settingsPath);
+      const origSettingsContent = hadSettings ? fs.readFileSync(settingsPath, 'utf8') : null;
+      const hadChats = fs.existsSync(chatsPath);
+      const origChatsContent = hadChats ? fs.readFileSync(chatsPath, 'utf8') : null;
+      let customThrId = null;
+
+      try {
+        const savedResp = await req('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify({
+            protocol: 'openai',
+            baseUrl: relayBaseUrl,
+            apiKey: TEST_KEY,
+            model: 'corp-gpt-4o',
+            enableTools: true,
+          }),
+        });
+        assert.strictEqual(savedResp.ok, true);
+        assert.strictEqual(savedResp.custom.available, true);
+        assert.strictEqual(savedResp.custom.hasApiKey, true);
+        assert.ok(!JSON.stringify(savedResp).includes(TEST_KEY), 'API response must never leak raw apiKey');
+
+        const settingsCheck = await req('/api/settings');
+        const healthCheck = await req('/api/health');
+        assert.ok(!JSON.stringify(settingsCheck).includes(TEST_KEY), '/api/settings must not leak raw apiKey');
+        assert.ok(!JSON.stringify(healthCheck).includes(TEST_KEY), '/api/health must not leak raw apiKey');
+        assert.strictEqual(settingsCheck.customApi.hasApiKey, true);
+
+        // Sending apiKey: '' without clearApiKey must preserve the stored key
+        const keepKeyResp = await req('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify({
+            protocol: 'openai',
+            baseUrl: relayBaseUrl,
+            apiKey: '',
+            model: 'corp-gpt-4o',
+          }),
+        });
+        assert.strictEqual(keepKeyResp.custom.hasApiKey, true);
+        assert.strictEqual(keepKeyResp.custom.available, true);
+
+        const modelsResp = await req('/api/chat/custom-api/models', {
+          method: 'POST',
+          body: JSON.stringify({ protocol: 'openai', baseUrl: relayBaseUrl, apiKey: '' }),
+        });
+        assert.ok(modelsResp.models.includes('corp-gpt-4o') && modelsResp.models.includes('corp-claude-4'));
+
+        // OpenAI SSE + tool loop test
+        const customThr = await req('/api/chat/threads', {
+          method: 'POST',
+          body: JSON.stringify({ title: 'Custom Relay Smoke', provider: 'custom', model: 'corp-gpt-4o' }),
+        });
+        customThrId = customThr.id;
+
+        const waitChatDone = async (threadId, expectedAssistantCount, timeoutMs = 6000) => {
+          const end = Date.now() + timeoutMs;
+          while (Date.now() < end) {
+            const ov = await req('/api/chat');
+            const t = ov.threads.find((x) => x.id === threadId);
+            const assistants = (t?.messages || []).filter((m) => m.role === 'assistant');
+            if (t && !t.running && assistants.length >= expectedAssistantCount && assistants[expectedAssistantCount - 1].status !== 'streaming') {
+              return assistants[expectedAssistantCount - 1];
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          throw new Error('Timed out waiting for Custom API chat response');
+        };
+
+        await req(`/api/chat/threads/${customThrId}/messages`, {
+          method: 'POST',
+          body: JSON.stringify({ text: '看看有哪些串口会话' }),
+        });
+        const oaMsg = await waitChatDone(customThrId, 1);
+        assert.strictEqual(oaMsg.status, 'done', `Expected OpenAI turn done, got ${JSON.stringify(oaMsg)}`);
+        assert.ok(oaMsg.tools.includes('mcp: boardpilot_list_sessions'), `Expected tool call chip, got ${JSON.stringify(oaMsg.tools)}`);
+        assert.ok(oaMsg.text.includes('正在查询会话列表…'), `Expected OpenAI round 1 commentary in ${oaMsg.text}`);
+        assert.ok(oaMsg.text.includes('OpenAI 中转已确认 demo-uart0 在线。'), `Expected OpenAI final answer in ${oaMsg.text}`);
+
+        // Anthropic SSE + tool loop test
+        await req('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify({
+            protocol: 'anthropic',
+            baseUrl: relayBaseUrl,
+            apiKey: '',
+            model: 'corp-claude-4',
+          }),
+        });
+        await req(`/api/chat/threads/${customThrId}/messages`, {
+          method: 'POST',
+          body: JSON.stringify({ text: '再用 Anthropic 确认一次', model: 'corp-claude-4' }),
+        });
+        const anthMsg = await waitChatDone(customThrId, 2);
+        assert.strictEqual(anthMsg.status, 'done', `Expected Anthropic turn done, got ${JSON.stringify(anthMsg)}`);
+        assert.ok(anthMsg.tools.includes('mcp: boardpilot_list_sessions'), `Expected Anthropic tool call chip, got ${JSON.stringify(anthMsg.tools)}`);
+        assert.ok(anthMsg.text.includes('Anthropic 中转已确认 demo-uart0 在线。'), `Expected Anthropic final answer in ${anthMsg.text}`);
+      } finally {
+        if (customThrId) {
+          await req(`/api/chat/threads/${customThrId}`, { method: 'DELETE' }).catch(() => {});
+        }
+        await req('/api/chat/custom-api', {
+          method: 'PUT',
+          body: JSON.stringify({ protocol: 'openai', baseUrl: '', clearApiKey: true, model: '', models: [] }),
+        }).catch(() => {});
+        await new Promise((resolve) => mockRelay.close(resolve));
+        if (hadSettings) {
+          fs.writeFileSync(settingsPath, origSettingsContent, 'utf8');
+        } else if (fs.existsSync(settingsPath)) {
+          fs.unlinkSync(settingsPath);
+        }
+        if (hadChats) {
+          fs.writeFileSync(chatsPath, origChatsContent, 'utf8');
+        } else if (fs.existsSync(chatsPath)) {
+          fs.unlinkSync(chatsPath);
+        }
+      }
+
+      console.log('[PASS] Custom API relay provider (URL helpers, redaction, /models, OpenAI & Anthropic SSE + MCP tool loop) OK');
+    }
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo
