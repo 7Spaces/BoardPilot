@@ -920,6 +920,75 @@ async function main() {
     );
     console.log('[PASS] DeepSeek Harness (dsh) AI Chat provider & NDJSON parser OK');
 
+    // 35. Codex model_cache.json probing, non-interactive exec/resume flags & Windows agy.exe path discovery
+    const {
+      probeModelsForCodex,
+      buildCodexExecArgs,
+      getExtraBinaryPaths,
+      DEFAULT_MODELS,
+    } = require('../server/chat');
+    assert.ok(
+      !DEFAULT_MODELS.codex.some((m) => m.id === 'gpt-5.3-codex' || m.id === 'gpt-5.4'),
+      'retired GPT-5.x Codex models must not remain in defaults'
+    );
+    assert.ok(DEFAULT_MODELS.codex.some((m) => m.id === 'gpt-6.2-sol'));
+
+    const tmpCodexHome = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-codex-test-'));
+    try {
+      fs.writeFileSync(path.join(tmpCodexHome, 'config.toml'), 'model = "gpt-6.2-sol"\n\n[mcp_servers.boardpilot]\n', 'utf8');
+      fs.writeFileSync(
+        path.join(tmpCodexHome, 'models_cache.json'),
+        JSON.stringify({
+          models: [
+            { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra', priority: 1 },
+            { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', priority: 2 },
+            { slug: 'legacy-hidden', display_name: 'Hidden', visibility: 'hide', priority: 3 },
+          ],
+        }),
+        'utf8'
+      );
+      const probed = probeModelsForCodex(null, tmpCodexHome);
+      assert.strictEqual(probed[0].id, '');
+      assert.ok(probed[0].label.includes('gpt-6.2-sol'));
+      assert.strictEqual(probed[1].id, 'gpt-6.3-astra');
+      assert.strictEqual(probed[2].id, 'gpt-6.2-sol');
+      assert.ok(!probed.some((m) => m.id === 'legacy-hidden'));
+    } finally {
+      fs.rmSync(tmpCodexHome, { recursive: true, force: true });
+    }
+
+    const freshCodexArgs = buildCodexExecArgs({ model: 'gpt-6.2-sol' });
+    assert.ok(freshCodexArgs.includes('approval_policy="never"'));
+    assert.strictEqual(freshCodexArgs[freshCodexArgs.length - 1], '-');
+    const resumeCodexArgs = buildCodexExecArgs({ model: 'gpt-6.2-sol', externalThreadId: 'thr_123' });
+    assert.ok(resumeCodexArgs.indexOf('--sandbox') < resumeCodexArgs.indexOf('resume'));
+    assert.ok(resumeCodexArgs.includes('approval_policy="never"'));
+    assert.strictEqual(resumeCodexArgs[resumeCodexArgs.length - 2], 'thr_123');
+    assert.strictEqual(resumeCodexArgs[resumeCodexArgs.length - 1], '-');
+
+    const winAgyPaths = getExtraBinaryPaths('agy', 'win32', 'C:\\Users\\demo', {
+      LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
+      APPDATA: 'C:\\Users\\demo\\AppData\\Roaming',
+    });
+    assert.ok(
+      winAgyPaths.some((p) => p.replace(/\\/g, '/').endsWith('/AppData/Local/agy/bin/agy.exe')),
+      'must search %LOCALAPPDATA%\\agy\\bin\\agy.exe on Windows'
+    );
+
+    assert.strictEqual(
+      parseProviderJsonLine('codex', JSON.stringify({ type: 'turn.failed', error: { message: 'Model unsupported' } })).error,
+      'Model unsupported'
+    );
+    assert.strictEqual(
+      parseProviderJsonLine('agy', JSON.stringify({ step_type: 'tool', tool_name: 'boardpilot_read' })).toolEvent,
+      'tool: boardpilot_read'
+    );
+    assert.strictEqual(
+      parseProviderJsonLine('agy', JSON.stringify({ step_type: 'agent_response', state: 'ACTIVE', text_delta: 'Hello' })).text,
+      'Hello'
+    );
+    console.log('[PASS] Codex model probing, non-interactive exec/resume flags & Windows agy.exe path OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

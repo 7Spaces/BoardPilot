@@ -17,16 +17,20 @@ const VALID_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
 const DEFAULT_MODELS = {
   agy: [
     { id: '', label: 'Auto (Antigravity default)' },
-    { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
-    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    { id: 'gemini-4-neon', label: 'Gemini Neon' },
+    { id: 'gemini-4-carbon', label: 'Gemini Carbon' },
+    { id: 'gemini-helium', label: 'Gemini Helium' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen' },
   ],
   codex: [
     { id: '', label: 'Auto (Codex default)' },
-    { id: 'gpt-5.4', label: 'GPT-5.4' },
-    { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex' },
-    { id: 'gpt-5-codex', label: 'GPT-5 Codex' },
-    { id: 'o3', label: 'o3' },
+    { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
+    { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+    { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
+    { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
+    { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+    { id: 'gpt-6-sol', label: 'GPT-6 Sol' },
+    { id: 'gpt-6-luna', label: 'GPT-6 Luna' },
   ],
   dsh: [
     { id: '', label: 'Auto (DSH default)' },
@@ -34,6 +38,19 @@ const DEFAULT_MODELS = {
     { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner' },
   ],
 };
+
+// Retired Codex models that fail with ChatGPT account sign-in in current Codex CLI
+const RETIRED_CODEX_MODELS = new Set([
+  'gpt-5.3-codex',
+  'gpt-5.4',
+  'gpt-5.4-mini',
+  'gpt-5-codex',
+  'gpt-5-codex-mini',
+  'gpt-5.5',
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+  'o3',
+]);
 
 function pickBestBinaryCandidate(candidates, platform = process.platform) {
   const list = (candidates || []).map((s) => String(s || '').trim()).filter(Boolean);
@@ -60,6 +77,46 @@ function pickBestBinaryCandidate(candidates, platform = process.platform) {
   return best;
 }
 
+function getExtraBinaryPaths(name, platform = process.platform, homeDir = os.homedir(), env = process.env) {
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+    const roamingAppData = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+    const paths = [
+      // Official Antigravity CLI Windows installer places agy.exe in %LOCALAPPDATA%\agy\bin\agy.exe
+      path.join(localAppData, name, 'bin', `${name}.exe`),
+      path.join(localAppData, name, `${name}.exe`),
+      path.join(roamingAppData, 'npm', `${name}.cmd`),
+      path.join(roamingAppData, 'npm', `${name}.exe`),
+      path.join(localAppData, 'pnpm', `${name}.cmd`),
+      path.join(localAppData, 'pnpm', `${name}.exe`),
+      path.join(homeDir, '.local', 'bin', `${name}.exe`),
+      path.join(homeDir, `.${name}`, 'bin', `${name}.exe`),
+      path.join(homeDir, '.cargo', 'bin', `${name}.exe`),
+      path.join(homeDir, 'scoop', 'shims', `${name}.exe`),
+      path.join(homeDir, 'scoop', 'shims', `${name}.cmd`),
+      path.join(localAppData, 'Programs', name, `${name}.exe`),
+      path.join(localAppData, 'Programs', name, 'bin', `${name}.exe`),
+    ];
+    if (name === 'agy') {
+      paths.push(
+        path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+        path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+        path.join(localAppData, 'Antigravity', 'bin', 'agy.exe')
+      );
+    }
+    return paths;
+  }
+
+  return [
+    `/opt/homebrew/bin/${name}`,
+    `/usr/local/bin/${name}`,
+    path.join(homeDir, '.local', 'bin', name),
+    path.join(homeDir, '.npm-global', 'bin', name),
+    path.join(homeDir, '.cargo', 'bin', name),
+    `/opt/antigravity/bin/${name}`,
+  ];
+}
+
 function findBinary(name) {
   const isWin = process.platform === 'win32';
   const whichCmd = isWin ? 'where' : 'which';
@@ -72,25 +129,10 @@ function findBinary(name) {
     const chosen = pickBestBinaryCandidate(out.split(/\r?\n/));
     if (chosen) return chosen;
   } catch {
-    // try common install paths (especially macOS GUI apps where PATH is minimal)
+    // try common install paths (especially Windows installers that don't refresh PATH & macOS GUI apps)
   }
 
-  const extraPaths = isWin
-    ? [
-        path.join(os.homedir(), 'AppData', 'Roaming', 'npm', `${name}.cmd`),
-        path.join(os.homedir(), '.local', 'bin', `${name}.exe`),
-        path.join(os.homedir(), 'AppData', 'Local', 'Programs', name, `${name}.exe`),
-      ]
-    : [
-        `/opt/homebrew/bin/${name}`,
-        `/usr/local/bin/${name}`,
-        path.join(os.homedir(), '.local', 'bin', name),
-        path.join(os.homedir(), '.npm-global', 'bin', name),
-        path.join(os.homedir(), '.cargo', 'bin', name),
-        `/opt/antigravity/bin/${name}`,
-      ];
-
-  for (const p of extraPaths) {
+  for (const p of getExtraBinaryPaths(name)) {
     if (fs.existsSync(p)) return p;
   }
   return null;
@@ -244,6 +286,110 @@ function probeModelsForAgy(agyBin) {
     // fallback to defaults
   }
   return DEFAULT_MODELS.agy;
+}
+
+function getCodexHome(customHome) {
+  return customHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+}
+
+function readCodexDefaultModel(codexHome) {
+  try {
+    const cfgFile = path.join(getCodexHome(codexHome), 'config.toml');
+    if (!fs.existsSync(cfgFile)) return '';
+    const content = fs.readFileSync(cfgFile, 'utf8');
+    // Match top-level `model = "..."` before the first [section]
+    const topSection = content.split(/^\s*\[/m)[0] || '';
+    const m = topSection.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
+    return m ? m[1].trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function parseCodexModelsCatalog(parsed) {
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.models)
+      ? parsed.models
+      : Array.isArray(parsed?.data)
+        ? parsed.data
+        : [];
+  if (list.length === 0) return [];
+
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      const id = item.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push({ id, label: id });
+      }
+      continue;
+    }
+    if (item.hidden === true || item.visibility === 'hide' || item.deprecated === true || item.retired === true) {
+      continue;
+    }
+    const id = String(item.slug || item.id || item.model || '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = String(item.display_name || item.displayName || item.name || id).trim();
+    const priority = typeof item.priority === 'number' ? item.priority : null;
+    out.push({ id, label, _priority: priority });
+  }
+
+  if (out.some((m) => m._priority !== null)) {
+    out.sort((a, b) => (a._priority ?? 9999) - (b._priority ?? 9999));
+  }
+  return out.map(({ id, label }) => ({ id, label }));
+}
+
+function probeModelsForCodex(codexBin, codexHome) {
+  const home = getCodexHome(codexHome);
+  const configuredDefault = readCodexDefaultModel(home);
+  const autoLabel = configuredDefault
+    ? `Auto (Codex default: ${configuredDefault})`
+    : 'Auto (Codex default)';
+
+  // 1. Read local Codex CLI models_cache.json (populated automatically by Codex CLI for the signed-in account)
+  try {
+    const cacheFile = path.join(home, 'models_cache.json');
+    if (fs.existsSync(cacheFile)) {
+      const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      const mapped = parseCodexModelsCatalog(parsed);
+      if (mapped.length > 0) {
+        return [{ id: '', label: autoLabel }, ...mapped];
+      }
+    }
+  } catch {
+    // ignore malformed cache
+  }
+
+  // 2. Fallback: ask installed Codex CLI for its built-in catalog via `codex debug models`
+  if (codexBin) {
+    try {
+      const spec = resolveSpawnCommand(codexBin, ['debug', 'models'], process.env);
+      const out = execFileSync(spec.cmd, spec.args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        shell: spec.shell,
+        env: spec.env,
+        windowsHide: true,
+        timeout: 3000,
+      });
+      const parsed = JSON.parse(out);
+      const mapped = parseCodexModelsCatalog(parsed);
+      if (mapped.length > 0) {
+        return [{ id: '', label: autoLabel }, ...mapped];
+      }
+    } catch {
+      // older Codex builds may not support `codex debug models`
+    }
+  }
+
+  // 3. Fallback to up-to-date GPT-6.x Codex defaults
+  return [{ id: '', label: autoLabel }, ...DEFAULT_MODELS.codex.slice(1)];
 }
 
 function getDshHome(customHome) {
@@ -448,8 +594,12 @@ function parseProviderJsonLine(provider, line) {
     if (obj.delta && typeof obj.delta === 'string') {
       return { text: obj.delta };
     }
-    if (obj.type === 'error' && (obj.message || obj.error)) {
-      return { error: obj.message || obj.error };
+    if (obj.type === 'turn.failed' || obj.type === 'error') {
+      const errMsg =
+        typeof obj.error === 'string'
+          ? obj.error
+          : obj.error?.message || obj.message || 'Codex turn failed';
+      return { error: errMsg };
     }
     return {};
   }
@@ -524,15 +674,24 @@ function parseProviderJsonLine(provider, line) {
 
   // Antigravity (agy --output-format stream-json)
   const ev = obj.event || obj.type || '';
+  const stepType = obj.step_type || '';
   const sessionId = obj.session_id || obj.conversation_id || obj.conversationId || obj.thread_id || null;
 
-  if (ev === 'text_delta' || ev === 'content_block_delta') {
-    const delta = obj.delta?.text ?? obj.text ?? obj.content ?? '';
-    return { text: String(delta), threadId: sessionId };
-  }
-  if (ev === 'tool_use' || ev === 'tool_call' || ev === 'tool_start') {
-    const tName = obj.name || obj.tool || obj.tool_name || 'tool';
+  if (stepType === 'tool' || ev === 'tool_use' || ev === 'tool_call' || ev === 'tool_start') {
+    const tName = obj.tool_name || obj.name || obj.tool || 'tool';
     return { toolEvent: `tool: ${tName}`, threadId: sessionId };
+  }
+  if (stepType === 'agent_response') {
+    if (typeof obj.text_delta === 'string' && obj.text_delta) {
+      return { text: obj.text_delta, threadId: sessionId };
+    }
+    if (obj.state === 'DONE' && typeof obj.text === 'string' && obj.text) {
+      return { finalText: obj.text, threadId: sessionId };
+    }
+  }
+  if (ev === 'text_delta' || ev === 'content_block_delta') {
+    const delta = obj.delta?.text ?? obj.text_delta ?? obj.text ?? obj.content ?? '';
+    return { text: String(delta), threadId: sessionId };
   }
   if (ev === 'result' || ev === 'turn_complete' || ev === 'completed') {
     const resp = obj.response || obj.result?.text || obj.message?.content || '';
@@ -595,6 +754,8 @@ class ChatManager {
     const wslDistros = detectWslDistros();
 
     const agyModels = probeModelsForAgy(agyBin);
+    const codexModels = probeModelsForCodex(codexBin);
+    const codexModelIds = new Set(codexModels.map((m) => m.id).filter(Boolean));
     const providers = {
       agy: {
         id: 'agy',
@@ -602,14 +763,14 @@ class ChatManager {
         available: Boolean(agyBin),
         binary: agyBin,
         models: agyModels,
-        authHint: 'Uses your local Antigravity account login (run `agy` once to sign in).',
+        authHint: 'Install via `irm https://antigravity.google/cli/install.ps1 | iex` (Windows) or `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), then run `agy` once to sign in.',
       },
       codex: {
         id: 'codex',
         name: 'Codex CLI (codex)',
         available: Boolean(codexBin),
         binary: codexBin,
-        models: DEFAULT_MODELS.codex,
+        models: codexModels,
         authHint: 'Uses your local ChatGPT/Codex account login (run `codex login` once).',
       },
       dsh: {
@@ -633,6 +794,23 @@ class ChatManager {
     }
 
     this.providers = providers;
+
+    // Auto-migrate legacy threads pinned to retired Codex models (e.g. gpt-5.3-codex)
+    // unless that model is explicitly present in the user's probed Codex catalog.
+    let migrated = false;
+    for (const t of this.state.threads) {
+      if (
+        t.provider === 'codex' &&
+        t.model &&
+        RETIRED_CODEX_MODELS.has(t.model) &&
+        !codexModelIds.has(t.model)
+      ) {
+        t.model = '';
+        t.externalThreadId = null;
+        migrated = true;
+      }
+    }
+    if (migrated) this._save();
 
     // Ensure at least one default chat thread exists on first open
     if (this.state.threads.length === 0) {
@@ -835,12 +1013,16 @@ class ChatManager {
     if (!useWsl && (!provInfo || !provInfo.available)) {
       const cliName = thread.provider === 'codex' ? 'codex' : thread.provider === 'dsh' ? 'dsh' : 'agy';
       assistantMsg.status = 'error';
+      const agyInstallCmd =
+        process.platform === 'win32'
+          ? 'PowerShell: `irm https://antigravity.google/cli/install.ps1 | iex` (installs to `%LOCALAPPDATA%\\agy\\bin\\agy.exe`)'
+          : 'Terminal: `curl -fsSL https://antigravity.google/cli/install.sh | bash` (installs to `~/.local/bin/agy`)';
       const installHint =
         thread.provider === 'codex'
           ? 'Install Codex CLI (`npm i -g @openai/codex`) and sign in with `codex login`, or switch the provider dropdown / enable WSL mode.'
           : thread.provider === 'dsh'
             ? 'Install DeepSeek Harness (`npm i -g @deepseek-ai/dsh`) and configure your model key via `dsh web` (or `~/.dsh/.credentials.yaml`), or switch the provider dropdown / enable WSL mode.'
-            : 'Install Antigravity CLI (`agy`) and sign in once with `agy`, or switch the provider dropdown / enable WSL mode.';
+            : `Antigravity CLI (\`agy\`) is separate from Antigravity IDE/App.\nInstall via ${agyInstallCmd}, run \`agy\` once to sign in, then click ↻ to re-detect (or switch to Codex / DeepSeek Harness / WSL mode).`;
       assistantMsg.text = `Local CLI \`${cliName}\` was not found on this machine.\n\n${installHint}`;
       this._save();
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
@@ -849,17 +1031,14 @@ class ChatManager {
 
     let spawnCmd;
     let spawnArgs;
+    let pipePromptOnStdin = false;
 
     if (thread.provider === 'codex') {
-      const cliArgs = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write'];
-      if (thread.model) {
-        cliArgs.push('-m', thread.model);
-      }
-      if (thread.externalThreadId) {
-        cliArgs.push('resume', thread.externalThreadId, fullPrompt);
-      } else {
-        cliArgs.push(fullPrompt);
-      }
+      const cliArgs = buildCodexExecArgs({
+        model: thread.model,
+        externalThreadId: thread.externalThreadId,
+      });
+      pipePromptOnStdin = true;
 
       if (useWsl) {
         spawnCmd = 'wsl.exe';
@@ -925,8 +1104,12 @@ class ChatManager {
         env: launchSpec.env,
         shell: launchSpec.shell,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [pipePromptOnStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
+      if (pipePromptOnStdin && proc.stdin) {
+        proc.stdin.on('error', () => {});
+        proc.stdin.end(fullPrompt, 'utf8');
+      }
     } catch (err) {
       assistantMsg.status = 'error';
       assistantMsg.text = `Failed to launch ${launchSpec.cmd}: ${err.message}`;
@@ -1004,6 +1187,13 @@ class ChatManager {
       } else {
         assistantMsg.status = 'error';
         const errTail = stderrAcc.trim().slice(-800);
+        // Reset externalThreadId if the session itself failed to start/resume or hit an unsupported model
+        if (
+          !assistantMsg.text.trim() ||
+          /model is not supported|thread\/resume failed|not resumable/i.test(stderrAcc)
+        ) {
+          thread.externalThreadId = null;
+        }
         assistantMsg.text += (assistantMsg.text ? '\n\n' : '') + `[CLI exited with code ${code}]${errTail ? `\n${errTail}` : ''}`;
       }
       thread.updatedAt = Date.now();
@@ -1022,12 +1212,48 @@ class ChatManager {
   }
 }
 
+function buildCodexExecArgs({ model = '', externalThreadId = null } = {}) {
+  const cleanModel = String(model || '').trim();
+  if (externalThreadId) {
+    const args = [
+      'exec',
+      '--sandbox',
+      'workspace-write',
+      'resume',
+      '--json',
+      '--skip-git-repo-check',
+      '-c',
+      'approval_policy="never"',
+    ];
+    if (cleanModel) args.push('-m', cleanModel);
+    args.push(String(externalThreadId), '-');
+    return args;
+  }
+
+  const args = [
+    'exec',
+    '--json',
+    '--skip-git-repo-check',
+    '--sandbox',
+    'workspace-write',
+    '-c',
+    'approval_policy="never"',
+  ];
+  if (cleanModel) args.push('-m', cleanModel);
+  args.push('-');
+  return args;
+}
+
 module.exports = {
   ChatManager,
   DEFAULT_MODELS,
+  RETIRED_CODEX_MODELS,
   pickBestBinaryCandidate,
+  getExtraBinaryPaths,
   parseNpmCmdShim,
   resolveSpawnCommand,
+  probeModelsForCodex,
+  buildCodexExecArgs,
   upsertDshCordisPatch,
   linkDeepSeekHarness,
   parseProviderJsonLine,
