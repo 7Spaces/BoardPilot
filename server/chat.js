@@ -34,8 +34,10 @@ const DEFAULT_MODELS = {
   ],
   dsh: [
     { id: '', label: 'Auto (DSH default)' },
-    { id: 'deepseek-chat', label: 'DeepSeek Chat' },
+    { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+    { id: 'deepseek-v4', label: 'DeepSeek V4' },
     { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner' },
+    { id: 'deepseek-chat', label: 'DeepSeek Chat' },
   ],
 };
 
@@ -102,6 +104,13 @@ function getExtraBinaryPaths(name, platform = process.platform, homeDir = os.hom
         path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
         path.join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
         path.join(localAppData, 'Antigravity', 'bin', 'agy.exe')
+      );
+    }
+    if (name === 'dsh') {
+      paths.push(
+        path.join(localAppData, 'Programs', 'DeepSeek Harness', 'resources', 'bin', 'dsh.exe'),
+        path.join(localAppData, 'Programs', 'DeepSeek Harness', 'resources', 'bin', 'dsh.cmd'),
+        path.join(localAppData, 'Programs', 'deepseek-harness', 'resources', 'bin', 'dsh.exe')
       );
     }
     return paths;
@@ -446,7 +455,7 @@ function linkDeepSeekHarness({
   serverUrl = 'http://127.0.0.1:3456',
   transport = 'stdio',
   dshHome,
-  profiles = ['web', 'headless'],
+  profiles = ['web', 'headless', 'desktop'],
   overwrite = true,
   nodeBin = process.execPath,
 } = {}) {
@@ -552,7 +561,7 @@ function autoLinkMcpConfigs(serverUrl, providers) {
         serverUrl,
         transport: 'stdio',
         dshHome,
-        profiles: ['web', 'headless'],
+        profiles: ['web', 'headless', 'desktop'],
         overwrite: false,
         nodeBin: process.execPath,
       });
@@ -1052,7 +1061,7 @@ class ChatManager {
       }
     } else if (thread.provider === 'dsh') {
       // DeepSeek Harness (dsh) headless NDJSON mode
-      const cliArgs = ['--profile', 'headless', '--json'];
+      const cliArgs = ['--profile', 'headless', '--json', '--approval-policy', 'never'];
       if (thread.externalThreadId) {
         cliArgs.push('--session-id', thread.externalThreadId);
       }

@@ -109,7 +109,7 @@ function setupDeepSeekHarness() {
   const result = linkDeepSeekHarness({
     serverUrl: boardpilotUrl,
     transport,
-    profiles: ['web', 'headless'],
+    profiles: ['web', 'headless', 'desktop'],
     overwrite: true,
     nodeBin: process.execPath,
   });
