@@ -1650,6 +1650,127 @@ process.stdin.on('end', () => {
       console.log('[PASS] Custom API relay provider (URL helpers, redaction, /models, OpenAI & Anthropic SSE + MCP tool loop) OK');
     }
 
+    // 39. Collapsible tool-call formatter & upgraded AI Chat Markdown renderer
+    {
+      const vm = require('vm');
+      const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+      const stylesCssSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+
+      for (const token of ['.chat-tools-collapse', '.chat-table', '.chat-code-header', '.chat-ol-item']) {
+        assert.ok(stylesCssSrc.includes(token), `Missing ${token} in public/styles.css`);
+      }
+      assert.ok(appJsSrc.includes('expandedTools'), 'Missing expandedTools state in public/app.js');
+
+      const extractFn = (src, name) => {
+        const marker = `function ${name}(`;
+        const start = src.indexOf(marker);
+        assert.ok(start >= 0, `Could not find ${marker} in public/app.js`);
+        const openBrace = src.indexOf('{', src.indexOf(')', start));
+        assert.ok(openBrace >= 0, `Could not find opening brace for ${name}`);
+        let depth = 0;
+        let lastNonWs = '{';
+        for (let i = openBrace; i < src.length; i++) {
+          const ch = src[i];
+          if (ch === "'" || ch === '"' || ch === '`') {
+            const q = ch;
+            i++;
+            while (i < src.length) {
+              if (src[i] === '\\') { i += 2; continue; }
+              if (src[i] === q) break;
+              i++;
+            }
+            lastNonWs = q;
+            continue;
+          }
+          if (ch === '/' && src[i + 1] === '/') {
+            while (i < src.length && src[i] !== '\n') i++;
+            lastNonWs = '\n';
+            continue;
+          }
+          if (ch === '/' && src[i + 1] === '*') {
+            i += 2;
+            while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
+            i++;
+            continue;
+          }
+          if (ch === '/' && /[(,=:[!&|?{};\n]/.test(lastNonWs)) {
+            let inClass = false;
+            i++;
+            while (i < src.length) {
+              if (src[i] === '\\') { i += 2; continue; }
+              if (src[i] === '[') { inClass = true; i++; continue; }
+              if (src[i] === ']') { inClass = false; i++; continue; }
+              if (src[i] === '/' && !inClass) break;
+              i++;
+            }
+            lastNonWs = '/';
+            continue;
+          }
+          if (ch === '{') {
+            depth++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) return src.slice(start, i + 1);
+          }
+          if (!/\s/.test(ch)) lastNonWs = ch;
+        }
+        throw new Error(`Unbalanced braces while extracting ${name}`);
+      };
+
+      const snippet = [
+        extractFn(appJsSrc, 'escapeHtml'),
+        extractFn(appJsSrc, 'formatToolCallEntry'),
+        extractFn(appJsSrc, 'renderChatMarkdown'),
+        'module.exports = { formatToolCallEntry, renderChatMarkdown };',
+      ].join('\n');
+      const sandbox = { module: { exports: {} } };
+      vm.runInNewContext(snippet, sandbox);
+      const { formatToolCallEntry, renderChatMarkdown } = sandbox.module.exports;
+
+      // PowerShell wrapper stripping + MCP formatting
+      const rawPs = 'cmd: "C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command \'Get-ChildItem -Name\'';
+      const cmdEntry = formatToolCallEntry(rawPs);
+      assert.strictEqual(cmdEntry.kind, 'cmd');
+      assert.strictEqual(cmdEntry.badge, 'CMD');
+      assert.strictEqual(cmdEntry.display, 'Get-ChildItem -Name');
+      assert.ok(cmdEntry.full.includes('powershell.exe'), 'Expected full original command preserved for tooltip');
+
+      const mcpEntry = formatToolCallEntry('mcp: boardpilot_read');
+      assert.strictEqual(mcpEntry.kind, 'mcp');
+      assert.strictEqual(mcpEntry.badge, 'MCP');
+      assert.strictEqual(mcpEntry.display, 'boardpilot_read');
+
+      // GFM pipe table
+      const tableHtml = renderChatMarkdown('| 参数 | 数值 |\n|---|---|\n| 传感器地址 | 0x76 |');
+      assert.ok(tableHtml.includes('<table class="chat-table">'), `Expected chat-table in ${tableHtml}`);
+      assert.ok(tableHtml.includes('<thead>') && tableHtml.includes('<tbody>'), `Expected thead/tbody in ${tableHtml}`);
+      assert.ok(tableHtml.includes('<td>0x76</td>'), `Expected 0x76 cell in ${tableHtml}`);
+      assert.ok(!tableHtml.includes('|---|'), `Expected table separator consumed in ${tableHtml}`);
+
+      // Heading + ordered list + fenced code block (no stray <br> after block elements)
+      const docHtml = renderChatMarkdown('### 解决方法\n\n1. 修改 `src/config.h`\n2. 重新编译烧录\n\n```c\n#define I2C_CLOCK_HZ 400000\n```\n\n完成。');
+      assert.ok(docHtml.includes('chat-heading h3'), `Expected h3 heading in ${docHtml}`);
+      assert.ok(docHtml.includes('chat-ol-item'), `Expected ordered list item in ${docHtml}`);
+      assert.ok(docHtml.includes('chat-code-wrap') && docHtml.includes('chat-code-copy'), `Expected code block with copy button in ${docHtml}`);
+      assert.ok(!docHtml.includes('</div><br>') && !docHtml.includes('</table><br>'), `Unexpected block <br> artifacts in ${docHtml}`);
+
+      // Inline code protects ** from becoming <strong>
+      const inlineHtml = renderChatMarkdown('指针 `int **p` 声明');
+      assert.ok(inlineHtml.includes('<code class="chat-inline-code">int **p</code>'), `Expected protected inline code in ${inlineHtml}`);
+      assert.ok(!inlineHtml.includes('<strong>'), `Inline code must not be bolded in ${inlineHtml}`);
+
+      // Unclosed streaming code fence renders inside .chat-code-wrap
+      const streamHtml = renderChatMarkdown('输出中：\n```c\nint x = 1;');
+      assert.ok(streamHtml.includes('chat-code-wrap') && streamHtml.includes('int x = 1;'), `Expected streaming code block in ${streamHtml}`);
+
+      // XSS escaping & unsafe link rejection
+      const xssHtml = renderChatMarkdown('<script>alert(1)</script> [bad](javascript:alert(1))');
+      assert.ok(!xssHtml.includes('<script>') && xssHtml.includes('&lt;script&gt;'), `Expected escaped script tag in ${xssHtml}`);
+      assert.ok(!/<a\b[^>]*href\s*=\s*["']?javascript:/i.test(xssHtml), `Unsafe javascript: link must be rejected in ${xssHtml}`);
+
+      console.log('[PASS] Collapsible tool-call formatter & AI Chat Markdown renderer (tables, blocks, streaming fences, XSS) OK');
+    }
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

@@ -46,6 +46,7 @@
       activeThreadId: null,
       threads: [],
       pendingQuotes: [],
+      expandedTools: new Set(),
     },
     lastDiag: null,
     lastSym: null,
@@ -2597,50 +2598,254 @@
     el.style.overflowY = el.scrollHeight > 136 ? 'auto' : 'hidden';
   }
 
+  function formatToolCallEntry(rawTool) {
+    const str = String(rawTool || '').trim();
+    const prefixMatch = str.match(/^(cmd|mcp|edit|tool)\s*:\s*([\s\S]*)$/i);
+    const kind = prefixMatch ? prefixMatch[1].toLowerCase() : 'tool';
+    const badge = kind.toUpperCase();
+    const rawDetail = prefixMatch ? prefixMatch[2].trim() : str;
+    let display = rawDetail;
+
+    if (kind === 'cmd' && rawDetail) {
+      const psMatch = rawDetail.match(
+        /^(?:"[^"]*powershell(?:\.exe)?"|'[^']*powershell(?:\.exe)?'|[^\s"]*powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-(?:Command|c)\s+([\s\S]+)$/i
+      );
+      const shMatch = !psMatch
+        ? rawDetail.match(/^(?:"?cmd(?:\.exe)?"?\s+\/c|(?:"?\/bin\/(?:ba|z)?sh"?|(?:ba|z)?sh)\s+-l?c)\s+([\s\S]+)$/i)
+        : null;
+      const inner = psMatch ? psMatch[1] : shMatch ? shMatch[1] : rawDetail;
+      let cleaned = inner.trim();
+      if (
+        (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2) ||
+        (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2)
+      ) {
+        cleaned = cleaned.slice(1, -1).trim();
+      }
+      display = cleaned.replace(/\s+/g, ' ').trim();
+    }
+
+    return {
+      kind,
+      badge,
+      display: display || rawDetail,
+      full: rawDetail || str,
+    };
+  }
+
+  function renderToolCallsHtml(msg) {
+    if (!msg?.tools || msg.tools.length === 0) return '';
+    const entries = msg.tools.map(formatToolCallEntry);
+    const counts = { cmd: 0, mcp: 0, edit: 0, tool: 0 };
+    for (const e of entries) {
+      counts[e.kind] = (counts[e.kind] || 0) + 1;
+    }
+    const breakdown = ['cmd', 'mcp', 'edit', 'tool']
+      .filter((k) => counts[k] > 0)
+      .map((k) => `${counts[k]} ${k}`)
+      .join(' · ');
+    const isStreaming = msg.status === 'streaming';
+    const isOpen = state.chat.expandedTools.has(msg.id);
+    const label = isStreaming
+      ? `Running tools (${entries.length})`
+      : `${entries.length} tool call${entries.length === 1 ? '' : 's'}`;
+    const latestPreview = isStreaming ? entries[entries.length - 1]?.display || '' : '';
+    const previewHtml = latestPreview
+      ? `<span class="chat-tools-preview" title="${escapeHtml(entries[entries.length - 1].full)}">${escapeHtml(latestPreview)}</span>`
+      : '';
+    const rowsHtml = entries
+      .map(
+        (e) =>
+          `<div class="chat-tool-row" title="${escapeHtml(e.full)}"><span class="chat-tool-badge ${e.kind}">${e.badge}</span><code class="chat-tool-detail">${escapeHtml(e.display)}</code></div>`
+      )
+      .join('');
+    return `<details class="chat-tools-collapse" data-tools-msg="${escapeHtml(msg.id)}"${isOpen ? ' open' : ''}><summary class="chat-tools-summary"><span class="chat-tools-caret" aria-hidden="true">▸</span><span class="chat-tools-label">${escapeHtml(label)}</span>${breakdown ? `<span class="chat-tools-breakdown">${escapeHtml(breakdown)}</span>` : ''}${previewHtml}</summary><div class="chat-tools-list">${rowsHtml}</div></details>`;
+  }
+
   function renderChatMarkdown(raw) {
     const text = String(raw || '');
     if (!text) return '';
-    const parts = [];
-    const fenceRe = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
-    let lastIdx = 0;
-    let m;
+
+    const formatInline = (rawStr) => {
+      const segments = String(rawStr || '').split(/(`[^`]+`)/g);
+      return segments
+        .map((seg) => {
+          if (seg.length >= 2 && seg.startsWith('`') && seg.endsWith('`')) {
+            return `<code class="chat-inline-code">${escapeHtml(seg.slice(1, -1))}</code>`;
+          }
+          let s = escapeHtml(seg);
+          s = s.replace(
+            /\[([^\]]+)\]\((https?:\/\/[^\s<>"')]+)\)/g,
+            '<a class="chat-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+          );
+          s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+          s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+          s = s.replace(/(^|[^*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?!\*)/g, '$1<em>$2</em>');
+          return s;
+        })
+        .join('');
+    };
+
+    const renderCodeBlock = (lang, code) => {
+      const cleanLang = String(lang || '').trim();
+      const cleanCode = String(code || '').replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      return `<div class="chat-code-wrap"><div class="chat-code-header"><span class="chat-code-lang">${escapeHtml(cleanLang || 'text')}</span><button type="button" class="chat-code-copy" data-copy-code="1" title="Copy code">Copy</button></div><pre class="chat-code"><code>${escapeHtml(cleanCode)}</code></pre></div>`;
+    };
+
+    const splitTableCells = (line) => {
+      let s = String(line || '').trim();
+      if (s.startsWith('|')) s = s.slice(1);
+      if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+      const cells = [];
+      let cur = '';
+      for (let idx = 0; idx < s.length; idx++) {
+        if (s[idx] === '\\' && s[idx + 1] === '|') {
+          cur += '|';
+          idx++;
+        } else if (s[idx] === '|') {
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += s[idx];
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
+    const isTableSepLine = (line) => {
+      if (!line || !line.includes('|')) return false;
+      const cells = splitTableCells(line);
+      return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+    };
 
     const renderProse = (chunk) => {
       const lines = chunk.split(/\r?\n/);
-      return lines
-        .map((line) => {
-          const escaped = escapeHtml(line);
-          const formatted = escaped
-            .replace(/`([^`]+)`/g, '<code class="chat-inline-code">$1</code>')
-            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      const blocks = [];
+      let paraLines = [];
 
-          const hMatch = formatted.match(/^(#{1,3})\s+(.+)$/);
-          if (hMatch) {
-            return `<div class="chat-heading h${hMatch[1].length}">${hMatch[2]}</div>`;
+      const flushPara = () => {
+        if (paraLines.length === 0) return;
+        blocks.push(`<p class="chat-p">${paraLines.map(formatInline).join('<br>')}</p>`);
+        paraLines = [];
+      };
+
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        const trimmed = line.trim();
+
+        if (!trimmed) {
+          flushPara();
+          i++;
+          continue;
+        }
+
+        const hMatch = line.match(/^\s*(#{1,4})\s+(.+)$/);
+        if (hMatch) {
+          flushPara();
+          blocks.push(`<div class="chat-heading h${hMatch[1].length}">${formatInline(hMatch[2])}</div>`);
+          i++;
+          continue;
+        }
+
+        if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+          flushPara();
+          blocks.push('<hr class="chat-hr">');
+          i++;
+          continue;
+        }
+
+        if (line.includes('|') && i + 1 < lines.length && isTableSepLine(lines[i + 1])) {
+          flushPara();
+          const headers = splitTableCells(line);
+          const sepCells = splitTableCells(lines[i + 1]);
+          const aligns = sepCells.map((c) =>
+            c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'
+          );
+          const colCount = Math.max(headers.length, aligns.length);
+          const alignAttr = (idx) =>
+            aligns[idx] && aligns[idx] !== 'left' ? ` style="text-align:${aligns[idx]}"` : '';
+          const thead = `<thead><tr>${Array.from({ length: colCount }, (_, idx) => `<th${alignAttr(idx)}>${formatInline(headers[idx] || '')}</th>`).join('')}</tr></thead>`;
+          i += 2;
+          const bodyRows = [];
+          while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+            const cells = splitTableCells(lines[i]);
+            bodyRows.push(
+              `<tr>${Array.from({ length: colCount }, (_, idx) => `<td${alignAttr(idx)}>${formatInline(cells[idx] || '')}</td>`).join('')}</tr>`
+            );
+            i++;
           }
-          const bMatch = formatted.match(/^\s*[-*]\s+(.+)$/);
-          if (bMatch) {
-            return `<div class="chat-bullet"><span class="chat-bullet-dot">•</span><span>${bMatch[1]}</span></div>`;
+          const tbody = bodyRows.length ? `<tbody>${bodyRows.join('')}</tbody>` : '';
+          blocks.push(`<div class="chat-table-wrap"><table class="chat-table">${thead}${tbody}</table></div>`);
+          continue;
+        }
+
+        if (/^\s*>\s?/.test(line)) {
+          flushPara();
+          const qLines = [];
+          while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+            qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+            i++;
           }
-          return formatted;
-        })
-        .join('<br>');
+          blocks.push(`<blockquote class="chat-quote">${qLines.map(formatInline).join('<br>')}</blockquote>`);
+          continue;
+        }
+
+        const ulMatch = line.match(/^(\s*)[-*•]\s+(.+)$/);
+        if (ulMatch) {
+          flushPara();
+          const indentPx = Math.min(36, Math.floor((ulMatch[1] || '').length / 2) * 12);
+          const padStyle = indentPx ? ` style="padding-left:${indentPx + 2}px"` : '';
+          blocks.push(
+            `<div class="chat-bullet"${padStyle}><span class="chat-bullet-dot">•</span><span>${formatInline(ulMatch[2])}</span></div>`
+          );
+          i++;
+          continue;
+        }
+
+        const olMatch = line.match(/^(\s*)(\d+)\.\s+(.+)$/);
+        if (olMatch) {
+          flushPara();
+          const indentPx = Math.min(36, Math.floor((olMatch[1] || '').length / 2) * 12);
+          const padStyle = indentPx ? ` style="padding-left:${indentPx + 2}px"` : '';
+          blocks.push(
+            `<div class="chat-ol-item"${padStyle}><span class="chat-ol-num">${escapeHtml(olMatch[2])}.</span><span>${formatInline(olMatch[3])}</span></div>`
+          );
+          i++;
+          continue;
+        }
+
+        paraLines.push(line);
+        i++;
+      }
+
+      flushPara();
+      return blocks.join('');
     };
+
+    const parts = [];
+    const fenceRe = /```([a-zA-Z0-9_+#.-]*)[ \t]*(?:\r?\n)?([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let m;
 
     while ((m = fenceRe.exec(text)) !== null) {
       if (m.index > lastIdx) {
         parts.push(renderProse(text.slice(lastIdx, m.index)));
       }
-      const lang = (m[1] || '').trim();
-      const code = m[2].replace(/\n$/, '');
-      parts.push(
-        `<div class="chat-code-wrap">${lang ? `<div class="chat-code-lang">${escapeHtml(lang)}</div>` : ''}<pre class="chat-code"><code>${escapeHtml(code)}</code></pre></div>`
-      );
+      parts.push(renderCodeBlock(m[1], m[2]));
       lastIdx = fenceRe.lastIndex;
     }
 
     if (lastIdx < text.length) {
-      parts.push(renderProse(text.slice(lastIdx)));
+      const tail = text.slice(lastIdx);
+      const openFence = tail.match(/```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*)$/);
+      if (openFence) {
+        const beforeOpen = tail.slice(0, openFence.index);
+        if (beforeOpen) parts.push(renderProse(beforeOpen));
+        parts.push(renderCodeBlock(openFence[1], openFence[2]));
+      } else {
+        parts.push(renderProse(tail));
+      }
     }
     return parts.join('');
   }
@@ -3130,12 +3335,7 @@
           return `<div class="chat-msg user"><div class="chat-msg-meta chat-user-meta"><span class="chat-msg-author">You</span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy message">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(shortTime(m.ts))}</span></span></div>${quotesHtml}<div class="chat-user-text" data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div></div>`;
         }
 
-        const toolsHtml =
-          m.tools && m.tools.length > 0
-            ? `<div class="chat-msg-tools">${m.tools
-                .map((tool) => `<span class="tool-chip">${escapeHtml(tool)}</span>`)
-                .join('')}</div>`
-            : '';
+        const toolsHtml = renderToolCallsHtml(m);
         const author = `${providerLabel(m.provider)}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
         const statusStr =
           m.status === 'streaming'
@@ -3159,6 +3359,15 @@
         return `<div class="chat-msg assistant ${stateCls}"><div class="chat-msg-meta"><span class="chat-msg-author"><span class="chat-status-dot ${dotCls}"></span><span>${escapeHtml(author)}</span></span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span></span></div>${toolsHtml}<div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div></div>`;
       })
       .join('');
+
+    box.querySelectorAll('details[data-tools-msg]').forEach((el) => {
+      el.addEventListener('toggle', () => {
+        const msgId = el.dataset.toolsMsg;
+        if (!msgId) return;
+        if (el.open) state.chat.expandedTools.add(msgId);
+        else state.chat.expandedTools.delete(msgId);
+      });
+    });
 
     box.querySelectorAll('[data-copy-msg]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -3661,6 +3870,26 @@
         return;
       }
       closeChatPickers();
+    });
+
+    $('#chat-messages')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest?.('[data-copy-code]');
+      if (!btn) return;
+      const codeEl = btn.closest('.chat-code-wrap')?.querySelector('pre.chat-code code');
+      const code = codeEl?.textContent ?? '';
+      const ok = await copyToClipboard(code);
+      if (ok) {
+        btn.textContent = 'Copied';
+        btn.classList.add('copied');
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = setTimeout(() => {
+          btn.textContent = 'Copy';
+          btn.classList.remove('copied');
+        }, 1200);
+        toast('Copied code');
+      } else {
+        toast('Copy failed', true);
+      }
     });
 
     document.addEventListener('keydown', (e) => {
