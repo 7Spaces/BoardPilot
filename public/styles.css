@@ -1496,6 +1496,104 @@ body.mode-plugin .itab[data-tab="mcp"] {
   background: rgba(245, 185, 66, 0.14);
 }
 
+.chat-env-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.chat-agy-auth-card {
+  flex-shrink: 0;
+  margin: 6px 8px 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(74, 163, 240, 0.32);
+  background: rgba(74, 163, 240, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-agy-auth-card.ok {
+  border-color: rgba(46, 168, 160, 0.42);
+  background: rgba(46, 168, 160, 0.1);
+}
+
+.chat-agy-auth-card.error {
+  border-color: rgba(242, 109, 109, 0.38);
+  background: rgba(242, 109, 109, 0.08);
+}
+
+.chat-agy-auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.chat-agy-auth-msg {
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.chat-agy-auth-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-agy-auth-links a.btn {
+  text-decoration: none;
+}
+
+.chat-agy-auth-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-agy-auth-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(8, 11, 16, 0.85);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.chat-agy-auth-form input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.chat-agy-auth-cmd {
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(8, 11, 16, 0.72);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #cbd5e1;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.chat-auth-action {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Message Canvas */
 .chat-messages {
   flex: 1;

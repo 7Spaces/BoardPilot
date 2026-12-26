@@ -1771,6 +1771,151 @@ process.stdin.on('end', () => {
       console.log('[PASS] Collapsible tool-call formatter & AI Chat Markdown renderer (tables, blocks, streaming fences, XSS) OK');
     }
 
+    // 40. WSL UNC parsing, instant agy OAuth prompt interception & interactive login --no-browser flow
+    {
+      const { EventEmitter } = require('events');
+      const {
+        ChatManager,
+        DEFAULT_MODELS: DM40,
+        parseWslUncPath,
+        isAgyAuthPromptText,
+        extractAuthUrl,
+      } = require('../server/chat');
+
+      // Pure helper checks
+      assert.deepStrictEqual(
+        parseWslUncPath('\\\\wsl.localhost\\Ubuntu-22.04\\home\\dev\\firmware'),
+        { distro: 'Ubuntu-22.04', linuxPath: '/home/dev/firmware' }
+      );
+      assert.deepStrictEqual(
+        parseWslUncPath('\\\\wsl$\\Debian\\root\\proj'),
+        { distro: 'Debian', linuxPath: '/root/proj' }
+      );
+      assert.strictEqual(parseWslUncPath('C:\\Users\\dev\\proj'), null);
+
+      const sampleOauthOut =
+        'https://accounts.google.com/o/oauth2/v2/auth?client_id=123&code_challenge=abc&state=t0HW\n\n' +
+        'Waiting for authentication (timeout 60s)...\n' +
+        'Or, paste the authorization code here and press Enter:';
+      assert.strictEqual(isAgyAuthPromptText(sampleOauthOut), true);
+      assert.strictEqual(isAgyAuthPromptText('{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'), false);
+      assert.strictEqual(
+        extractAuthUrl(sampleOauthOut),
+        'https://accounts.google.com/o/oauth2/v2/auth?client_id=123&code_challenge=abc&state=t0HW'
+      );
+
+      // REST endpoint idle check
+      const authStatusResp = await req('/api/chat/agy-auth');
+      assert.strictEqual(authStatusResp.active, false);
+      assert.strictEqual(authStatusResp.status, 'idle');
+
+      // Live ChatManager checks: instant OAuth interception + interactive login --no-browser code submission
+      const chatsFilePath = path.join(__dirname, '..', 'data', 'chats.json');
+      const hadChatsFile = fs.existsSync(chatsFilePath);
+      const origChatsContent = hadChatsFile ? fs.readFileSync(chatsFilePath, 'utf8') : null;
+      const fakeDir40 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-agy-auth40-'));
+      const fakeUnauthed = path.join(fakeDir40, 'fake-agy-unauthed');
+      const fakeLogin = path.join(fakeDir40, 'fake-agy-login');
+
+      fs.writeFileSync(
+        fakeUnauthed,
+        `#!/usr/bin/env node
+process.stdin.resume();
+console.log('https://accounts.google.com/o/oauth2/v2/auth?client_id=999&code_challenge=xyz&state=s1');
+console.log('Waiting for authentication (timeout 60s)...');
+console.log('Or, paste the authorization code here and press Enter:');
+const t = setTimeout(() => process.exit(1), 30000);
+process.on('SIGTERM', () => { clearTimeout(t); process.exit(143); });
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        fakeLogin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] !== 'login' || args[1] !== '--no-browser') {
+  console.error('Unexpected args: ' + JSON.stringify(args));
+  process.exit(2);
+}
+process.stdout.write('https://accounts.google.com/o/oauth2/v2/auth?state=test123\\nOr, paste the authorization code here and press Enter: ');
+let buf = '';
+process.stdin.on('data', (c) => {
+  buf += c.toString('utf8');
+  if (buf.includes('\\n')) {
+    const code = buf.trim();
+    if (code === '4/0Abco6TESTCODE') {
+      console.log('Signed in!');
+      process.exit(0);
+    }
+    console.error('Bad code: ' + code);
+    process.exit(3);
+  }
+});
+`,
+        { mode: 0o755 }
+      );
+
+      let cm40 = null;
+      try {
+        const eb = new EventEmitter();
+        const doneMsgs = [];
+        eb.on('chat_done', ({ assistantMsg }) => doneMsgs.push(assistantMsg));
+        cm40 = new ChatManager({
+          eventBus: eb,
+          projectManager: { getActive: () => null },
+          sessionManager: { list: () => [] },
+          serverUrl: BASE_URL,
+        });
+        const waitUntil = async (fn, ms = 4000) => {
+          const end = Date.now() + ms;
+          while (Date.now() < end) {
+            if (fn()) return true;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return false;
+        };
+
+        // 1. Instant OAuth prompt interception
+        cm40.providers.agy = { id: 'agy', name: 'Fake AGY Unauthed', available: true, binary: fakeUnauthed, models: DM40.agy };
+        const thr = cm40.createThread({ title: 'AGY Auth Intercept', provider: 'agy' });
+        const t0 = Date.now();
+        await cm40.sendMessage(thr.id, { text: 'hello' });
+        assert.ok(await waitUntil(() => doneMsgs.length === 1, 4000), 'Expected OAuth prompt turn to fail fast');
+        const elapsed = Date.now() - t0;
+        assert.ok(elapsed < 4000, `Expected fast interception (<4s), took ${elapsed}ms`);
+        assert.strictEqual(doneMsgs[0].status, 'error');
+        assert.strictEqual(doneMsgs[0].authRequired?.provider, 'agy');
+        assert.strictEqual(thr.externalThreadId, null);
+        assert.ok(!doneMsgs[0].text.includes('code_challenge='), `Raw OAuth URL should not be dumped into reply: ${doneMsgs[0].text}`);
+
+        // 2. Interactive login --no-browser + code submission
+        cm40.startAgyAuth({ binaryOverride: fakeLogin });
+        assert.ok(
+          await waitUntil(() => cm40.getAgyAuthStatus().status === 'awaiting_code', 3000),
+          `Expected awaiting_code, got ${JSON.stringify(cm40.getAgyAuthStatus())}`
+        );
+        assert.strictEqual(
+          cm40.getAgyAuthStatus().authUrl,
+          'https://accounts.google.com/o/oauth2/v2/auth?state=test123'
+        );
+        cm40.submitAgyAuthCode('4/0Abco6TESTCODE');
+        assert.ok(
+          await waitUntil(() => cm40.getAgyAuthStatus().status === 'success', 3000),
+          `Expected success after submitting code, got ${JSON.stringify(cm40.getAgyAuthStatus())}`
+        );
+      } finally {
+        cm40?.cancelAgyAuth();
+        fs.rmSync(fakeDir40, { recursive: true, force: true });
+        if (hadChatsFile) {
+          fs.writeFileSync(chatsFilePath, origChatsContent, 'utf8');
+        } else if (fs.existsSync(chatsFilePath)) {
+          fs.unlinkSync(chatsFilePath);
+        }
+      }
+
+      console.log('[PASS] WSL UNC parsing, instant agy OAuth interception & interactive login --no-browser flow OK');
+    }
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

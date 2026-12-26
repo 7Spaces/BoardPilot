@@ -507,6 +507,33 @@ function stripAnsiSimple(str) {
   return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
 
+function parseWslUncPath(winPath) {
+  const m = String(winPath || '').trim().match(/^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(?:\\(.*))?$/i);
+  if (!m) return null;
+  const rel = (m[2] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  return {
+    distro: m[1],
+    linuxPath: '/' + rel,
+  };
+}
+
+function isAgyAuthPromptText(str) {
+  const clean = stripAnsiSimple(str);
+  return /waiting for authentication|paste the authorization code|accounts\.google\.com\/o\/oauth2|antigravity\.google\/oauth-callback|you are not logged into antigravity/i.test(
+    clean
+  );
+}
+
+function extractAuthUrl(str) {
+  const clean = stripAnsiSimple(str);
+  const m =
+    clean.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+/i) ||
+    clean.match(/https:\/\/[^\s"'<>]*oauth[^\s"'<>]*/i) ||
+    clean.match(/https:\/\/antigravity\.google\/[^\s"'<>]+/i);
+  if (!m) return '';
+  return m[0].replace(/[.,;)\]]+$/, '');
+}
+
 function parseAgyModelsOutput(raw) {
   const cleaned = stripAnsiSimple(raw).trim();
   if (!cleaned) return [];
@@ -1281,9 +1308,228 @@ class ChatManager {
 
     this.runningProcs = new Map(); // chatId -> { proc, assistantMsg, interrupted, pauseQueue, closed, killTimer, cleanup }
     this.queues = new Map(); // chatId -> Array<{ id, text, quotes, activeSessionId, provider, model, ts }>
+    this.agyAuth = null;
     this.state = this._load();
     this.providers = null;
     this.detectProviders({ autoLink: true });
+  }
+
+  getAgyAuthStatus() {
+    const s = this.agyAuth;
+    if (!s) {
+      return {
+        active: false,
+        status: 'idle',
+        authUrl: '',
+        useWsl: false,
+        wslDistro: '',
+        message: '',
+        outputTail: '',
+        cliCmd: '',
+      };
+    }
+    return {
+      active: Boolean(s.proc),
+      status: s.status,
+      authUrl: s.authUrl,
+      useWsl: s.useWsl,
+      wslDistro: s.wslDistro,
+      message: s.message,
+      outputTail: stripAnsiSimple(s.rawOutput).trim().slice(-600),
+      cliCmd: s.cliCmd,
+    };
+  }
+
+  startAgyAuth({ useWsl = false, wslDistro = '', binaryOverride = null } = {}) {
+    if (this.agyAuth) {
+      if (this.agyAuth.timer) {
+        clearTimeout(this.agyAuth.timer);
+        this.agyAuth.timer = null;
+      }
+      if (this.agyAuth.proc) {
+        try {
+          this.agyAuth.proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        this.agyAuth.proc = null;
+      }
+    }
+
+    const effectiveUseWsl = Boolean(useWsl && process.platform === 'win32');
+    const cleanDistro = String(wslDistro || '').trim();
+    let spawnCmd;
+    let spawnArgs;
+    let cliCmd;
+
+    if (effectiveUseWsl) {
+      spawnCmd = 'wsl.exe';
+      spawnArgs = [];
+      if (cleanDistro) spawnArgs.push('-d', cleanDistro);
+      spawnArgs.push('--', 'agy', 'login', '--no-browser');
+      cliCmd = `wsl${cleanDistro ? ` -d ${cleanDistro}` : ''} -- agy login --no-browser`;
+    } else {
+      const bin = binaryOverride || this.providers?.agy?.binary;
+      if (!bin) {
+        throw new Error('Standalone Antigravity CLI (agy) was not found. Install agy CLI first, then retry.');
+      }
+      spawnCmd = bin;
+      spawnArgs = ['login', '--no-browser'];
+      cliCmd = 'agy login --no-browser';
+    }
+
+    const childEnv = {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    };
+    const launchSpec = effectiveUseWsl
+      ? { cmd: spawnCmd, args: spawnArgs, shell: false, env: childEnv }
+      : resolveSpawnCommand(spawnCmd, spawnArgs, childEnv);
+
+    const proc = spawn(launchSpec.cmd, launchSpec.args, {
+      env: launchSpec.env,
+      shell: launchSpec.shell,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    if (proc.stdin) {
+      proc.stdin.on('error', () => {});
+    }
+
+    const session = {
+      proc,
+      status: 'starting',
+      authUrl: '',
+      useWsl: effectiveUseWsl,
+      wslDistro: cleanDistro,
+      message: 'Starting Antigravity sign-in…',
+      rawOutput: '',
+      cliCmd,
+      timer: null,
+    };
+    this.agyAuth = session;
+
+    session.timer = setTimeout(() => {
+      if (this.agyAuth !== session || !session.proc) return;
+      try {
+        session.proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      session.proc = null;
+      session.status = 'error';
+      session.message = 'Sign-in timed out after 5 minutes. Click Retry to start a fresh sign-in link.';
+      this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+    }, 5 * 60 * 1000);
+    if (typeof session.timer.unref === 'function') session.timer.unref();
+
+    const handleChunk = (chunk) => {
+      if (this.agyAuth !== session) return;
+      const text = chunk.toString('utf8');
+      session.rawOutput = (session.rawOutput + text).slice(-8000);
+      let changed = false;
+
+      const foundUrl = extractAuthUrl(session.rawOutput);
+      if (foundUrl && foundUrl !== session.authUrl && foundUrl.length >= session.authUrl.length) {
+        session.authUrl = foundUrl;
+        changed = true;
+      }
+      if (
+        session.status === 'starting' &&
+        (session.authUrl || /paste.*authorization code|enter.*code|press enter/i.test(stripAnsiSimple(session.rawOutput)))
+      ) {
+        session.status = 'awaiting_code';
+        session.message = 'Open the Google sign-in link below, then paste the 4/0A... authorization code here.';
+        changed = true;
+      }
+      if (changed) {
+        this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+      }
+    };
+
+    proc.stdout?.on('data', handleChunk);
+    proc.stderr?.on('data', handleChunk);
+
+    proc.on('close', (code) => {
+      if (session.timer) {
+        clearTimeout(session.timer);
+        session.timer = null;
+      }
+      session.proc = null;
+      if (this.agyAuth !== session) return;
+      if (session.status === 'canceled') {
+        this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+        return;
+      }
+      if (code === 0) {
+        session.status = 'success';
+        session.message = 'Antigravity CLI signed in! You can resend your message now.';
+        this.detectProviders({ autoLink: false, useWsl: effectiveUseWsl, wslDistro: cleanDistro });
+        this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+        this.eventBus.emit('chat_threads_updated', this.getOverview());
+      } else {
+        session.status = 'error';
+        const tail = stripAnsiSimple(session.rawOutput).trim().slice(-400);
+        session.message = tail
+          ? `Antigravity sign-in exited with code ${code}: ${tail}`
+          : `Antigravity sign-in exited with code ${code}.`;
+        this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+      }
+    });
+
+    proc.on('error', (err) => {
+      if (session.timer) {
+        clearTimeout(session.timer);
+        session.timer = null;
+      }
+      session.proc = null;
+      if (this.agyAuth !== session) return;
+      session.status = 'error';
+      session.message = `Failed to run ${cliCmd}: ${err.message}`;
+      this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+    });
+
+    this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+    return this.getAgyAuthStatus();
+  }
+
+  submitAgyAuthCode(code) {
+    const cleanCode = String(code || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (!cleanCode) {
+      throw new Error('Please paste the Google authorization code (starts with 4/0A...)');
+    }
+    if (!this.agyAuth || !this.agyAuth.proc || !this.agyAuth.proc.stdin || this.agyAuth.proc.stdin.destroyed) {
+      throw new Error('No active Antigravity sign-in session. Click "Sign in to Antigravity" first.');
+    }
+    this.agyAuth.status = 'submitting';
+    this.agyAuth.message = 'Verifying authorization code with Antigravity CLI…';
+    this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+    this.agyAuth.proc.stdin.write(`${cleanCode}\n`, 'utf8');
+    return this.getAgyAuthStatus();
+  }
+
+  cancelAgyAuth() {
+    if (this.agyAuth) {
+      if (this.agyAuth.timer) {
+        clearTimeout(this.agyAuth.timer);
+        this.agyAuth.timer = null;
+      }
+      this.agyAuth.status = 'canceled';
+      this.agyAuth.message = '';
+      if (this.agyAuth.proc) {
+        try {
+          this.agyAuth.proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        this.agyAuth.proc = null;
+      }
+      this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
+    }
+    return this.getAgyAuthStatus();
   }
 
   getCustomApiConfig() {
@@ -1521,6 +1767,7 @@ class ChatManager {
     return {
       providers: this.providers || this.detectProviders(),
       activeThreadId: this.state.activeThreadId,
+      agyAuth: this.getAgyAuthStatus(),
       threads: this.state.threads.map((t) => ({
         ...t,
         running: this.runningProcs.has(t.id),
@@ -2299,6 +2546,10 @@ class ChatManager {
       }
     };
 
+    const parsedUnc = useWsl ? parseWslUncPath(cwd) : null;
+    const effectiveDistro = thread.wslDistro || parsedUnc?.distro || '';
+    const effectiveWslPath = thread.wslPath || parsedUnc?.linuxPath || '';
+
     if (thread.provider === 'codex') {
       const cliArgs = buildCodexExecArgs({
         model: thread.model,
@@ -2309,8 +2560,8 @@ class ChatManager {
       if (useWsl) {
         spawnCmd = 'wsl.exe';
         spawnArgs = [];
-        if (thread.wslDistro) spawnArgs.push('-d', thread.wslDistro);
-        if (thread.wslPath) spawnArgs.push('--cd', thread.wslPath);
+        if (effectiveDistro) spawnArgs.push('-d', effectiveDistro);
+        if (effectiveWslPath) spawnArgs.push('--cd', effectiveWslPath);
         spawnArgs.push('--', 'codex', ...cliArgs);
       } else {
         spawnCmd = provInfo.binary;
@@ -2350,8 +2601,8 @@ class ChatManager {
       if (useWsl) {
         spawnCmd = 'wsl.exe';
         spawnArgs = [];
-        if (thread.wslDistro) spawnArgs.push('-d', thread.wslDistro);
-        if (thread.wslPath) spawnArgs.push('--cd', thread.wslPath);
+        if (effectiveDistro) spawnArgs.push('-d', effectiveDistro);
+        if (effectiveWslPath) spawnArgs.push('--cd', effectiveWslPath);
         spawnArgs.push('--', 'dsh', ...cliArgs);
       } else {
         spawnCmd = provInfo.binary;
@@ -2368,8 +2619,8 @@ class ChatManager {
       if (useWsl) {
         spawnCmd = 'wsl.exe';
         spawnArgs = [];
-        if (thread.wslDistro) spawnArgs.push('-d', thread.wslDistro);
-        if (thread.wslPath) spawnArgs.push('--cd', thread.wslPath);
+        if (effectiveDistro) spawnArgs.push('-d', effectiveDistro);
+        if (effectiveWslPath) spawnArgs.push('--cd', effectiveWslPath);
         spawnArgs.push('--', 'agy', ...cliArgs);
       } else {
         spawnCmd = provInfo.binary;
@@ -2428,10 +2679,54 @@ class ChatManager {
     let lastEventWasTool = false;
     const seenToolIds = new Set();
     let resultGraceTimer = null;
+    let authRequiredTriggered = false;
+
+    const handleAgyAuthRequired = () => {
+      if (authRequiredTriggered || entry.closed) return;
+      authRequiredTriggered = true;
+      entry.pauseQueue = true;
+      thread.externalThreadId = null;
+      assistantMsg.authRequired = {
+        provider: 'agy',
+        useWsl,
+        wslDistro: effectiveDistro,
+      };
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const forceTimer = setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 1500);
+      if (typeof forceTimer.unref === 'function') forceTimer.unref();
+
+      const envLabel = useWsl ? `WSL${effectiveDistro ? ` (${effectiveDistro})` : ''}` : 'local environment';
+      const loginCmd = useWsl
+        ? `wsl${effectiveDistro ? ` -d ${effectiveDistro}` : ''} -- agy login --no-browser`
+        : 'agy login --no-browser';
+      const wslNote = useWsl
+        ? '\n\nWSL Linux and Windows keep separate Antigravity logins, so signing in once on Windows does not sign in inside WSL.'
+        : '';
+      finalize(
+        'error',
+        `Antigravity CLI (\`agy\`) in **${envLabel}** is not signed in yet.${wslNote}\n\nClick **Sign in to Antigravity** below to open Google Sign-In and paste the \`4/0A...\` authorization code directly without interrupting chat, or run:\n\n\`\`\`bash\n${loginCmd}\n\`\`\``
+      );
+    };
 
     const handleLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line) return;
+      if (thread.provider === 'agy' && isAgyAuthPromptText(line)) {
+        handleAgyAuthRequired();
+        return;
+      }
       receivedStdoutLines += 1;
       rawStdoutSamples.push(line.slice(0, 240));
       if (rawStdoutSamples.length > 8) rawStdoutSamples.shift();
@@ -2597,6 +2892,10 @@ class ChatManager {
 
     proc.stdout.on('data', (chunk) => {
       stdoutBuf += chunk.toString('utf8');
+      if (thread.provider === 'agy' && isAgyAuthPromptText(stdoutBuf)) {
+        handleAgyAuthRequired();
+        return;
+      }
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() || '';
       for (const l of lines) handleLine(l);
@@ -2605,6 +2904,9 @@ class ChatManager {
     proc.stderr.on('data', (chunk) => {
       const str = chunk.toString('utf8');
       stderrAcc += str;
+      if (thread.provider === 'agy' && isAgyAuthPromptText(stderrAcc)) {
+        handleAgyAuthRequired();
+      }
     });
 
     proc.on('close', (code) => {
@@ -2738,6 +3040,9 @@ module.exports = {
   upsertDshCordisPatch,
   linkDeepSeekHarness,
   parseProviderJsonLine,
+  parseWslUncPath,
+  isAgyAuthPromptText,
+  extractAuthUrl,
   CUSTOM_API_TOOL_NAMES,
   buildCustomEndpointUrl,
   buildCustomModelsUrl,

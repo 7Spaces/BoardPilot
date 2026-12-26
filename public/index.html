@@ -153,7 +153,10 @@
           <div id="chat-env-drawer" class="chat-env-drawer hidden">
             <div class="chat-env-head">
               <span class="chat-env-title">Local CLI &amp; MCP</span>
-              <button id="btn-chat-detect" type="button" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex/dsh CLIs &amp; auto-link MCP">↻ Re-scan</button>
+              <div class="chat-env-actions">
+                <button id="btn-agy-signin" type="button" class="btn btn-xs btn-secondary" title="Sign in to Antigravity CLI (supports WSL &amp; pasting 4/0A... code)">Sign in AGY</button>
+                <button id="btn-chat-detect" type="button" class="btn btn-xs btn-ghost" title="Re-detect local agy/codex/dsh CLIs &amp; auto-link MCP">↻ Re-scan</button>
+              </div>
             </div>
             <div id="chat-provider-status" class="chat-status-bar"></div>
             <details id="chat-custom-api-box" class="chat-wsl-box">
@@ -193,6 +196,7 @@
           </div>
 
           <div id="chat-cli-missing-hint" class="chat-cli-notice hidden" role="button" tabindex="0"></div>
+          <div id="chat-agy-auth-card" class="chat-agy-auth-card hidden"></div>
 
           <div id="chat-messages" class="chat-messages"></div>
 

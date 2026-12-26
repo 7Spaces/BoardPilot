@@ -195,6 +195,13 @@ function createBoardPilotServer(options = {}) {
     }),
     overview: chatManager.getOverview(),
   })));
+  app.get('/api/chat/agy-auth', wrap(() => chatManager.getAgyAuthStatus()));
+  app.post('/api/chat/agy-auth/start', wrap((req) => chatManager.startAgyAuth({
+    useWsl: Boolean(req.body?.useWsl),
+    wslDistro: req.body?.wslDistro || '',
+  })));
+  app.post('/api/chat/agy-auth/submit', wrap((req) => chatManager.submitAgyAuthCode(req.body?.code || '')));
+  app.post('/api/chat/agy-auth/cancel', wrap(() => chatManager.cancelAgyAuth()));
   app.post('/api/chat/threads', wrap((req) => chatManager.createThread(req.body || {})));
   app.put('/api/chat/threads/:id', wrap((req) => chatManager.updateThread(req.params.id, req.body || {})));
   app.post('/api/chat/threads/:id/select', wrap((req) => chatManager.selectThread(req.params.id)));
@@ -567,6 +574,7 @@ function createBoardPilotServer(options = {}) {
     'chat_done',
     'chat_stopped',
     'chat_queue_updated',
+    'chat_agy_auth',
     'control_mode_changed',
     'trigger_updated',
     'trigger_fired',

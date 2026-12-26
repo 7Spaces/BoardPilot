@@ -47,6 +47,7 @@
       threads: [],
       pendingQuotes: [],
       expandedTools: new Set(),
+      agyAuth: null,
     },
     lastDiag: null,
     lastSym: null,
@@ -228,6 +229,7 @@
         state.chat.providers = payload.chat.providers;
         state.chat.activeThreadId = payload.chat.activeThreadId;
         state.chat.threads = payload.chat.threads || [];
+        state.chat.agyAuth = payload.chat.agyAuth || null;
       }
       if (payload.workflow) state.workflow = payload.workflow;
       if (payload.profiles) state.profiles = payload.profiles;
@@ -515,6 +517,7 @@
       state.chat.providers = payload.providers || state.chat.providers;
       state.chat.activeThreadId = payload.activeThreadId;
       state.chat.threads = payload.threads || [];
+      if (payload.agyAuth !== undefined) state.chat.agyAuth = payload.agyAuth;
       renderChatAll();
       return;
     }
@@ -589,6 +592,12 @@
         t.queue = payload.queue || [];
         if (t.id === state.chat.activeThreadId) renderChatQueue();
       }
+      return;
+    }
+
+    if (type === 'chat_agy_auth') {
+      state.chat.agyAuth = payload || null;
+      renderAgyAuthCard();
     }
   }
 
@@ -3356,7 +3365,11 @@
           : m.status === 'streaming'
             ? '<span class="chat-thinking"><span>Thinking</span><span class="chat-thinking-dots"><i></i><i></i><i></i></span></span>'
             : '';
-        return `<div class="chat-msg assistant ${stateCls}"><div class="chat-msg-meta"><span class="chat-msg-author"><span class="chat-status-dot ${dotCls}"></span><span>${escapeHtml(author)}</span></span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span></span></div>${toolsHtml}<div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div></div>`;
+        const authActionHtml =
+          m.authRequired?.provider === 'agy'
+            ? `<div class="chat-auth-action"><button type="button" class="btn btn-xs btn-primary" data-start-agy-auth="1" data-auth-wsl="${m.authRequired.useWsl ? '1' : '0'}" data-auth-distro="${escapeHtml(m.authRequired.wslDistro || '')}">Sign in to Antigravity${m.authRequired.useWsl ? ' (WSL)' : ''}</button></div>`
+            : '';
+        return `<div class="chat-msg assistant ${stateCls}"><div class="chat-msg-meta"><span class="chat-msg-author"><span class="chat-status-dot ${dotCls}"></span><span>${escapeHtml(author)}</span></span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span></span></div>${toolsHtml}<div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div>${authActionHtml}</div>`;
       })
       .join('');
 
@@ -3392,6 +3405,105 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  async function startAgyAuthFlow({ useWsl = false, wslDistro = '' } = {}) {
+    try {
+      const auth = await api('/api/chat/agy-auth/start', {
+        method: 'POST',
+        body: JSON.stringify({
+          useWsl: Boolean(useWsl),
+          wslDistro: String(wslDistro || '').trim(),
+        }),
+      });
+      state.chat.agyAuth = auth;
+      renderAgyAuthCard();
+    } catch (err) {
+      toast(err.message || 'Failed to start Antigravity sign-in', true);
+    }
+  }
+
+  function renderAgyAuthCard() {
+    const card = $('#chat-agy-auth-card');
+    if (!card) return;
+    const auth = state.chat.agyAuth;
+    const visibleStatuses = new Set(['starting', 'awaiting_code', 'submitting', 'success', 'error']);
+    if (!auth || !visibleStatuses.has(auth.status)) {
+      card.classList.add('hidden');
+      card.innerHTML = '';
+      card.classList.remove('ok', 'error');
+      return;
+    }
+
+    const prevInput = $('#agy-auth-code-input')?.value || '';
+    const hadFocus = document.activeElement?.id === 'agy-auth-code-input';
+
+    card.classList.remove('hidden', 'ok', 'error');
+    if (auth.status === 'success') card.classList.add('ok');
+    else if (auth.status === 'error') card.classList.add('error');
+
+    const envTag = auth.useWsl
+      ? `WSL${auth.wslDistro ? ` · ${auth.wslDistro}` : ''}`
+      : 'Local';
+    const submitting = auth.status === 'submitting';
+    const safeUrl = /^https:\/\//i.test(auth.authUrl || '') ? auth.authUrl : '';
+
+    let bodyHtml = '';
+    if (auth.status === 'awaiting_code' || auth.status === 'submitting') {
+      const linksHtml = safeUrl
+        ? `<div class="chat-agy-auth-links"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-primary">1. Open Google Sign-In ↗</a><button type="button" id="btn-agy-auth-copy-url" class="btn btn-xs btn-ghost">Copy Link</button></div>`
+        : '';
+      bodyHtml = `${linksHtml}<form id="form-agy-auth-code" class="chat-agy-auth-form"><input id="agy-auth-code-input" type="text" placeholder="2. Paste Google code (4/0A...) here" autocomplete="off"${submitting ? ' disabled' : ''} /><button type="submit" class="btn btn-xs btn-primary"${submitting ? ' disabled' : ''}>${submitting ? 'Verifying…' : 'Submit Code'}</button></form>`;
+    } else if (auth.status === 'error') {
+      bodyHtml = `${auth.cliCmd ? `<div class="chat-agy-auth-cmd">${escapeHtml(auth.cliCmd)}</div>` : ''}<div class="chat-agy-auth-links"><button type="button" id="btn-agy-auth-retry" class="btn btn-xs btn-primary">Retry Sign-In</button></div>`;
+    } else if (auth.status === 'success') {
+      bodyHtml = `<div class="chat-agy-auth-links"><button type="button" id="btn-agy-auth-done" class="btn btn-xs btn-secondary">Done</button></div>`;
+    }
+
+    card.innerHTML = `<div class="chat-agy-auth-head"><span>Antigravity Sign-In (${escapeHtml(envTag)})</span><button type="button" id="btn-agy-auth-close" class="chat-icon-btn" title="Cancel / Dismiss">&times;</button></div><div class="chat-agy-auth-msg">${escapeHtml(auth.message || '')}</div>${bodyHtml}`;
+
+    const inputEl = $('#agy-auth-code-input');
+    if (inputEl && prevInput) inputEl.value = prevInput;
+    if (inputEl && hadFocus && !submitting) inputEl.focus();
+
+    const dismissAuth = async () => {
+      if (auth.active) {
+        try {
+          state.chat.agyAuth = await api('/api/chat/agy-auth/cancel', { method: 'POST' });
+        } catch {
+          state.chat.agyAuth = null;
+        }
+      } else {
+        state.chat.agyAuth = null;
+      }
+      renderAgyAuthCard();
+    };
+
+    $('#btn-agy-auth-close')?.addEventListener('click', dismissAuth);
+    $('#btn-agy-auth-done')?.addEventListener('click', dismissAuth);
+    $('#btn-agy-auth-retry')?.addEventListener('click', () => {
+      startAgyAuthFlow({ useWsl: Boolean(auth.useWsl), wslDistro: auth.wslDistro || '' });
+    });
+    $('#btn-agy-auth-copy-url')?.addEventListener('click', async () => {
+      if (!safeUrl) return;
+      const ok = await copyToClipboard(safeUrl);
+      toast(ok ? 'Copied Google sign-in link' : 'Copy failed', !ok);
+    });
+    $('#form-agy-auth-code')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const code = $('#agy-auth-code-input')?.value?.trim() || '';
+      if (!code) return toast('Paste the 4/0A... authorization code first', true);
+      try {
+        const res = await api('/api/chat/agy-auth/submit', {
+          method: 'POST',
+          body: JSON.stringify({ code }),
+        });
+        state.chat.agyAuth = res;
+        renderAgyAuthCard();
+      } catch (err) {
+        toast(err.message || 'Failed to submit code', true);
+      }
+    });
+  }
+
   function renderChatAll() {
     const sel = $('#chat-thread-select');
     if (sel) {
@@ -3404,6 +3516,7 @@
     }
     renderChatPickers();
     renderChatStatus();
+    renderAgyAuthCard();
     renderChatQuotes();
     renderChatQueue();
     renderChatMessages();
@@ -3873,6 +3986,14 @@
     });
 
     $('#chat-messages')?.addEventListener('click', async (e) => {
+      const authBtn = e.target.closest?.('[data-start-agy-auth]');
+      if (authBtn) {
+        startAgyAuthFlow({
+          useWsl: authBtn.dataset.authWsl === '1',
+          wslDistro: authBtn.dataset.authDistro || '',
+        });
+        return;
+      }
       const btn = e.target.closest?.('[data-copy-code]');
       if (!btn) return;
       const codeEl = btn.closest('.chat-code-wrap')?.querySelector('pre.chat-code code');
@@ -3898,6 +4019,13 @@
 
     window.addEventListener('resize', closeChatPickers);
 
+    $('#btn-agy-signin')?.addEventListener('click', () => {
+      const t = getActiveChatThread();
+      startAgyAuthFlow({
+        useWsl: Boolean(t?.useWsl),
+        wslDistro: t?.wslDistro || '',
+      });
+    });
     $('#btn-chat-detect')?.addEventListener('click', () => refreshChatProviders({ showToast: true }));
 
     $('#btn-custom-api-save')?.addEventListener('click', async () => {
