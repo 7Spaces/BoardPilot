@@ -519,7 +519,16 @@ function parseWslUncPath(winPath) {
 
 function isAgyAuthPromptText(str) {
   const clean = stripAnsiSimple(str);
-  return /waiting for authentication|paste the authorization code|accounts\.google\.com\/o\/oauth2|antigravity\.google\/oauth-callback|you are not logged into antigravity/i.test(
+  return (
+    /waiting for authentication\s*\(timeout/i.test(clean) ||
+    /paste the authorization code here/i.test(clean) ||
+    (/accounts\.google\.com\/o\/oauth2/i.test(clean) && /antigravity\.google\/oauth-callback/i.test(clean))
+  );
+}
+
+function isAgyAuthErrorText(str) {
+  const clean = stripAnsiSimple(str);
+  return /authentication (?:required|failed|timed out)|not logged into antigravity|auth expired|sign in required|please (?:log|sign) in/i.test(
     clean
   );
 }
@@ -2675,13 +2684,14 @@ class ChatManager {
     let gotFinalText = false;
     let streamError = null;
     let receivedStdoutLines = 0;
+    let receivedJsonEvents = 0;
     const rawStdoutSamples = [];
     let lastEventWasTool = false;
     const seenToolIds = new Set();
     let resultGraceTimer = null;
     let authRequiredTriggered = false;
 
-    const handleAgyAuthRequired = () => {
+    const handleAgyAuthRequired = (triggerSample = '') => {
       if (authRequiredTriggered || entry.closed) return;
       authRequiredTriggered = true;
       entry.pauseQueue = true;
@@ -2714,23 +2724,34 @@ class ChatManager {
       const wslNote = useWsl
         ? '\n\nWSL Linux and Windows keep separate Antigravity logins, so signing in once on Windows does not sign in inside WSL.'
         : '';
+      const verTag = provInfo?.version ? ` (${provInfo.version})` : '';
+      const cleanTriggerLine = (
+        stripAnsiSimple(triggerSample)
+          .trim()
+          .split(/\r?\n/)
+          .find((l) => isAgyAuthPromptText(l)) || ''
+      )
+        .replace(/(https:\/\/accounts\.google\.com\/[^\s?]+)\?[^\s]+/gi, '$1?...')
+        .slice(0, 160);
+      const diagBlock = `\n\nBinary: \`${spawnCmd}\`${verTag}${cleanTriggerLine ? `\nDetected: \`${cleanTriggerLine}\`` : ''}`;
       finalize(
         'error',
-        `Antigravity CLI (\`agy\`) in **${envLabel}** is not signed in yet.${wslNote}\n\nClick **Sign in to Antigravity** below to open Google Sign-In and paste the \`4/0A...\` authorization code directly without interrupting chat, or run:\n\n\`\`\`bash\n${loginCmd}\n\`\`\``
+        `Antigravity CLI (\`agy\`) in **${envLabel}** is not signed in yet.${wslNote}\n\nClick **Sign in to Antigravity** below to open Google Sign-In and paste the \`4/0A...\` authorization code directly without interrupting chat, or run:\n\n\`\`\`bash\n${loginCmd}\n\`\`\`${diagBlock}`
       );
     };
 
     const handleLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line) return;
-      if (thread.provider === 'agy' && isAgyAuthPromptText(line)) {
-        handleAgyAuthRequired();
+      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(line)) {
+        handleAgyAuthRequired(line);
         return;
       }
       receivedStdoutLines += 1;
       rawStdoutSamples.push(line.slice(0, 240));
       if (rawStdoutSamples.length > 8) rawStdoutSamples.shift();
       const parsed = parseProviderJsonLine(thread.provider, line);
+      if (parsed._isJson) receivedJsonEvents += 1;
 
       if (parsed.threadId && parsed.threadId !== thread.externalThreadId) {
         thread.externalThreadId = parsed.threadId;
@@ -2890,10 +2911,24 @@ class ChatManager {
       }
     };
 
+    const maybeAttachAgyAuth = () => {
+      if (
+        thread.provider === 'agy' &&
+        !assistantMsg.authRequired &&
+        (isAgyAuthErrorText(stderrAcc) || isAgyAuthErrorText(streamError || ''))
+      ) {
+        assistantMsg.authRequired = {
+          provider: 'agy',
+          useWsl,
+          wslDistro: effectiveDistro,
+        };
+      }
+    };
+
     proc.stdout.on('data', (chunk) => {
       stdoutBuf += chunk.toString('utf8');
-      if (thread.provider === 'agy' && isAgyAuthPromptText(stdoutBuf)) {
-        handleAgyAuthRequired();
+      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(stdoutBuf)) {
+        handleAgyAuthRequired(stdoutBuf);
         return;
       }
       const lines = stdoutBuf.split(/\r?\n/);
@@ -2904,8 +2939,8 @@ class ChatManager {
     proc.stderr.on('data', (chunk) => {
       const str = chunk.toString('utf8');
       stderrAcc += str;
-      if (thread.provider === 'agy' && isAgyAuthPromptText(stderrAcc)) {
-        handleAgyAuthRequired();
+      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(stderrAcc)) {
+        handleAgyAuthRequired(stderrAcc);
       }
     });
 
@@ -2914,12 +2949,14 @@ class ChatManager {
       if (entry.interrupted) {
         finalize('done');
       } else if (streamError) {
+        maybeAttachAgyAuth();
         const errTail = stderrAcc.trim().slice(-800);
         const detail = errTail && !errTail.includes(streamError) ? `${streamError}\n${errTail}` : errTail || streamError;
         finalize('failed', detail);
       } else if (code === 0 || gotFinalText) {
         if (!assistantMsg.text.trim()) {
           thread.externalThreadId = null;
+          maybeAttachAgyAuth();
           const errTail = stderrAcc.trim().slice(-800);
           const verTag = provInfo?.version ? ` (${provInfo.version})` : '';
           const sampleBlock =
@@ -2957,6 +2994,7 @@ class ChatManager {
           finalize('done');
         }
       } else {
+        maybeAttachAgyAuth();
         const errTail = stderrAcc.trim().slice(-800);
         finalize('failed', `[CLI exited with code ${code}]${errTail ? `\n${errTail}` : ''}`);
       }
@@ -3042,6 +3080,7 @@ module.exports = {
   parseProviderJsonLine,
   parseWslUncPath,
   isAgyAuthPromptText,
+  isAgyAuthErrorText,
   extractAuthUrl,
   CUSTOM_API_TOOL_NAMES,
   buildCustomEndpointUrl,

@@ -1779,6 +1779,7 @@ process.stdin.on('end', () => {
         DEFAULT_MODELS: DM40,
         parseWslUncPath,
         isAgyAuthPromptText,
+        isAgyAuthErrorText,
         extractAuthUrl,
       } = require('../server/chat');
 
@@ -1800,6 +1801,16 @@ process.stdin.on('end', () => {
       assert.strictEqual(isAgyAuthPromptText(sampleOauthOut), true);
       assert.strictEqual(isAgyAuthPromptText('{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'), false);
       assert.strictEqual(
+        isAgyAuthPromptText('You are not logged into Antigravity.'),
+        false,
+        'Harmless background stderr line must not trigger live OAuth kill'
+      );
+      assert.strictEqual(
+        isAgyAuthErrorText('You are not logged into Antigravity.'),
+        true,
+        'Post-failure auth detector should still recognize not logged into Antigravity'
+      );
+      assert.strictEqual(
         extractAuthUrl(sampleOauthOut),
         'https://accounts.google.com/o/oauth2/v2/auth?client_id=123&code_challenge=abc&state=t0HW'
       );
@@ -1809,12 +1820,13 @@ process.stdin.on('end', () => {
       assert.strictEqual(authStatusResp.active, false);
       assert.strictEqual(authStatusResp.status, 'idle');
 
-      // Live ChatManager checks: instant OAuth interception + interactive login --no-browser code submission
+      // Live ChatManager checks: instant OAuth interception, noisy stderr false-positive guard & interactive login --no-browser
       const chatsFilePath = path.join(__dirname, '..', 'data', 'chats.json');
       const hadChatsFile = fs.existsSync(chatsFilePath);
       const origChatsContent = hadChatsFile ? fs.readFileSync(chatsFilePath, 'utf8') : null;
       const fakeDir40 = fs.mkdtempSync(path.join(require('os').tmpdir(), 'bp-agy-auth40-'));
       const fakeUnauthed = path.join(fakeDir40, 'fake-agy-unauthed');
+      const fakeNoisyStderr = path.join(fakeDir40, 'fake-agy-noisy-stderr');
       const fakeLogin = path.join(fakeDir40, 'fake-agy-login');
 
       fs.writeFileSync(
@@ -1826,6 +1838,20 @@ console.log('Waiting for authentication (timeout 60s)...');
 console.log('Or, paste the authorization code here and press Enter:');
 const t = setTimeout(() => process.exit(1), 30000);
 process.on('SIGTERM', () => { clearTimeout(t); process.exit(143); });
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        fakeNoisyStderr,
+        `#!/usr/bin/env node
+process.stdin.resume();
+process.stderr.write('You are not logged into Antigravity.\\n');
+setTimeout(() => {
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-noisy-ok' }));
+  console.log(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-noisy-ok', state: 'DONE', step_type: 'agent_response', text_delta: '你好！已正常连接。' } }));
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'conv-noisy-ok', status: 'SUCCESS', response: '你好！已正常连接。' } }));
+  process.exit(0);
+}, 50);
 `,
         { mode: 0o755 }
       );
@@ -1888,7 +1914,17 @@ process.stdin.on('data', (c) => {
         assert.strictEqual(thr.externalThreadId, null);
         assert.ok(!doneMsgs[0].text.includes('code_challenge='), `Raw OAuth URL should not be dumped into reply: ${doneMsgs[0].text}`);
 
-        // 2. Interactive login --no-browser + code submission
+        // 2. Harmless stderr "You are not logged into Antigravity." must NOT kill a healthy turn
+        doneMsgs.length = 0;
+        cm40.providers.agy = { id: 'agy', name: 'Fake AGY Noisy', available: true, binary: fakeNoisyStderr, models: DM40.agy };
+        const thrNoisy = cm40.createThread({ title: 'AGY Noisy Stderr', provider: 'agy' });
+        await cm40.sendMessage(thrNoisy.id, { text: '你好' });
+        assert.ok(await waitUntil(() => doneMsgs.length === 1, 4000), 'Expected noisy stderr turn to complete');
+        assert.strictEqual(doneMsgs[0].status, 'done', `Noisy stderr turn should succeed, got ${JSON.stringify(doneMsgs[0])}`);
+        assert.strictEqual(doneMsgs[0].authRequired, undefined);
+        assert.ok(doneMsgs[0].text.includes('你好！已正常连接。'), `Expected normal reply, got ${doneMsgs[0].text}`);
+
+        // 3. Interactive login --no-browser + code submission
         cm40.startAgyAuth({ binaryOverride: fakeLogin });
         assert.ok(
           await waitUntil(() => cm40.getAgyAuthStatus().status === 'awaiting_code', 3000),
