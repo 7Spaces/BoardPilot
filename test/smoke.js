@@ -832,6 +832,7 @@ async function main() {
     // 33. DeepSeek Harness (dsh) MCP config, /api/mcp/link-dsh, and YAML patch preservation
     const mcpInfo = await req('/api/mcp/info');
     assert.ok(mcpInfo.dshStdioYaml.includes("'@deepseek-ai/dsh-mcp-client'"));
+    assert.ok(mcpInfo.dshStdioYaml.includes('- insert:\n    - id: mcp-boardpilot'));
     assert.ok(mcpInfo.dshStdioYaml.includes('transport: stdio'));
     assert.ok(mcpInfo.dshHttpYaml.includes('transport: streamable-http'));
     assert.ok(mcpInfo.dshHttpYaml.includes('/mcp'));
@@ -845,7 +846,7 @@ async function main() {
       fs.mkdirSync(path.dirname(webPatch), { recursive: true });
       fs.writeFileSync(
         webPatch,
-        "- insert:\n    id: mcp-existing\n    name: '@deepseek-ai/dsh-mcp-client'\n    config:\n      serverName: existing\n      transport: stdio\n      command: echo\n",
+        "- insert:\n    - id: mcp-existing\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: existing\n        transport: stdio\n        command: echo\n",
         'utf8'
       );
 

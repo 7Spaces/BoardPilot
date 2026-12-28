@@ -837,28 +837,28 @@ function buildDshPatchYaml({ transport = 'stdio', serverUrl = 'http://127.0.0.1:
     const mcpUrl = cleanBase.endsWith('/mcp') ? cleanBase : `${cleanBase}/mcp`;
     return [
       '- insert:',
-      '    id: mcp-boardpilot',
-      "    name: '@deepseek-ai/dsh-mcp-client'",
-      '    config:',
-      '      serverName: boardpilot',
-      '      transport: streamable-http',
-      `      url: ${yamlSingleQuote(mcpUrl)}`,
-      '      toolCallTimeoutMs: 120000',
+      '    - id: mcp-boardpilot',
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      '      config:',
+      '        serverName: boardpilot',
+      '        transport: streamable-http',
+      `        url: ${yamlSingleQuote(mcpUrl)}`,
+      '        toolCallTimeoutMs: 120000',
     ].join('\n');
   }
   return [
     '- insert:',
-    '    id: mcp-boardpilot',
-    "    name: '@deepseek-ai/dsh-mcp-client'",
-    '    config:',
-    '      serverName: boardpilot',
-    '      transport: stdio',
-    `      command: ${yamlSingleQuote(nodeBin || 'node')}`,
-    '      args:',
-    `        - ${yamlSingleQuote(entry)}`,
-    '      env:',
-    `        BOARDPILOT_URL: ${yamlSingleQuote(serverUrl)}`,
-    '      toolCallTimeoutMs: 120000',
+    '    - id: mcp-boardpilot',
+    "      name: '@deepseek-ai/dsh-mcp-client'",
+    '      config:',
+    '        serverName: boardpilot',
+    '        transport: stdio',
+    `        command: ${yamlSingleQuote(nodeBin || 'node')}`,
+    '        args:',
+    `          - ${yamlSingleQuote(entry)}`,
+    '        env:',
+    `          BOARDPILOT_URL: ${yamlSingleQuote(serverUrl)}`,
+    '        toolCallTimeoutMs: 120000',
   ].join('\n');
 }
 

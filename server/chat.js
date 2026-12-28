@@ -278,7 +278,7 @@ function upsertDshCordisPatch(filePath, yamlBlock, { overwrite = false } = {}) {
   }
   if (current.length > 0) blocks.push(current.join('\n'));
 
-  const bpRe = /^\s+id:\s*['"]?mcp-boardpilot['"]?\s*$/m;
+  const bpRe = /^\s*(?:-\s+)?id:\s*['"]?mcp-boardpilot['"]?\s*$/m;
   const matchIdx = blocks.findIndex((b) => /^-\s+/.test(b) && bpRe.test(b));
 
   if (matchIdx >= 0) {
@@ -401,12 +401,15 @@ function autoLinkMcpConfigs(serverUrl, providers) {
   // Auto-link DeepSeek Harness (dsh) MCP + Skill if ~/.dsh exists or dsh is installed
   try {
     const dshHome = getDshHome();
-    if (providers.dsh?.available || fs.existsSync(dshHome)) {
+    const existingProfiles = ['web', 'headless'].filter((profile) =>
+      fs.existsSync(path.join(dshHome, 'profiles', profile, 'package.json'))
+    );
+    if ((providers.dsh?.available || fs.existsSync(dshHome)) && existingProfiles.length > 0) {
       linkDeepSeekHarness({
         serverUrl,
         transport: 'stdio',
         dshHome,
-        profiles: ['web', 'headless'],
+        profiles: existingProfiles,
         overwrite: false,
         nodeBin: process.execPath,
       });
