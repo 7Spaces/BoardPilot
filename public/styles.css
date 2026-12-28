@@ -23,8 +23,8 @@
   --err-color: #f26d6d;
   --err-soft: rgba(242, 109, 109, 0.14);
 
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', 'Microsoft YaHei', monospace;
 
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -2178,5 +2178,4 @@ body.mode-plugin .itab[data-tab="mcp"] {
   background: linear-gradient(90deg, var(--accent), #4aa3f0);
   transition: width 0.12s ease;
 }
-
 

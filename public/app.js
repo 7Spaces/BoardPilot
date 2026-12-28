@@ -149,6 +149,72 @@
     return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   }
 
+  const STATUS_ZH = {
+    IDLE: '空闲',
+    OBSERVE: '观察',
+    DIAGNOSE: '诊断',
+    PATCH: '修改',
+    BUILD: '构建',
+    FLASH: '烧录',
+    VERIFY: '验证',
+    PASSED: '通过',
+    FAILED: '失败',
+    ABORTED: '已中止',
+    NEED_HUMAN: '需人工',
+    pending: '待确认',
+    approved: '已允许',
+    rejected: '已拒绝',
+    denied: '已拒绝',
+    timeout: '已超时',
+    completed: '已完成',
+    cancelled: '已取消',
+    running: '运行中',
+    passed: '通过',
+    failed: '失败',
+    allowed: '已允许',
+    blocked: '已拦截',
+    healthy: '正常',
+    warning: '警告',
+    error: '错误',
+    critical: '严重',
+    manual: '手动',
+    collaborative: '协作',
+    autopilot: '自动',
+    read_only: '只读',
+    supervised: '受控',
+    autonomous: '自主',
+    send: '发送',
+    receive: '接收',
+    build: '构建',
+    flash: '烧录',
+    verify: '验证',
+    exec: '执行',
+    test: '测试',
+  };
+
+  function zhStatus(value, fallback = '') {
+    const key = String(value ?? '');
+    return STATUS_ZH[key] || fallback || key;
+  }
+
+  function zhChatLabel(label) {
+    return String(label ?? '').replace(/^Auto \((.+?) default\)$/, '自动（$1 默认）');
+  }
+
+  function zhThreadTitle(title) {
+    return String(title ?? '')
+      .replace(/^Debug Session #(\d+)$/, '调试会话 #$1')
+      .replace(/^Debug Chat #(\d+)$/, '调试对话 #$1');
+  }
+
+  function zhDiagSummary(summary) {
+    const text = String(summary || '');
+    if (text === 'No errors or anomalies detected in recent logs.') return '最近日志中未发现错误或异常。';
+    const m = /^Found (\d+) critical, (\d+) error, and (\d+) warning item\(s\)\.$/.exec(text);
+    if (m) return `发现 ${m[1]} 个严重、${m[2]} 个错误和 ${m[3]} 个警告。`;
+    return text;
+  }
+
   function getActiveProject() {
     return state.projects.find((p) => p.id === state.activeProjectId) || state.projects[0] || null;
   }
@@ -167,12 +233,12 @@
 
     ws.onopen = () => {
       $('#ws-indicator').classList.add('connected');
-      $('#ws-label').textContent = 'Live';
+      $('#ws-label').textContent = '在线';
     };
 
     ws.onclose = () => {
       $('#ws-indicator').classList.remove('connected');
-      $('#ws-label').textContent = 'Reconnecting';
+      $('#ws-label').textContent = '重连中';
       setTimeout(connectWs, 1800);
     };
 
@@ -351,13 +417,14 @@
       loadFiles();
       if (payload.path && payload.path === state.selectedFilePath && payload.source === 'ai') {
         openFile(payload.path);
-        toast(`AI modified ${payload.path}`);
+        toast(`AI 已修改 ${payload.path}`);
       }
       return;
     }
 
     if (type === 'job_started') {
-      $('#job-status-badge').textContent = `${payload.kind.toUpperCase()} Running...`;
+      const kindLabel = zhStatus(payload.kind, String(payload.kind || '').toUpperCase());
+      $('#job-status-badge').textContent = `${kindLabel} 运行中…`;
       $('#job-status-badge').className = 'badge warn';
       $('#job-output').textContent = `$ ${payload.cmd}\n`;
       return;
@@ -372,10 +439,11 @@
 
     if (type === 'job_finished') {
       const ok = payload.status === 'success';
-      $('#job-status-badge').textContent = ok ? `${payload.kind.toUpperCase()} OK` : `${payload.kind.toUpperCase()} FAIL (${payload.exitCode})`;
+      const kindLabel = zhStatus(payload.kind, String(payload.kind || '').toUpperCase());
+      $('#job-status-badge').textContent = ok ? `${kindLabel} 成功` : `${kindLabel} 失败 (${payload.exitCode})`;
       $('#job-status-badge').className = `badge ${ok ? 'ok' : 'err'}`;
       state.jobs.unshift(payload);
-      toast(ok ? `${payload.kind} completed` : `${payload.kind} failed (exit ${payload.exitCode})`, !ok);
+      toast(ok ? `${zhStatus(payload.kind, payload.kind)} 完成` : `${zhStatus(payload.kind, payload.kind)} 失败（退出码 ${payload.exitCode})`, !ok);
       return;
     }
 
@@ -383,7 +451,7 @@
       state.guardApprovals.unshift(payload);
       renderGuardApprovals();
       playAlertTone(true);
-      toast(`GUARD BLOCKED: ${payload.command}`, true);
+      toast(`安全防护已拦截：${payload.command}`, true);
       return;
     }
 
@@ -399,7 +467,7 @@
       state.prompts.unshift(payload);
       renderPrompts();
       playAlertTone(false);
-      toast(`AI needs your action: ${payload.title}`);
+      toast(`AI 需要你执行操作：${payload.title}`);
       return;
     }
 
@@ -473,8 +541,8 @@
       renderTestRuns();
       toast(
         payload.ok
-          ? `HIL Tests PASSED (${payload.passed}/${payload.total})`
-          : `HIL Tests FAILED (${payload.failed}/${payload.total} failed)`,
+          ? `HIL 测试通过 (${payload.passed}/${payload.total})`
+          : `HIL 测试失败 (${payload.failed}/${payload.total} 失败)`,
         !payload.ok
       );
       return;
@@ -556,8 +624,8 @@
     const el = $('#meta-logdir');
     if (el) {
       el.textContent = state.settings.autoSaveLogs
-        ? `${state.settings.logDir} (${state.settings.maxBufferLines} lines)`
-        : 'Disk auto-save OFF';
+        ? `${state.settings.logDir} (${state.settings.maxBufferLines} 行)`
+        : '磁盘自动保存：关闭';
     }
   }
 
@@ -573,12 +641,12 @@
 
     const proj = getActiveProject();
     if (!proj) return;
-    $('#meta-board').textContent = proj.board || 'Auto (AI discovers from codebase)';
+    $('#meta-board').textContent = proj.board || '自动（由 AI 从代码库识别）';
     $('#meta-path').textContent = proj.rootPath || '—';
     $('#build-cmd-hint').textContent =
       proj.buildCmd || proj.flashCmd
-        ? `build: ${proj.buildCmd || '(AI auto)'}\nflash: ${proj.flashCmd || '(AI auto)'}`
-        : 'AI Auto-Discovery Mode: AI inspects your project files and runs board-specific build/flash commands via boardpilot_run_command.';
+        ? `构建：${proj.buildCmd || '（AI 自动）'}\n烧录：${proj.flashCmd || '（AI 自动）'}`
+        : 'AI 自动发现模式：AI 会检查项目文件，并通过 boardpilot_run_command 执行对应开发板的构建/烧录命令。';
 
     migrateLegacyLocalMacros(proj);
     renderMacros(proj);
@@ -635,7 +703,7 @@
 
   async function saveProjectMacros(macros) {
     const proj = getActiveProject();
-    if (!proj) throw new Error('No active project');
+    if (!proj) throw new Error('没有活动项目');
     const updated = await api(`/api/projects/${proj.id}`, {
       method: 'PUT',
       body: JSON.stringify({ macros }),
@@ -647,7 +715,7 @@
   }
 
   async function runQuickMacro(m) {
-    if (!state.activeSessionId) return toast('Open a session first', true);
+    if (!state.activeSessionId) return toast('请先打开一个会话', true);
     const sid = state.activeSessionId;
     const eol = decodeMacroEol(m.lineEnding, sid);
     const hex = Boolean(m.hex);
@@ -662,7 +730,7 @@
       return;
     }
 
-    toast(`Running macro "${m.label}" (${lines.length} lines)…`);
+    toast(`正在运行宏 "${m.label}" (${lines.length} 行)…`);
     for (let i = 0; i < lines.length; i++) {
       sendToSession(sid, lines[i], { lineEnding: eol, hex });
       if (i < lines.length - 1 && delayMs > 0) {
@@ -673,13 +741,13 @@
 
   function openMacroModal(editIdx = -1, prefill = null) {
     const proj = getActiveProject();
-    if (!proj) return toast('No active project', true);
+    if (!proj) return toast('没有活动项目', true);
     const macros = proj.macros || [];
     const existing = editIdx >= 0 ? macros[editIdx] : null;
     const src = existing || prefill || {};
 
     $('#macro-edit-idx').value = String(existing ? editIdx : -1);
-    $('#modal-macro-title').textContent = existing ? 'Edit Quick Macro' : 'Add Quick Macro';
+    $('#modal-macro-title').textContent = existing ? '编辑快捷宏' : '添加快捷宏';
     $('#macro-label').value = src.label || '';
     $('#macro-cmd').value = src.cmd || '';
     $('#macro-eol').value = encodeMacroEol(src.lineEnding !== undefined ? src.lineEnding : '\r\n');
@@ -699,7 +767,7 @@
     if (!macroList) return;
     const macros = proj?.macros || [];
     if (macros.length === 0) {
-      macroList.innerHTML = '<div class="muted" style="font-size:11px;">No quick macros yet. Click <strong>+ Macro</strong> or ★ in terminal.</div>';
+      macroList.innerHTML = '<div class="muted" style="font-size:11px;">还没有快捷宏。点击 <strong>+ 宏</strong> 或终端中的 ★ 添加。</div>';
       return;
     }
     macroList.innerHTML = macros
@@ -710,16 +778,16 @@
           : lineCount > 1
             ? `<span class="macro-tag">${lineCount}L</span>`
             : '';
-        const eolLabel = m.lineEnding !== undefined ? encodeMacroEol(m.lineEnding) : 'AUTO';
-        const tip = `${m.cmd}\n[${m.hex ? 'HEX' : eolLabel}${lineCount > 1 ? ` · ${m.delayMs ?? 150}ms/line` : ''}] (right-click to edit)`;
+        const eolLabel = m.lineEnding !== undefined ? encodeMacroEol(m.lineEnding) : '自动';
+        const tip = `${m.cmd}\n[${m.hex ? 'HEX' : eolLabel}${lineCount > 1 ? ` · ${m.delayMs ?? 150}毫秒/行` : ''}] （右键编辑）`;
         return `
           <div class="macro-chip">
             <button class="macro-btn" data-macro-idx="${i}" title="${escapeHtml(tip)}">
               <span>${escapeHtml(m.label || m.cmd)}</span>${tagHtml}
             </button>
             <span class="macro-chip-actions">
-              <button class="macro-icon-btn" data-macro-edit="${i}" title="Edit macro">✎</button>
-              <button class="macro-icon-btn del" data-macro-del="${i}" title="Delete macro">&times;</button>
+              <button class="macro-icon-btn" data-macro-edit="${i}" title="编辑宏">✎</button>
+              <button class="macro-icon-btn del" data-macro-del="${i}" title="删除宏">&times;</button>
             </span>
           </div>
         `;
@@ -753,7 +821,7 @@
         const removed = cur.splice(idx, 1)[0];
         try {
           await saveProjectMacros(cur);
-          toast(`Deleted macro "${removed?.label || ''}"`);
+          toast(`已删除宏 "${removed?.label || ''}"`);
         } catch (err) {
           toast(err.message, true);
         }
@@ -829,7 +897,7 @@
           }),
         });
         state.activeSessionId = s.id;
-        toast(`Connected ${s.name} @ ${item.baudRate}`);
+        toast(`已连接 ${s.name} @ ${item.baudRate}`);
       } else {
         const s = await api('/api/sessions/telnet', {
           method: 'POST',
@@ -841,7 +909,7 @@
           }),
         });
         state.activeSessionId = s.id;
-        toast(`Connected ${s.name}`);
+        toast(`已连接 ${s.name}`);
       }
     } catch (err) {
       toast(err.message, true);
@@ -868,12 +936,12 @@
           : `${item.host}:${item.port}`;
         return `
           <div class="conn-history-item" data-hist-key="${escapeHtml(item.key)}">
-            <div class="conn-hist-meta" data-hist-connect="${escapeHtml(item.key)}" title="Click to connect ${escapeHtml(sub)}">
+            <div class="conn-hist-meta" data-hist-connect="${escapeHtml(item.key)}" title="点击连接 ${escapeHtml(sub)}">
               <div class="conn-hist-name">${escapeHtml(item.name)}</div>
               <div class="conn-hist-sub">${escapeHtml(sub)}</div>
             </div>
-            <button class="btn btn-xs ${isOpen ? 'btn-ghost' : 'btn-secondary'}" data-hist-connect="${escapeHtml(item.key)}">${isOpen ? 'Open' : 'Connect'}</button>
-            <button class="s-close" data-hist-del="${escapeHtml(item.key)}" title="Remove from history">&times;</button>
+            <button class="btn btn-xs ${isOpen ? 'btn-ghost' : 'btn-secondary'}" data-hist-connect="${escapeHtml(item.key)}">${isOpen ? '打开' : '连接'}</button>
+            <button class="s-close" data-hist-del="${escapeHtml(item.key)}" title="从历史记录移除">&times;</button>
           </div>
         `;
       })
@@ -901,7 +969,7 @@
     const sessions = Array.from(state.sessions.values());
 
     if (sessions.length === 0) {
-      list.innerHTML = '<div class="muted" style="padding:6px 2px;">No active sessions.</div>';
+      list.innerHTML = '<div class="muted" style="padding:6px 2px;">暂无活动会话。</div>';
     } else {
       list.innerHTML = sessions
         .map((s) => {
@@ -913,11 +981,11 @@
               : `${s.config.host}:${s.config.port}`;
           const statusSuffix =
             s.status === 'disconnected'
-              ? ' · Disconnected'
+              ? ' · 已断开'
               : s.status === 'paused'
-                ? ' · Paused'
+                ? ' · 已暂停'
                 : s.status === 'error'
-                  ? ' · Error'
+                  ? ' · 错误'
                   : ` · RX ${formatBytes(s.rxBytes)}`;
           return `
             <div class="session-item ${isActive ? 'active' : ''} ${isDown ? 'is-down' : ''}" data-sid="${escapeHtml(s.id)}">
@@ -926,8 +994,8 @@
                 <div class="s-name">${escapeHtml(s.name)}</div>
                 <div class="s-sub">${escapeHtml(endpoint)}${escapeHtml(statusSuffix)}</div>
               </div>
-              <button class="s-action ${isDown ? 'is-connect' : ''}" data-toggle-sid="${escapeHtml(s.id)}" title="${isDown ? 'Reconnect port' : 'Disconnect (release port & keep tab)'}">${isDown ? '▶' : '⏸'}</button>
-              <button class="s-close" data-close-sid="${escapeHtml(s.id)}" title="Close session tab">&times;</button>
+              <button class="s-action ${isDown ? 'is-connect' : ''}" data-toggle-sid="${escapeHtml(s.id)}" title="${isDown ? '重连端口' : '断开（释放端口并保留标签页）'}">${isDown ? '▶' : '⏸'}</button>
+              <button class="s-close" data-close-sid="${escapeHtml(s.id)}" title="关闭会话标签页">&times;</button>
             </div>
           `;
         })
@@ -968,13 +1036,13 @@
         <button class="term-tab ${s.id === state.activeSessionId ? 'active' : ''}" data-sid="${escapeHtml(s.id)}">
           <span class="s-dot ${escapeHtml(s.status)}"></span>
           <span>${escapeHtml(s.name)}</span>
-          <span class="term-tab-close" data-tab-close="${escapeHtml(s.id)}" title="Close session tab">&times;</span>
+          <span class="term-tab-close" data-tab-close="${escapeHtml(s.id)}" title="关闭会话标签页">&times;</span>
         </button>
       `
         )
         .join('') +
-      `<button id="tabbar-add-serial" class="term-tab-add" title="再开一个串口 (+ Serial)">+</button>` +
-      `<button id="tabbar-add-telnet" class="term-tab-add term-tab-add-sub" title="打开 Telnet (+ Telnet)">+ Telnet</button>`;
+      `<button id="tabbar-add-serial" class="term-tab-add" title="再开一个串口">+</button>` +
+      `<button id="tabbar-add-telnet" class="term-tab-add term-tab-add-sub" title="打开 Telnet">+ Telnet</button>`;
     tabbar.querySelectorAll('.term-tab').forEach((tab) => {
       tab.addEventListener('click', (e) => {
         if (e.target.dataset.tabClose) return;
@@ -1003,7 +1071,7 @@
                   `<option value="${escapeHtml(s.id)}" ${s.id === (prevVal || state.activeSessionId) ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
               )
               .join('')
-          : '<option value="">No open session</option>';
+          : '<option value="">未打开会话</option>';
     }
   }
 
@@ -1218,14 +1286,14 @@
     const TerminalCtor = window.Terminal;
     const FitAddonCtor = window.FitAddon?.FitAddon || window.FitAddon;
     if (!TerminalCtor) {
-      container.innerHTML = '<div class="muted" style="padding:12px;">xterm.js failed to load.</div>';
+      container.innerHTML = '<div class="muted" style="padding:12px;">xterm.js 加载失败。</div>';
       return null;
     }
 
     const term = new TerminalCtor({
       cursorBlink: true,
       cursorStyle: 'block',
-      fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
+      fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, 'PingFang SC', 'Microsoft YaHei', monospace",
       fontSize: 12,
       lineHeight: 1.38,
       scrollback: Math.max(2000, Math.min(state.settings.maxBufferLines || 10000, 100000)),
@@ -1273,7 +1341,7 @@
     const floatBtn = document.createElement('button');
     floatBtn.type = 'button';
     floatBtn.className = 'btn btn-xs btn-primary xterm-quote-float hidden';
-    floatBtn.textContent = 'Quote to AI';
+    floatBtn.textContent = '引用到 AI';
     floatBtn.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1556,11 +1624,11 @@
     if (visible.length === 0) {
       ws.innerHTML = `
         <div class="empty-state">
-          <div style="font-size:14px;color:var(--text);">No terminal session open</div>
-          <div class="muted">Connect a real Serial port, Telnet host, or launch the built-in Virtual Demo MCU.</div>
+          <div style="font-size:14px;color:var(--text);">未打开终端会话</div>
+          <div class="muted">连接真实串口、Telnet 主机，或启动内置虚拟 Demo MCU。</div>
           <div class="btn-row">
-            <button id="empty-open-serial" class="btn btn-primary">+ Open Serial</button>
-            <button id="empty-open-telnet" class="btn btn-secondary">+ Open Telnet</button>
+            <button id="empty-open-serial" class="btn btn-primary">+ 打开串口</button>
+            <button id="empty-open-telnet" class="btn btn-secondary">+ 打开 Telnet</button>
           </div>
         </div>
       `;
@@ -1584,7 +1652,7 @@
       applySplitTracks();
       ws.innerHTML = [
         buildPaneHtml(visible[0]),
-        `<div class="pane-resizer ${isVert ? 'pane-resizer-h' : 'pane-resizer-v'}" data-pane-resizer="split" title="Drag to resize split (double-click to reset 50%)"></div>`,
+        `<div class="pane-resizer ${isVert ? 'pane-resizer-h' : 'pane-resizer-v'}" data-pane-resizer="split" title="拖动调整分栏比例（双击重置为 50%）"></div>`,
         buildPaneHtml(visible[1]),
       ].join('');
       attachWorkspaceResizer(
@@ -1617,9 +1685,9 @@
         const [col, row] = cells[idx] || [1, 1];
         return buildPaneHtml(s).replace('<section class="term-pane', `<section style="grid-column:${col};grid-row:${row};" class="term-pane`);
       });
-      paneHtmls.push('<div class="pane-resizer pane-resizer-v" data-pane-resizer="grid-col" style="grid-column:2;grid-row:1/-1;" title="Drag to resize columns (double-click to reset)"></div>');
+      paneHtmls.push('<div class="pane-resizer pane-resizer-v" data-pane-resizer="grid-col" style="grid-column:2;grid-row:1/-1;" title="拖动调整列宽（双击重置）"></div>');
       if (visible.length > 2) {
-        paneHtmls.push('<div class="pane-resizer pane-resizer-h" data-pane-resizer="grid-row" style="grid-row:2;grid-column:1/-1;" title="Drag to resize rows (double-click to reset)"></div>');
+        paneHtmls.push('<div class="pane-resizer pane-resizer-h" data-pane-resizer="grid-row" style="grid-row:2;grid-column:1/-1;" title="拖动调整行高（双击重置）"></div>');
       }
       ws.innerHTML = paneHtmls.join('');
       attachWorkspaceResizer(
@@ -1667,7 +1735,7 @@
   function buildBaudSelectHtml(s) {
     const cur = Number(s.config.baudRate || 115200);
     const list = BAUD_OPTIONS.includes(cur) ? BAUD_OPTIONS : [...BAUD_OPTIONS, cur].sort((a, b) => a - b);
-    return `<select class="pane-baud-select" data-pane-baud="${escapeHtml(s.id)}" title="Switch baud rate on the fly">
+    return `<select class="pane-baud-select" data-pane-baud="${escapeHtml(s.id)}" title="动态切换波特率">
       ${list.map((b) => `<option value="${b}" ${b === cur ? 'selected' : ''}>${b}</option>`).join('')}
     </select>`;
   }
@@ -1688,53 +1756,53 @@
         <div class="term-head">
           <div class="term-title-group">
             <span class="s-dot ${escapeHtml(s.status)}" data-dot="${escapeHtml(s.id)}"></span>
-            <span class="type-badge ${isSerial ? 'serial' : 'telnet'}">${isSerial ? 'SERIAL' : 'TELNET'}</span>
+            <span class="type-badge ${isSerial ? 'serial' : 'telnet'}">${isSerial ? '串口' : 'Telnet'}</span>
             <span class="term-name">${escapeHtml(s.name)}</span>
             <span class="term-endpoint">${escapeHtml(endpoint)}</span>
             ${isSerial ? buildBaudSelectHtml(s) : ''}
           </div>
           <div class="term-tools">
-            <button class="btn btn-xs ${isDown ? 'btn-warn' : 'btn-secondary'}" data-toggle-conn="${escapeHtml(s.id)}" title="${isDown ? 'Reconnect port (or press Enter in terminal)' : 'Temporarily disconnect & release port (keeps tab & logs)'}">${isDown ? 'Connect' : 'Disconnect'}</button>
-            <select class="pane-baud-select" data-rx-mode="${escapeHtml(s.id)}" title="Receive display format: Text / HEX / HEX+ASCII Dump">
+            <button class="btn btn-xs ${isDown ? 'btn-warn' : 'btn-secondary'}" data-toggle-conn="${escapeHtml(s.id)}" title="${isDown ? '重连端口（或在终端按 Enter）' : '临时断开并释放端口（保留标签页与日志）'}">${isDown ? '连接' : '断开'}</button>
+            <select class="pane-baud-select" data-rx-mode="${escapeHtml(s.id)}" title="接收显示格式：文本 / HEX / HEX+ASCII">
               <option value="text" ${rxMode === 'text' ? 'selected' : ''}>TXT</option>
               <option value="hex" ${rxMode === 'hex' ? 'selected' : ''}>HEX</option>
               <option value="dump" ${rxMode === 'dump' ? 'selected' : ''}>HEX+ASCII</option>
             </select>
-            <button class="btn btn-xs btn-ghost" data-open-hl="${escapeHtml(s.id)}" title="Custom Keyword Regex Highlighting">HL</button>
-            <button class="btn btn-xs btn-ghost" data-open-xfer="${escapeHtml(s.id)}" title="XMODEM / YMODEM / ZMODEM Serial File Transfer">File</button>
-            <input class="term-search" data-filter="${escapeHtml(s.id)}" type="text" placeholder="Filter..." value="${escapeHtml(filterVal)}" />
-            <button class="btn btn-xs btn-ghost" data-quote="${escapeHtml(s.id)}" title="Quote selected text (or recent logs) to AI Chat">Quote</button>
-            <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="Raw mode: send every keystroke immediately (U-Boot/vi/menuconfig)">Raw</button>
-            <button class="btn btn-xs ${showTs ? 'btn-secondary' : 'btn-ghost'}" data-ts="${escapeHtml(s.id)}" title="Toggle millisecond timestamps (HH:mm:ss.SSS)">Time</button>
-            <button class="btn btn-xs btn-ghost" data-export="${escapeHtml(s.id)}" title="Export log">Export</button>
-            <button class="btn btn-xs btn-ghost" data-clear="${escapeHtml(s.id)}" title="Clear log">Clear</button>
-            <button class="btn btn-xs btn-ghost pane-close-btn" data-close-pane="${escapeHtml(s.id)}" title="Close session tab">&times;</button>
+            <button class="btn btn-xs btn-ghost" data-open-hl="${escapeHtml(s.id)}" title="自定义关键词正则高亮">HL</button>
+            <button class="btn btn-xs btn-ghost" data-open-xfer="${escapeHtml(s.id)}" title="XMODEM / YMODEM / ZMODEM 串口文件传输">文件</button>
+            <input class="term-search" data-filter="${escapeHtml(s.id)}" type="text" placeholder="筛选…" value="${escapeHtml(filterVal)}" />
+            <button class="btn btn-xs btn-ghost" data-quote="${escapeHtml(s.id)}" title="将选中文本（或最近日志）引用到 AI 对话">引用</button>
+            <button class="btn btn-xs ${isRaw ? 'btn-primary' : 'btn-ghost'}" data-raw="${escapeHtml(s.id)}" title="原始模式：立即发送每次按键（适用于 U-Boot/vi/menuconfig）">原始</button>
+            <button class="btn btn-xs ${showTs ? 'btn-secondary' : 'btn-ghost'}" data-ts="${escapeHtml(s.id)}" title="切换毫秒时间戳（HH:mm:ss.SSS）">时间戳</button>
+            <button class="btn btn-xs btn-ghost" data-export="${escapeHtml(s.id)}" title="导出日志">导出</button>
+            <button class="btn btn-xs btn-ghost" data-clear="${escapeHtml(s.id)}" title="清空日志">清空</button>
+            <button class="btn btn-xs btn-ghost pane-close-btn" data-close-pane="${escapeHtml(s.id)}" title="关闭会话标签页">&times;</button>
           </div>
         </div>
         <div class="xterm-host" data-xterm="${escapeHtml(s.id)}"></div>
         <form class="term-input-bar" data-form="${escapeHtml(s.id)}">
-          <select class="term-select-sm" data-eol="${escapeHtml(s.id)}" title="Line ending">
+          <select class="term-select-sm" data-eol="${escapeHtml(s.id)}" title="换行符">
             <option value="\r\n">CRLF</option>
             <option value="\n">LF</option>
             <option value="\r">CR</option>
-            <option value="">None</option>
+            <option value="">无</option>
           </select>
-          <label class="hex-toggle" title="Send as raw hex bytes">
+          <label class="hex-toggle" title="以原始 HEX 字节发送">
             <input type="checkbox" data-hex="${escapeHtml(s.id)}" /> HEX
           </label>
-          <button type="button" class="btn btn-xs btn-secondary" data-ctrlc="${escapeHtml(s.id)}" title="Send Ctrl+C">^C</button>
-          <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="Click terminal above to type directly (Enter to reconnect if disconnected)..." autocomplete="off" />
-          <button type="button" class="btn btn-xs ${per.active ? 'btn-primary' : 'btn-ghost'}" data-repeat-toggle="${escapeHtml(s.id)}" title="Periodic / Auto-Repeat Send">↻</button>
-          <button type="button" class="btn btn-xs btn-ghost" data-save-macro="${escapeHtml(s.id)}" title="Save current (or last sent) command as a Quick Macro">★</button>
-          <button type="submit" class="btn btn-xs btn-primary">Send</button>
+          <button type="button" class="btn btn-xs btn-secondary" data-ctrlc="${escapeHtml(s.id)}" title="发送 Ctrl+C">^C</button>
+          <input class="term-input" data-input="${escapeHtml(s.id)}" type="text" placeholder="点击上方终端可直接输入（断开时按 Enter 重连）…" autocomplete="off" />
+          <button type="button" class="btn btn-xs ${per.active ? 'btn-primary' : 'btn-ghost'}" data-repeat-toggle="${escapeHtml(s.id)}" title="周期 / 自动重复发送">↻</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-save-macro="${escapeHtml(s.id)}" title="将当前（或最后发送的）命令保存为快捷宏">★</button>
+          <button type="submit" class="btn btn-xs btn-primary">发送</button>
         </form>
         <div class="term-repeat-bar ${repeatOpen ? '' : 'hidden'} ${per.active ? 'active' : ''}" data-repeat-bar="${escapeHtml(s.id)}">
-          <span>Auto-Repeat every</span>
+          <span>自动重复间隔</span>
           <input type="number" class="repeat-num-input" data-repeat-ms="${escapeHtml(s.id)}" value="${Number(per.intervalMs || 1000)}" min="50" max="3600000" step="100" />
-          <span>ms · Max</span>
-          <input type="number" class="repeat-num-input" data-repeat-max="${escapeHtml(s.id)}" value="${Number(per.maxCount || 0)}" min="0" max="100000" title="0 = infinite" />
-          <button type="button" class="btn btn-xs ${per.active ? 'btn-danger' : 'btn-primary'}" data-repeat-run="${escapeHtml(s.id)}">${per.active ? '■ Stop' : '▶ Start'}</button>
-          <span class="repeat-badge ${per.active ? 'running' : ''}" data-repeat-status="${escapeHtml(s.id)}">${per.active ? `Sent: ${per.sentCount || 0}` : 'Idle'}</span>
+          <span>毫秒 · 最大次数</span>
+          <input type="number" class="repeat-num-input" data-repeat-max="${escapeHtml(s.id)}" value="${Number(per.maxCount || 0)}" min="0" max="100000" title="0 = 无限" />
+          <button type="button" class="btn btn-xs ${per.active ? 'btn-danger' : 'btn-primary'}" data-repeat-run="${escapeHtml(s.id)}">${per.active ? '■ 停止' : '▶ 开始'}</button>
+          <span class="repeat-badge ${per.active ? 'running' : ''}" data-repeat-status="${escapeHtml(s.id)}">${per.active ? `已发送： ${per.sentCount || 0}` : '空闲'}</span>
         </div>
       </section>
     `;
@@ -1755,11 +1823,11 @@
     const toggleBtn = document.querySelector(`[data-toggle-conn="${sessionId}"]`);
     if (toggleBtn) {
       const isDown = s.status === 'disconnected' || s.status === 'paused' || s.status === 'error';
-      toggleBtn.textContent = isDown ? 'Connect' : 'Disconnect';
+      toggleBtn.textContent = isDown ? '连接' : '断开';
       toggleBtn.className = `btn btn-xs ${isDown ? 'btn-warn' : 'btn-secondary'}`;
       toggleBtn.title = isDown
-        ? 'Reconnect port (or press Enter in terminal)'
-        : 'Temporarily disconnect & release port (keeps tab & logs)';
+        ? '重连端口（或在终端按 Enter）'
+        : '临时断开并释放端口（保留标签页与日志）';
     }
     const baudSel = document.querySelector(`[data-pane-baud="${sessionId}"]`);
     if (baudSel && s.config?.baudRate) {
@@ -1775,14 +1843,14 @@
     }
     const repRun = document.querySelector(`[data-repeat-run="${sessionId}"]`);
     if (repRun) {
-      repRun.textContent = per.active ? '■ Stop' : '▶ Start';
+      repRun.textContent = per.active ? '■ 停止' : '▶ 开始';
       repRun.className = `btn btn-xs ${per.active ? 'btn-danger' : 'btn-primary'}`;
     }
     const repBadge = document.querySelector(`[data-repeat-status="${sessionId}"]`);
     if (repBadge) {
       repBadge.textContent = per.active
-        ? `Sent: ${per.sentCount || 0}${per.maxCount > 0 ? `/${per.maxCount}` : ''}`
-        : 'Idle';
+        ? `已发送： ${per.sentCount || 0}${per.maxCount > 0 ? `/${per.maxCount}` : ''}`
+        : '空闲';
       repBadge.classList.toggle('running', Boolean(per.active));
     }
   }
@@ -1819,7 +1887,7 @@
   async function disconnectSession(sessionId) {
     try {
       await api(`/api/sessions/${sessionId}/disconnect`, { method: 'POST' });
-      toast('Port released (disconnected) — press Enter or Connect to resume');
+      toast('端口已释放（已断开）——按 Enter 或点击连接继续');
     } catch (err) {
       toast(err.message, true);
     }
@@ -1828,7 +1896,7 @@
   async function reconnectSession(sessionId) {
     try {
       await api(`/api/sessions/${sessionId}/reconnect`, { method: 'POST' });
-      toast('Reconnecting...');
+      toast('正在重连…');
     } catch (err) {
       toast(err.message, true);
     }
@@ -1890,7 +1958,7 @@
       if (s?.periodic?.active) {
         try {
           await api(`/api/sessions/${sessionId}/periodic/stop`, { method: 'POST' });
-          toast('Periodic send stopped');
+          toast('周期发送已停止');
         } catch (err) {
           toast(err.message, true);
         }
@@ -1899,7 +1967,7 @@
       const inp = pane.querySelector(`[data-input="${sessionId}"]`);
       const hist = state.cmdHistory.get(sessionId) || [];
       const data = (inp?.value || '').length > 0 ? inp.value : hist[hist.length - 1] || '';
-      if (!data) return toast('Enter a command in the input box first', true);
+      if (!data) return toast('请先在输入框中输入命令', true);
       const intervalMs = Number(pane.querySelector(`[data-repeat-ms="${sessionId}"]`)?.value || 1000);
       const maxCount = Number(pane.querySelector(`[data-repeat-max="${sessionId}"]`)?.value || 0);
       const lineEnding = pane.querySelector(`[data-eol="${sessionId}"]`)?.value ?? '\r\n';
@@ -1909,7 +1977,7 @@
           method: 'POST',
           body: JSON.stringify({ data, intervalMs, maxCount, lineEnding, hex }),
         });
-        toast(`Auto-repeat started (${intervalMs}ms)`);
+          toast(`自动重复已启动（每 ${intervalMs} 毫秒）`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -1926,7 +1994,7 @@
           method: 'POST',
           body: JSON.stringify({ baudRate }),
         });
-        toast(`Switched baud rate to ${baudRate}`);
+        toast(`波特率已切换为 ${baudRate}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -1949,7 +2017,7 @@
       e.currentTarget.className = `btn btn-xs ${next ? 'btn-primary' : 'btn-ghost'}`;
       if (next) state.paneDrafts.set(sessionId, '');
       state.xtermMap.get(sessionId)?.term.focus();
-      toast(next ? 'Raw TTY mode ON (Tab/Enter/Arrows direct)' : 'Line mode ON (local edit + Enter)');
+      toast(next ? '原始 TTY 模式开启（Tab/Enter/方向键直通）' : '行模式开启（本地编辑 + Enter 发送）');
     });
 
     pane.querySelector(`[data-ts="${sessionId}"]`)?.addEventListener('click', (e) => {
@@ -2093,7 +2161,7 @@
       banner.classList.remove('hidden');
       banner.innerHTML = `
         <div class="global-alert-info">
-          <span class="global-alert-title">HIGH-RISK COMMAND BLOCKED — Approval Required (${escapeHtml(g.channel)})</span>
+          <span class="global-alert-title">高危命令已拦截——需要审批（${escapeHtml(g.channel)})</span>
           <span style="font-size:12px;">
             <code class="guard-cmd-chip">${escapeHtml(g.command)}</code>
             <span class="muted" style="margin-left:6px;">${escapeHtml(g.reason)}</span>
@@ -2103,9 +2171,9 @@
           <label class="guard-always-label" title="勾选后，后续同类烧录/验证指令将自动允许，不再重复弹窗确认">
             <input id="guard-always-allow" type="checkbox" /> 默认允许此类操作
           </label>
-          <input id="guard-reply-note" type="text" placeholder="Optional note..." />
-          <button id="btn-guard-allow" class="btn btn-sm btn-danger">Allow &amp; Execute</button>
-          <button id="btn-guard-reject" class="btn btn-sm btn-secondary">Reject</button>
+          <input id="guard-reply-note" type="text" placeholder="可选备注…" />
+          <button id="btn-guard-allow" class="btn btn-sm btn-danger">允许并执行</button>
+          <button id="btn-guard-reject" class="btn btn-sm btn-secondary">拒绝</button>
         </div>
       `;
       $('#btn-guard-allow').addEventListener('click', async () => {
@@ -2115,7 +2183,7 @@
           method: 'POST',
           body: JSON.stringify({ approved: true, alwaysAllow, note }),
         });
-        toast(alwaysAllow ? '已允许并设为默认允许此类操作' : 'Command approved and executing');
+        toast(alwaysAllow ? '已允许并设为默认允许此类操作' : '命令已批准并开始执行');
       });
       $('#btn-guard-reject').addEventListener('click', async () => {
         const note = $('#guard-reply-note').value;
@@ -2123,7 +2191,7 @@
           method: 'POST',
           body: JSON.stringify({ approved: false, note }),
         });
-        toast('Dangerous command rejected');
+        toast('已拒绝危险命令');
       });
     } else {
       banner.classList.add('hidden');
@@ -2142,7 +2210,7 @@
             <div class="activity-item" style="border-left:3px solid ${g.status === 'approved' ? 'var(--warn-color)' : 'var(--err-color)'};">
               <div class="block-head">
                 <code style="font-size:11px;color:#ffd5d5;">${escapeHtml(g.command)}</code>
-                <span class="badge ${g.status === 'pending' ? 'err' : g.status === 'approved' ? 'warn' : ''}">${escapeHtml(g.status)}</span>
+                <span class="badge ${g.status === 'pending' ? 'err' : g.status === 'approved' ? 'warn' : ''}">${escapeHtml(zhStatus(g.status))}</span>
               </div>
               <div class="muted" style="margin-top:3px;">${escapeHtml(g.reason)}</div>
             </div>
@@ -2163,13 +2231,13 @@
       banner.classList.remove('hidden');
       banner.innerHTML = `
         <div class="global-alert-info">
-          <span class="global-alert-title">AI Needs Your Action: ${escapeHtml(p.title)}</span>
+          <span class="global-alert-title">AI 需要你执行操作：${escapeHtml(p.title)}</span>
           <span style="font-size:12px;">${escapeHtml(p.instruction)}</span>
         </div>
         <div class="global-alert-actions">
-          <input id="prompt-reply-note" type="text" placeholder="Optional note for AI (e.g. Pressed RST)" />
-          <button id="btn-prompt-continue" class="btn btn-sm btn-warn">Done / Continue Debugging</button>
-          <button id="btn-prompt-cancel" class="btn btn-sm btn-ghost">Cancel</button>
+          <input id="prompt-reply-note" type="text" placeholder="给 AI 的备注（可选，例如：已按 RST）" />
+          <button id="btn-prompt-continue" class="btn btn-sm btn-warn">完成 / 继续调试</button>
+          <button id="btn-prompt-cancel" class="btn btn-sm btn-ghost">取消</button>
         </div>
       `;
       $('#btn-prompt-continue').addEventListener('click', async () => {
@@ -2178,7 +2246,7 @@
           method: 'POST',
           body: JSON.stringify({ status: 'completed', note }),
         });
-        toast('Sent confirmation to AI');
+        toast('已向 AI 发送确认');
       });
       $('#btn-prompt-cancel').addEventListener('click', async () => {
         await api(`/api/prompts/${p.id}/resolve`, {
@@ -2193,7 +2261,7 @@
 
     const hist = $('#prompts-history-list');
     if (state.prompts.length === 0) {
-      hist.innerHTML = '<div class="muted">No AI handoff prompts yet.</div>';
+      hist.innerHTML = '<div class="muted">暂无 AI 人工交接提醒。</div>';
     } else {
       hist.innerHTML = state.prompts
         .slice(0, 20)
@@ -2202,10 +2270,10 @@
           <div class="activity-item">
             <div class="block-head">
               <strong>${escapeHtml(p.title)}</strong>
-              <span class="badge ${p.status === 'pending' ? 'warn' : p.status === 'completed' ? 'ok' : ''}">${escapeHtml(p.status)}</span>
+              <span class="badge ${p.status === 'pending' ? 'warn' : p.status === 'completed' ? 'ok' : ''}">${escapeHtml(zhStatus(p.status))}</span>
             </div>
             <div class="muted" style="margin-top:3px;">${escapeHtml(p.instruction)}</div>
-            ${p.responseNote ? `<div style="margin-top:4px;color:var(--user-color);font-size:11px;">User: ${escapeHtml(p.responseNote)}</div>` : ''}
+            ${p.responseNote ? `<div style="margin-top:4px;color:var(--user-color);font-size:11px;">用户：${escapeHtml(p.responseNote)}</div>` : ''}
           </div>
         `
         )
@@ -2235,7 +2303,7 @@
           lanRow.classList.remove('hidden');
           lanEl.textContent = info.bindAll
             ? net.map((n) => n.url).join(' , ')
-            : `${net[0].url} (start with HOST=0.0.0.0 for WSL/LAN)`;
+            : `${net[0].url} （WSL/局域网请用 HOST=0.0.0.0 启动）`;
         } else {
           lanRow.classList.add('hidden');
         }
@@ -2253,7 +2321,7 @@
   function renderMcpActivity() {
     const el = $('#mcp-activity-list');
     if (!state.mcpActivity || state.mcpActivity.length === 0) {
-      el.innerHTML = '<div class="muted">Waiting for Codex / Antigravity / DeepSeek Harness MCP calls...</div>';
+      el.innerHTML = '<div class="muted">等待 Codex / Antigravity / DeepSeek Harness 的 MCP 调用…</div>';
       return;
     }
     el.innerHTML = state.mcpActivity
@@ -2277,7 +2345,7 @@
     if (state.jobs.length > 0 && !$('#job-output').textContent) {
       const latest = state.jobs[0];
       $('#job-output').textContent = latest.output || '';
-      $('#job-status-badge').textContent = latest.status === 'success' ? 'Last OK' : 'Last Fail';
+      $('#job-status-badge').textContent = latest.status === 'success' ? '最近成功' : '最近失败';
       $('#job-status-badge').className = `badge ${latest.status === 'success' ? 'ok' : 'err'}`;
     }
   }
@@ -2313,8 +2381,8 @@
         method: 'POST',
         body: JSON.stringify({ sessionId: state.activeSessionId }),
       });
-      if (res.ok) toast('Build + Flash + Verify PASSED');
-      else toast(`Verify stopped at ${res.stage}`, true);
+      if (res.ok) toast('构建 + 烧录 + 验证 通过');
+      else toast(`验证停止于 ${res.stage}`, true);
       if (res.analysis) renderDiagnostics(res.analysis);
     } catch (err) {
       toast(err.message, true);
@@ -2323,7 +2391,7 @@
 
   // ===== Diagnostics & Crash Symbolizer =====
   async function runDiagnostics() {
-    if (!state.activeSessionId) return toast('Open a session first', true);
+    if (!state.activeSessionId) return toast('请先打开一个会话', true);
     switchInspectorTab('diag');
     try {
       const res = await api(`/api/sessions/${state.activeSessionId}/analyze`);
@@ -2342,11 +2410,11 @@
         : res.health === 'warning'
           ? 'var(--warn-color)'
           : 'var(--err-color)';
-    sum.innerHTML = `<strong style="color:${color};text-transform:uppercase;">${escapeHtml(res.health)}</strong> — ${escapeHtml(res.summary)}`;
+    sum.innerHTML = `<strong style="color:${color};text-transform:uppercase;">${escapeHtml(zhStatus(res.health, res.health))}</strong> — ${escapeHtml(zhDiagSummary(res.summary))}`;
 
     const list = $('#diag-findings');
     if (!res.findings || res.findings.length === 0) {
-      list.innerHTML = '<div class="muted">No faults, panics, or error patterns found.</div>';
+      list.innerHTML = '<div class="muted">未发现故障、panic 或错误模式。</div>';
       return;
     }
     list.innerHTML = res.findings
@@ -2363,9 +2431,9 @@
   }
 
   async function runSymbolize() {
-    if (!state.activeSessionId) return toast('Open a session first', true);
+    if (!state.activeSessionId) return toast('请先打开一个会话', true);
     const outEl = $('#sym-results');
-    outEl.innerHTML = '<div class="muted">Decoding addresses with addr2line...</div>';
+    outEl.innerHTML = '<div class="muted">正在用 addr2line 解析地址…</div>';
     try {
       const res = await api('/api/symbolize', {
         method: 'POST',
@@ -2378,7 +2446,7 @@
       state.lastSym = res;
       if (!res.ok) {
         const extra = res.addresses?.length
-          ? `<div class="finding-line">Extracted addrs: ${escapeHtml(res.addresses.join(', '))}</div>`
+          ? `<div class="finding-line">提取的地址：${escapeHtml(res.addresses.join(', '))}</div>`
           : '';
         outEl.innerHTML = `<div class="finding-item warning"><div class="finding-title">${escapeHtml(res.reason)}</div>${extra}</div>`;
         return;
@@ -2411,18 +2479,18 @@
     if (!content || !String(content).trim()) return;
     state.chat.pendingQuotes.push({
       id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      label: String(label || 'Context'),
+      label: String(label || '上下文'),
       content: String(content).trim(),
     });
     renderChatQuotes();
     switchInspectorTab('chat');
     $('#chat-input')?.focus();
-    toast(`Quoted "${label}" to AI Chat`);
+    toast(`已引用 "${label}" 到 AI 对话`);
   }
 
   function quoteSessionToChat(sessionId) {
     const sid = sessionId || state.activeSessionId;
-    if (!sid) return toast('Open a terminal session first', true);
+    if (!sid) return toast('请先打开终端会话', true);
     const s = state.sessions.get(sid);
     const inst = state.xtermMap.get(sid);
     const selected = inst?.term?.hasSelection() ? inst.term.getSelection().trim() : '';
@@ -2433,19 +2501,19 @@
       return;
     }
     const entries = (state.buffers.get(sid) || []).slice(-40);
-    if (entries.length === 0) return toast('No terminal output to quote yet', true);
+    if (entries.length === 0) return toast('暂无可引用的终端输出', true);
     const text = entries
       .map((e) => `[${formatTimeMs(e.ts, e.tsStr)}] ${stripAnsi(e.text)}`)
       .join('')
       .trim();
-    addQuoteToChat({ label: `${s?.name || sid} · recent ${entries.length}`, content: text });
+    addQuoteToChat({ label: `${s?.name || sid} · 最近 ${entries.length}`, content: text });
   }
 
   function renderChatQuotes() {
     const el = $('#chat-quotes');
     if (!el) return;
     if (state.chat.pendingQuotes.length === 0) {
-      el.innerHTML = '<span class="muted" style="font-size:10px;">Select terminal output to quote context…</span>';
+      el.innerHTML = '<span class="muted" style="font-size:10px;">选择终端输出以引用上下文…</span>';
       return;
     }
     el.innerHTML = state.chat.pendingQuotes
@@ -2453,7 +2521,7 @@
         (q) => `
         <span class="quote-chip" title="${escapeHtml(q.content.slice(0, 400))}">
           <span>@${escapeHtml(q.label)}</span>
-          <button type="button" data-rm-quote="${escapeHtml(q.id)}" title="Remove quote">&times;</button>
+          <button type="button" data-rm-quote="${escapeHtml(q.id)}" title="移除引用">&times;</button>
         </span>
       `
       )
@@ -2470,20 +2538,20 @@
     const sel = $('#chat-model-select');
     if (!sel) return;
     const prov = state.chat.providers?.[providerId];
-    const models = prov?.models || [{ id: '', label: 'Auto (CLI default)' }];
+    const models = prov?.models || [{ id: '', label: '自动（CLI 默认）' }];
     const hasSelected = models.some((m) => m.id === selectedModel);
     const list =
       selectedModel && !hasSelected
-        ? [...models, { id: selectedModel, label: `${selectedModel} (custom)` }]
+        ? [...models, { id: selectedModel, label: `${selectedModel}（自定义）` }]
         : models;
 
     sel.innerHTML =
       list
         .map(
           (m) =>
-            `<option value="${escapeHtml(m.id)}" ${m.id === (selectedModel || '') ? 'selected' : ''}>${escapeHtml(m.label)}</option>`
+            `<option value="${escapeHtml(m.id)}" ${m.id === (selectedModel || '') ? 'selected' : ''}>${escapeHtml(zhChatLabel(m.label))}</option>`
         )
-        .join('') + `<option value="__custom__">Custom model…</option>`;
+        .join('') + `<option value="__custom__">自定义模型…</option>`;
   }
 
   function renderChatStatus() {
@@ -2495,10 +2563,10 @@
     const dshCls = p.dsh?.available ? 'ok' : 'miss';
     const linkedList = ['agy', 'codex', 'dsh'].filter((k) => p.mcpLinked?.[k]);
     bar.innerHTML = `
-      <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${p.agy?.available ? 'ready' : 'not found'}</span>
-      <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? 'ready' : 'not found'}</span>
-      <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? 'ready' : 'not found'}</span>
-      ${linkedList.length ? `<span class="cli-pill ok" title="Auto-linked MCP: ${escapeHtml(linkedList.join(', '))}">MCP linked (${escapeHtml(linkedList.join('/'))})</span>` : ''}
+      <span class="cli-pill ${agyCls}" title="${escapeHtml(p.agy?.binary || p.agy?.authHint || '')}">agy: ${p.agy?.available ? '可用' : '未找到'}</span>
+      <span class="cli-pill ${codexCls}" title="${escapeHtml(p.codex?.binary || p.codex?.authHint || '')}">codex: ${p.codex?.available ? '可用' : '未找到'}</span>
+      <span class="cli-pill ${dshCls}" title="${escapeHtml(p.dsh?.binary || p.dsh?.authHint || '')}">dsh: ${p.dsh?.available ? '可用' : '未找到'}</span>
+      ${linkedList.length ? `<span class="cli-pill ok" title="自动连接的 MCP：${escapeHtml(linkedList.join(', '))}">MCP 已连接 (${escapeHtml(linkedList.join('/'))})</span>` : ''}
     `;
 
     // Show WSL box when running on Windows with WSL distros
@@ -2508,7 +2576,7 @@
       wslBox.classList.remove('hidden');
       const dSel = $('#chat-wsl-distro');
       dSel.innerHTML =
-        `<option value="">Default WSL</option>` +
+        `<option value="">默认 WSL</option>` +
         (p.wsl.distros || []).map((d) => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join('');
       if (t) {
         $('#chat-use-wsl').checked = Boolean(t.useWsl);
@@ -2533,12 +2601,12 @@
     if (!t || !t.messages || t.messages.length === 0) {
       box.innerHTML = `
         <div class="chat-empty">
-          <div style="font-size:13px;color:var(--text);font-weight:600;">Direct Embedded AI Chat</div>
-          <div class="muted">Reuses your local Antigravity (agy), Codex (codex), or DeepSeek Harness (dsh) CLI. Highlight any terminal output to quote it here.</div>
+          <div style="font-size:13px;color:var(--text);font-weight:600;">嵌入式 AI 直连对话</div>
+          <div class="muted">复用本机的 Antigravity (agy)、Codex (codex) 或 DeepSeek Harness (dsh) CLI。选中任意终端输出即可引用到这里。</div>
           <div class="chat-quick-prompts">
-            <button type="button" class="chat-quick-btn" data-quick-prompt="Analyze the current serial logs, identify the root cause in the project code, fix it, rebuild/flash and verify boot.">⚡ Diagnose serial error, patch code &amp; verify</button>
-            <button type="button" class="chat-quick-btn" data-quick-prompt="Inspect the project build &amp; flash instructions (including any U-Boot/TFTP commands) and summarize how to build and flash this board.">🔍 Inspect project board, build &amp; U-Boot/TFTP flow</button>
-            <button type="button" class="chat-quick-btn" data-quick-prompt="Read the latest serial logs and check if there are any panics, watchdogs, or peripheral errors. Decode any crash backtrace with addr2line.">🩺 Analyze logs &amp; decode crash backtrace</button>
+            <button type="button" class="chat-quick-btn" data-quick-prompt="Analyze the current serial logs, identify the root cause in the project code, fix it, rebuild/flash and verify boot.">⚡ 诊断串口错误、修改代码并验证</button>
+            <button type="button" class="chat-quick-btn" data-quick-prompt="Inspect the project build &amp; flash instructions (including any U-Boot/TFTP commands) and summarize how to build and flash this board.">🔍 检查开发板与构建 / U-Boot/TFTP 流程</button>
+            <button type="button" class="chat-quick-btn" data-quick-prompt="Read the latest serial logs and check if there are any panics, watchdogs, or peripheral errors. Decode any crash backtrace with addr2line.">🩺 分析日志并解析崩溃回溯</button>
           </div>
         </div>
       `;
@@ -2568,9 +2636,9 @@
                 .join('')}</div>`
             : '';
         const headLeft = isUser
-          ? 'YOU'
+          ? '我'
           : `${(m.provider || 'ai').toUpperCase()}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
-        const statusStr = m.status === 'streaming' ? 'streaming…' : formatTimeMs(m.ts);
+        const statusStr = m.status === 'streaming' ? '生成中…' : formatTimeMs(m.ts);
         return `
           <div class="chat-msg ${isUser ? 'user' : 'assistant'} ${errCls}">
             <div class="chat-msg-head">
@@ -2579,7 +2647,7 @@
             </div>
             ${quotesHtml}
             ${toolsHtml}
-            <div data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || (m.status === 'streaming' ? 'Thinking…' : ''))}</div>
+            <div data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || (m.status === 'streaming' ? '思考中…' : ''))}</div>
           </div>
         `;
       })
@@ -2593,7 +2661,7 @@
       sel.innerHTML = state.chat.threads
         .map(
           (t) =>
-            `<option value="${escapeHtml(t.id)}" ${t.id === state.chat.activeThreadId ? 'selected' : ''}>${escapeHtml(t.title)} (${t.messages?.length || 0})</option>`
+            `<option value="${escapeHtml(t.id)}" ${t.id === state.chat.activeThreadId ? 'selected' : ''}>${escapeHtml(zhThreadTitle(t.title))} (${t.messages?.length || 0})</option>`
         )
         .join('');
     }
@@ -2687,7 +2755,7 @@
         $(upId).disabled = !res.parentPath;
         const list = $(listId);
         if (!res.directories || res.directories.length === 0) {
-          list.innerHTML = '<div class="muted" style="padding:6px 8px;">No subdirectories here.</div>';
+          list.innerHTML = '<div class="muted" style="padding:6px 8px;">此处没有子目录。</div>';
         } else {
           list.innerHTML = res.directories
             .map(
@@ -2739,7 +2807,7 @@
 
   async function scanPorts() {
     const sel = $('#serial-port-select');
-    sel.innerHTML = '<option>Scanning...</option>';
+    sel.innerHTML = '<option>扫描中…</option>';
     try {
       const res = await api('/api/ports');
       sel.innerHTML = (res.ports || [])
@@ -2749,7 +2817,7 @@
         )
         .join('');
     } catch (err) {
-      sel.innerHTML = '<option value="VIRTUAL://UART0">VIRTUAL://UART0 (Simulator)</option>';
+      sel.innerHTML = '<option value="VIRTUAL://UART0">VIRTUAL://UART0（模拟器）</option>';
       toast(err.message, true);
     }
   }
@@ -2777,7 +2845,7 @@
         method: 'POST',
         body: JSON.stringify({ projectId: e.target.value }),
       });
-      toast('Switched project');
+      toast('已切换项目');
     });
 
     $('#btn-new-project').addEventListener('click', () => openModal('modal-project'));
@@ -2850,7 +2918,7 @@
           });
           state.controlMode = res.mode || mode;
           renderControlMode();
-          toast(`Control mode: ${state.controlMode}`);
+          toast(`控制模式：${zhStatus(state.controlMode)}`);
         } catch (err) {
           toast(err.message, true);
         }
@@ -2928,7 +2996,7 @@
       saveConnHistory([]);
       renderConnHistory();
       renderWorkspace();
-      toast('Connection history cleared');
+      toast('已清空连接历史');
     });
 
     $('#btn-add-virtual-pair').addEventListener('click', async () => {
@@ -2938,7 +3006,7 @@
           body: JSON.stringify({ name: 'Edge Linux Telnet', host: '127.0.0.1', port: 2323, virtual: true }),
         });
         state.activeSessionId = s.id;
-        toast('Opened Virtual Edge Linux Telnet');
+        toast('已打开虚拟 Edge Linux Telnet');
       } catch (err) {
         toast(err.message, true);
       }
@@ -2956,20 +3024,20 @@
       const parts = [];
       if (state.lastDiag?.findings?.length) {
         parts.push(
-          'Diagnostics:\n' +
+          '诊断：\n' +
             state.lastDiag.findings.map((f) => `- [${f.severity}] ${f.title}: ${f.line}`).join('\n')
         );
       }
       if (state.lastSym?.frames?.length) {
         parts.push(
-          'Symbolized Crash Backtrace:\n' +
+          '符号化崩溃回溯：\n' +
             state.lastSym.frames.map((f) => `- ${f.address} ${f.symbol} (${f.location || f.raw})`).join('\n')
         );
       }
       if (parts.length === 0) {
         quoteSessionToChat(state.activeSessionId);
       } else {
-        addQuoteToChat({ label: 'Diag & Backtrace', content: parts.join('\n\n') });
+        addQuoteToChat({ label: '诊断与回溯', content: parts.join('\n\n') });
       }
     });
     $('#btn-symbolize').addEventListener('click', runSymbolize);
@@ -2993,7 +3061,7 @@
             model: $('#chat-model-select')?.value === '__custom__' ? '' : $('#chat-model-select')?.value || '',
           }),
         });
-        toast('Started new conversation');
+        toast('已开始新对话');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3004,7 +3072,7 @@
       if (!t) return;
       try {
         await api(`/api/chat/threads/${t.id}`, { method: 'DELETE' });
-        toast('Conversation deleted');
+        toast('已删除对话');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3030,7 +3098,7 @@
       if (!t) return;
       let model = e.target.value;
       if (model === '__custom__') {
-        const entered = window.prompt('Enter model ID (e.g. gemini-4-neon, gpt-5.4, o3):', t.model || '');
+        const entered = window.prompt('输入模型 ID（例如 gemini-4-neon、gpt-5.4、o3）：', t.model || '');
         if (entered === null) {
           renderChatModels(t.provider, t.model);
           return;
@@ -3055,7 +3123,7 @@
         });
         state.chat.providers = res.providers;
         renderChatAll();
-        toast('Re-scanned local agy/codex CLIs & linked MCP');
+        toast('已重新扫描本地 agy/codex/dsh CLI 并连接 MCP');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3095,7 +3163,7 @@
       const t = getActiveChatThread();
       if (!t) return;
       await api(`/api/chat/threads/${t.id}/stop`, { method: 'POST' }).catch(() => {});
-      toast('Stopped generation');
+      toast('已停止生成');
     });
 
     $('#btn-save-file').addEventListener('click', async () => {
@@ -3109,7 +3177,7 @@
             source: 'user',
           }),
         });
-        toast(`Saved ${state.selectedFilePath}`);
+        toast(`已保存 ${state.selectedFilePath}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3129,7 +3197,7 @@
             serverUrl: state.mcpInfo?.serverUrl || undefined,
           }),
         });
-        toast(`Linked DeepSeek Harness (${res.transport}) -> ${res.dshHome}`);
+        toast(`已接入 DeepSeek Harness (${res.transport}) -> ${res.dshHome}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3137,25 +3205,25 @@
 
     $('#btn-copy-dsh')?.addEventListener('click', () => {
       navigator.clipboard?.writeText($('#dsh-config-pre').textContent);
-      toast('Copied DeepSeek Harness YAML config');
+      toast('已复制 DeepSeek Harness YAML 配置');
     });
 
     $('#btn-copy-dsh-prompt')?.addEventListener('click', () => {
       const promptText = state.mcpInfo?.dshSelfInstallPrompt || '';
       if (promptText) {
         navigator.clipboard?.writeText(promptText);
-        toast('Copied self-install prompt — paste into DeepSeek Harness chat');
+        toast('已复制自安装提示词——请粘贴到 DeepSeek Harness 对话');
       }
     });
 
     $('#btn-copy-codex').addEventListener('click', () => {
       navigator.clipboard?.writeText($('#codex-config-pre').textContent);
-      toast('Copied Codex MCP config');
+      toast('已复制 Codex MCP 配置');
     });
 
     $('#btn-copy-antigravity').addEventListener('click', () => {
       navigator.clipboard?.writeText($('#antigravity-config-pre').textContent);
-      toast('Copied Antigravity MCP config');
+      toast('已复制 Antigravity MCP 配置');
     });
 
     $('#btn-test-prompt').addEventListener('click', async () => {
@@ -3164,8 +3232,8 @@
           method: 'POST',
           body: JSON.stringify({
             sessionId: state.activeSessionId,
-            title: 'Please press RST button on the board',
-            instruction: 'Hold BOOT, tap RST briefly to enter download mode, then click Done / Continue Debugging.',
+            title: '请按下开发板上的 RST 按键',
+            instruction: '按住 BOOT，短按 RST 进入下载模式，然后点击“完成 / 继续调试”。',
             wait: false,
           }),
         });
@@ -3197,7 +3265,7 @@
         });
         state.activeSessionId = s.id;
         closeModal('modal-serial');
-        toast(`Opened ${s.name} @ ${baudRate}`);
+        toast(`已打开 ${s.name} @ ${baudRate}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3217,7 +3285,7 @@
         });
         state.activeSessionId = s.id;
         closeModal('modal-telnet');
-        toast(`Opened ${s.name}`);
+        toast(`已打开 ${s.name}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3268,7 +3336,7 @@
         $('#form-project').reset();
         $('#folder-browser').classList.add('hidden');
         closeModal('modal-project');
-        toast('Project added and activated');
+        toast('项目已添加并激活');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3293,7 +3361,7 @@
           }),
         });
         closeModal('modal-settings');
-        toast('Settings saved');
+        toast('设置已保存');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3348,7 +3416,7 @@
     if (!stream) return;
     const list = state.timeline.events.filter(matchesTimelineFilter).slice(-800);
     if (list.length === 0) {
-      stream.innerHTML = '<div class="muted" style="padding:12px;">No merged timeline events match current filter yet.</div>';
+      stream.innerHTML = '<div class="muted" style="padding:12px;">当前筛选条件下暂无合并时间线事件。</div>';
       return;
     }
     stream.innerHTML = list.map(buildTimelineRowHtml).join('');
@@ -3360,18 +3428,18 @@
     if (!bar) return;
     const cores = state.timeline.cores || [];
     if (cores.length === 0) {
-      bar.innerHTML = '<span class="muted">Open 2+ Serial/Telnet sessions to align multi-core logs with millisecond clock offsets.</span>';
+      bar.innerHTML = '<span class="muted">打开 2 个以上串口/Telnet 会话，以毫秒级时钟偏移对齐多核日志。</span>';
       return;
     }
     bar.innerHTML =
-      '<span class="muted" style="margin-right:4px;">Clock Offsets (ms):</span>' +
+      '<span class="muted" style="margin-right:4px;">时钟偏移（毫秒）：</span>' +
       cores
         .map(
           (c) => `
           <span class="core-offset-chip">
             <span class="core-dot" style="background:${escapeHtml(c.color || '#2ea8a0')}"></span>
             <span>${escapeHtml(c.name)}</span>
-            <input type="number" class="core-offset-input" data-core-offset="${escapeHtml(c.sessionId)}" value="${Number(c.offsetMs || 0)}" step="10" title="Clock offset in ms for ${escapeHtml(c.name)}" />
+            <input type="number" class="core-offset-input" data-core-offset="${escapeHtml(c.sessionId)}" value="${Number(c.offsetMs || 0)}" step="10" title="时钟偏移（毫秒），会话：${escapeHtml(c.name)}" />
             <span>ms</span>
           </span>`
         )
@@ -3384,7 +3452,7 @@
             body: JSON.stringify({ sessionId: inp.dataset.coreOffset, offsetMs: Number(inp.value || 0) }),
           });
           await hydrateTimeline();
-          toast('Timeline clock offset updated');
+          toast('时间线时钟偏移已更新');
         } catch (err) {
           toast(err.message, true);
         }
@@ -3402,16 +3470,16 @@
     }
     box.classList.remove('hidden');
     if (!corr.clusters || corr.clusters.length === 0) {
-      box.innerHTML = `<div class="block-head"><strong>Cross-Core Correlation (±${corr.windowMs}ms)</strong><button id="btn-tl-close-corr" class="btn btn-xs btn-ghost">×</button></div><div class="muted">Zero error/critical clusters found on the timeline.</div>`;
+      box.innerHTML = `<div class="block-head"><strong>跨核关联 (±${corr.windowMs}ms)</strong><button id="btn-tl-close-corr" class="btn btn-xs btn-ghost">×</button></div><div class="muted">时间线上未发现错误/严重级别事件聚类。</div>`;
     } else {
       box.innerHTML =
-        `<div class="block-head" style="margin-bottom:4px;"><strong>Cross-Core Error Correlation (${corr.clusters.length} cluster(s), ±${corr.windowMs}ms)</strong><button id="btn-tl-close-corr" class="btn btn-xs btn-ghost">×</button></div>` +
+        `<div class="block-head" style="margin-bottom:4px;"><strong>跨核错误关联 (${corr.clusters.length} 个聚类，±${corr.windowMs}ms)</strong><button id="btn-tl-close-corr" class="btn btn-xs btn-ghost">×</button></div>` +
         corr.clusters
           .map(
             (cl, idx) => `
             <div style="margin-bottom:6px;padding:4px 6px;background:rgba(0,0,0,0.25);border-radius:4px;">
               <div><strong>#${idx + 1} [${escapeHtml(cl.anchor.coreName)}] ${escapeHtml(cl.anchor.tsStr)}</strong> — ${escapeHtml(cl.anchor.text)}</div>
-              <div class="muted" style="font-size:10px;">Involved cores: ${escapeHtml((cl.involvedCores || []).join(', '))}</div>
+              <div class="muted" style="font-size:10px;">涉及的核：${escapeHtml((cl.involvedCores || []).join(', '))}</div>
               ${(cl.events || [])
                 .slice(0, 8)
                 .map(
@@ -3447,19 +3515,19 @@
     ws.innerHTML = `
       <div class="timeline-shell">
         <div class="timeline-toolbar">
-          <strong style="font-size:12px;">Unified Multi-Core Timeline</strong>
+          <strong style="font-size:12px;">统一多核时间线</strong>
           <select id="tl-level-select" class="term-select-sm">
-            <option value="all" ${state.timeline.level === 'all' ? 'selected' : ''}>All Levels</option>
-            <option value="error" ${state.timeline.level === 'error' ? 'selected' : ''}>Errors / Critical</option>
-            <option value="warn" ${state.timeline.level === 'warn' ? 'selected' : ''}>Warn+</option>
-            <option value="ai" ${state.timeline.level === 'ai' ? 'selected' : ''}>AI Commands</option>
-            <option value="user" ${state.timeline.level === 'user' ? 'selected' : ''}>User Input</option>
+            <option value="all" ${state.timeline.level === 'all' ? 'selected' : ''}>全部级别</option>
+            <option value="error" ${state.timeline.level === 'error' ? 'selected' : ''}>错误 / 严重</option>
+            <option value="warn" ${state.timeline.level === 'warn' ? 'selected' : ''}>警告及以上</option>
+            <option value="ai" ${state.timeline.level === 'ai' ? 'selected' : ''}>AI 命令</option>
+            <option value="user" ${state.timeline.level === 'user' ? 'selected' : ''}>用户输入</option>
           </select>
-          <input id="tl-search-input" type="text" class="term-input" style="max-width:260px;" placeholder="Filter across all cores (regex)…" value="${escapeHtml(state.timeline.q || '')}" />
-          <button id="btn-tl-correlate" class="btn btn-xs btn-primary">Correlate Errors</button>
-          <button id="btn-tl-quote" class="btn btn-xs btn-secondary">Quote to AI</button>
-          <button id="btn-tl-refresh" class="btn btn-xs btn-ghost">↻ Refresh</button>
-          <button id="btn-tl-clear" class="btn btn-xs btn-ghost">Clear</button>
+          <input id="tl-search-input" type="text" class="term-input" style="max-width:260px;" placeholder="跨所有核筛选（正则）…" value="${escapeHtml(state.timeline.q || '')}" />
+          <button id="btn-tl-correlate" class="btn btn-xs btn-primary">关联错误</button>
+          <button id="btn-tl-quote" class="btn btn-xs btn-secondary">引用到 AI</button>
+          <button id="btn-tl-refresh" class="btn btn-xs btn-ghost">↻ 刷新</button>
+          <button id="btn-tl-clear" class="btn btn-xs btn-ghost">清空</button>
         </div>
         <div id="timeline-cores-bar" class="timeline-cores-bar"></div>
         <div id="timeline-correlate-box" class="timeline-correlate-box hidden"></div>
@@ -3497,8 +3565,8 @@
         .slice(-50)
         .map((e) => `[${e.tsStr}] [${e.coreName}] ${e.text}`)
         .join('\n');
-      if (!lines) return toast('No timeline events to quote', true);
-      addQuoteToChat({ label: 'Multi-Core Timeline', content: lines });
+      if (!lines) return toast('没有可引用的时间线事件', true);
+      addQuoteToChat({ label: '多核时间线', content: lines });
     });
 
     hydrateTimeline();
@@ -3517,7 +3585,7 @@
 
     const wf = state.workflow?.current;
     const curState = wf?.state || 'IDLE';
-    badge.textContent = curState;
+    badge.textContent = zhStatus(curState, curState);
     badge.className = `badge ${
       curState === 'PASSED' ? 'ok' : curState === 'FAILED' || curState === 'ABORTED' ? 'err' : curState === 'IDLE' ? '' : 'warn'
     }`;
@@ -3528,18 +3596,18 @@
       if (curState === 'PASSED') cls = 'done';
       else if (idx === activeIdx) cls = 'active';
       else if (activeIdx > idx) cls = 'done';
-      return `<div class="wf-step ${cls}">${phase}</div>`;
+      return `<div class="wf-step ${cls}">${zhStatus(phase, phase)}</div>`;
     }).join('');
 
     if (!wf) {
-      meta.textContent = 'No active workflow. Start a tracked loop or run an automated Build→Flash→Verify cycle.';
-      list.innerHTML = '<div class="muted">No state transitions yet.</div>';
+      meta.textContent = '当前没有工作流。可以启动一个受跟踪的闭环，或运行自动化的构建→烧录→验证循环。';
+      list.innerHTML = '<div class="muted">暂无状态转换。</div>';
       return;
     }
 
     meta.innerHTML = `
-      <div><strong>Goal:</strong> ${escapeHtml(wf.goal)}</div>
-      <div class="mono" style="font-size:10.5px;margin-top:2px;">Iter ${wf.iteration}/${wf.maxIterations} · Verify: ${escapeHtml(wf.verifyPattern || '(none)')}</div>
+      <div><strong>目标：</strong> ${escapeHtml(wf.goal)}</div>
+      <div class="mono" style="font-size:10.5px;margin-top:2px;">迭代 ${wf.iteration}/${wf.maxIterations} · 验证：${escapeHtml(wf.verifyPattern || '（无）')}</div>
       <div style="margin-top:2px;">${escapeHtml(wf.lastNote || '')}</div>
     `;
 
@@ -3549,7 +3617,7 @@
         (t) => `
         <div class="activity-item">
           <div class="activity-head">
-            <span class="mono">${escapeHtml(t.from)} → <strong>${escapeHtml(t.to)}</strong> (iter ${t.iteration})</span>
+            <span class="mono">${escapeHtml(zhStatus(t.from, t.from))} → <strong>${escapeHtml(zhStatus(t.to, t.to))}</strong> （迭代 ${t.iteration})</span>
             <span class="muted">${formatTimeMs(t.ts)}</span>
           </div>
           <div class="muted">${escapeHtml(t.note || '')}</div>
@@ -3581,12 +3649,12 @@
 
     const cur = list.find((p) => p.id === state.selectedProfileId);
     if (cur && meta) {
-      const regions = (cur.protectedRegions || []).map((r) => `${r.name} (${r.start}-${r.end})`).join(', ') || 'None';
+      const regions = (cur.protectedRegions || []).map((r) => `${r.name} (${r.start}-${r.end})`).join(', ') || '无';
       meta.innerHTML = `
-        <div><strong>Chip:</strong> ${escapeHtml(cur.chip)} · <strong>Baud:</strong> ${cur.defaultBaud}</div>
+        <div><strong>芯片：</strong> ${escapeHtml(cur.chip)} · <strong>波特率：</strong> ${cur.defaultBaud}</div>
         <div>${escapeHtml(cur.description || '')}</div>
-        <div class="mono" style="font-size:10px;margin-top:3px;">Build: ${escapeHtml(cur.buildCmd || '(AI auto)')} | Verify: ${escapeHtml(cur.verifyPattern || '—')}</div>
-        <div class="mono" style="font-size:10px;">Locked Flash: ${escapeHtml(regions)}</div>
+        <div class="mono" style="font-size:10px;margin-top:3px;">构建： ${escapeHtml(cur.buildCmd || '（AI 自动）')} | 验证： ${escapeHtml(cur.verifyPattern || '—')}</div>
+        <div class="mono" style="font-size:10px;">锁定 Flash： ${escapeHtml(regions)}</div>
       `;
     }
 
@@ -3594,8 +3662,8 @@
     if (sSel) {
       sSel.innerHTML =
         suites.length > 0
-          ? suites.map((su) => `<option value="${escapeHtml(su.id)}">${escapeHtml(su.name)} (${su.steps.length} steps)</option>`).join('')
-          : '<option value="">No suites in profile</option>';
+          ? suites.map((su) => `<option value="${escapeHtml(su.id)}">${escapeHtml(su.name)} (${su.steps.length} 步)</option>`).join('')
+          : '<option value="">此配置没有测试套件</option>';
       const activeSuite = suites[0];
       if (sDesc) sDesc.textContent = activeSuite ? activeSuite.description || '' : '';
     }
@@ -3610,7 +3678,7 @@
                   `<option value="${escapeHtml(s.id)}" ${s.id === state.activeSessionId ? 'selected' : ''}>${escapeHtml(s.name)}</option>`
               )
               .join('')
-          : '<option value="">No open session</option>';
+          : '<option value="">未打开会话</option>';
     }
   }
 
@@ -3619,7 +3687,7 @@
     if (!el) return;
     const latest = (state.testRuns || [])[0];
     if (!latest) {
-      el.innerHTML = '<div class="muted">Select a suite and click "Run Suite" to verify live hardware.</div>';
+      el.innerHTML = '<div class="muted">选择测试套件并点击“运行套件”以验证实际硬件。</div>';
       return;
     }
     const badgeCls = latest.status === 'running' ? 'warn' : latest.ok ? 'ok' : 'err';
@@ -3627,9 +3695,9 @@
       <div class="finding-item ${latest.ok ? 'info' : 'error'}" style="margin-bottom:6px;">
         <div class="block-head">
           <strong>${escapeHtml(latest.suiteName)}</strong>
-          <span class="badge ${badgeCls}">${escapeHtml(latest.status.toUpperCase())} ${latest.passed}/${latest.total}</span>
+          <span class="badge ${badgeCls}">${escapeHtml(zhStatus(latest.status, String(latest.status || '').toUpperCase()))} ${latest.passed}/${latest.total}</span>
         </div>
-        <div class="muted mono" style="font-size:10px;">Session: ${escapeHtml(latest.sessionName || latest.sessionId)} · ${latest.durationMs || 0}ms</div>
+        <div class="muted mono" style="font-size:10px;">会话： ${escapeHtml(latest.sessionName || latest.sessionId)} · ${latest.durationMs || 0}ms</div>
       </div>
     `;
     const stepsHtml = (latest.steps || [])
@@ -3653,17 +3721,17 @@
     const box = $('#sec-regions-list');
     if (!box) return;
     if (state.securityDraftRegions.length === 0) {
-      box.innerHTML = '<div class="muted">No protected flash regions configured.</div>';
+      box.innerHTML = '<div class="muted">未配置受保护的 Flash 区域。</div>';
       return;
     }
     box.innerHTML = state.securityDraftRegions
       .map(
         (r, i) => `
         <div class="region-row" data-region-idx="${i}">
-          <input type="text" data-rf="name" value="${escapeHtml(r.name || '')}" placeholder="Name" style="flex:1.2;" />
+          <input type="text" data-rf="name" value="${escapeHtml(r.name || '')}" placeholder="名称" style="flex:1.2;" />
           <input type="text" data-rf="start" value="${escapeHtml(r.start || '')}" placeholder="0x00000000" style="flex:1;" />
           <input type="text" data-rf="end" value="${escapeHtml(r.end || '')}" placeholder="0x00080000" style="flex:1;" />
-          <button type="button" class="btn btn-xs btn-ghost" data-rm-region="${i}" title="Remove">&times;</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-rm-region="${i}" title="移除">&times;</button>
         </div>`
       )
       .join('');
@@ -3689,7 +3757,7 @@
     state.securityDraftMode = mode;
     const pill = $('#btn-sec-mode-pill');
     if (pill) {
-      pill.textContent = mode === 'read_only' ? 'READ-ONLY' : mode === 'autonomous' ? 'AUTO' : 'SUPERVISED';
+      pill.textContent = mode === 'read_only' ? '只读' : mode === 'autonomous' ? '自动' : '受控模式';
       pill.className = `sec-pill mode-${mode}`;
     }
 
@@ -3717,7 +3785,7 @@
     if (!el) return;
     const list = state.audit || [];
     if (list.length === 0) {
-      el.innerHTML = '<div class="muted">No security audit events recorded yet.</div>';
+      el.innerHTML = '<div class="muted">暂无安全审计记录。</div>';
       return;
     }
     el.innerHTML = list
@@ -3728,7 +3796,7 @@
           <div class="activity-item">
             <div class="activity-head">
               <span class="mono">${escapeHtml(a.tool || a.category)}</span>
-              <span class="badge ${ok ? 'ok' : 'err'}">${escapeHtml(String(a.decision || '').toUpperCase())}</span>
+              <span class="badge ${ok ? 'ok' : 'err'}">${escapeHtml(zhStatus(a.decision, String(a.decision || '').toUpperCase()))}</span>
             </div>
             <div class="mono" style="font-size:10.5px;color:var(--text);">${escapeHtml(a.command || '')}</div>
             <div class="muted" style="font-size:10px;">${formatTimeMs(a.ts)} · ${escapeHtml(a.reason || '')}</div>
@@ -3743,7 +3811,7 @@
     $('#form-macro')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const cmd = $('#macro-cmd').value.trim();
-      if (!cmd) return toast('Command cannot be empty', true);
+      if (!cmd) return toast('命令不能为空', true);
       const firstLine = cmd.split(/\r?\n/).find((l) => l.trim()) || cmd;
       const label = $('#macro-label').value.trim() || firstLine.slice(0, 28);
       const eol = decodeMacroEol($('#macro-eol').value);
@@ -3761,7 +3829,7 @@
       try {
         await saveProjectMacros(macros);
         closeModal('modal-macro');
-        toast(editIdx >= 0 ? `Updated macro "${label}"` : `Added macro "${label}"`);
+        toast(editIdx >= 0 ? `已更新宏 "${label}"` : `已添加宏 "${label}"`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3775,7 +3843,7 @@
       try {
         await saveProjectMacros(macros);
         closeModal('modal-macro');
-        toast(`Deleted macro "${removed?.label || ''}"`);
+        toast(`已删除宏 "${removed?.label || ''}"`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3792,7 +3860,7 @@
         const res = await api('/api/workflow/start', {
           method: 'POST',
           body: JSON.stringify({
-            goal: $('#wf-goal-input').value.trim() || 'Debug active target and verify boot',
+            goal: $('#wf-goal-input').value.trim() || '调试当前目标并验证启动',
             verifyPattern: $('#wf-verify-input').value.trim(),
             maxIterations: Number($('#wf-max-iter').value || 3),
             sessionId: state.activeSessionId,
@@ -3800,7 +3868,7 @@
         });
         state.workflow.current = res;
         renderWorkflow();
-        toast('Closed-loop workflow started');
+        toast('闭环工作流已启动');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3808,7 +3876,7 @@
 
     $('#btn-wf-auto')?.addEventListener('click', async () => {
       try {
-        toast('Running automated Observe→Build→Flash→Verify cycle…');
+        toast('正在运行自动化 观察→构建→烧录→验证 循环…');
         const res = await api('/api/workflow/auto', {
           method: 'POST',
           body: JSON.stringify({
@@ -3819,7 +3887,7 @@
         });
         state.workflow.current = res;
         renderWorkflow();
-        toast(`Auto cycle finished: ${res.state}`, res.state !== 'PASSED');
+        toast(`自动循环完成：${zhStatus(res.state, res.state)}`, res.state !== 'PASSED');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3827,10 +3895,10 @@
 
     $('#btn-wf-stop')?.addEventListener('click', async () => {
       try {
-        const res = await api('/api/workflow/stop', { method: 'POST', body: JSON.stringify({ reason: 'Aborted from UI' }) });
+        const res = await api('/api/workflow/stop', { method: 'POST', body: JSON.stringify({ reason: '用户从界面中止' }) });
         state.workflow.current = res;
         renderWorkflow();
-        toast('Workflow aborted');
+        toast('工作流已中止');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3838,11 +3906,11 @@
 
     $('#btn-wf-quote')?.addEventListener('click', () => {
       const wf = state.workflow?.current;
-      if (!wf) return toast('No workflow to quote', true);
+      if (!wf) return toast('没有可引用的工作流', true);
       const text =
-        `Workflow Goal: ${wf.goal}\nState: ${wf.state} (iter ${wf.iteration}/${wf.maxIterations})\n` +
+        `工作流目标：${wf.goal}\n状态：${zhStatus(wf.state, wf.state)}（迭代 ${wf.iteration}/${wf.maxIterations})\n` +
         (wf.transitions || []).map((t) => `[${formatTimeMs(t.ts)}] ${t.from} -> ${t.to}: ${t.note}`).join('\n');
-      addQuoteToChat({ label: `Loop (${wf.state})`, content: text });
+      addQuoteToChat({ label: `闭环（${zhStatus(wf.state, wf.state)}）`, content: text });
     });
 
     // Board Profiles & Automated HIL Tests
@@ -3864,7 +3932,7 @@
           method: 'POST',
           body: JSON.stringify({ profileId: state.selectedProfileId }),
         });
-        toast(`Applied profile: ${res.profile.name}`);
+        toast(`已应用配置：${res.profile.name}`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3874,7 +3942,7 @@
       try {
         const suiteId = $('#test-suite-select')?.value;
         const sessionId = $('#test-session-select')?.value || state.activeSessionId;
-        toast('Running automated HIL test suite…');
+        toast('正在运行自动化 HIL 测试套件…');
         await api('/api/tests/run', {
           method: 'POST',
           body: JSON.stringify({
@@ -3890,14 +3958,14 @@
 
     $('#btn-test-quote-ai')?.addEventListener('click', () => {
       const latest = (state.testRuns || [])[0];
-      if (!latest) return toast('Run a test suite first', true);
+      if (!latest) return toast('请先运行一个测试套件', true);
       const lines = [
-        `HIL Test Suite: ${latest.suiteName} (${latest.status.toUpperCase()} ${latest.passed}/${latest.total})`,
+        `HIL 测试套件：${latest.suiteName} (${zhStatus(latest.status, latest.status.toUpperCase())} ${latest.passed}/${latest.total})`,
         ...(latest.steps || []).map(
-          (st) => `${st.passed ? 'PASS' : 'FAIL'} #${st.index} ${st.name}: ${st.detail}${st.outputSnippet ? `\n  Output: ${st.outputSnippet}` : ''}`
+          (st) => `${st.passed ? 'PASS' : 'FAIL'} #${st.index} ${st.name}: ${st.detail}${st.outputSnippet ? `\n  输出：${st.outputSnippet}` : ''}`
         ),
       ].join('\n');
-      addQuoteToChat({ label: `HIL Test (${latest.status})`, content: lines });
+      addQuoteToChat({ label: `HIL 测试（${zhStatus(latest.status, latest.status)}）`, content: lines });
     });
 
     // Security controls
@@ -3909,7 +3977,7 @@
     });
 
     $('#btn-add-region')?.addEventListener('click', () => {
-      state.securityDraftRegions.push({ name: 'Partition', start: '0x00000000', end: '0x00040000' });
+      state.securityDraftRegions.push({ name: '分区', start: '0x00000000', end: '0x00040000' });
       renderSecurityRegions();
     });
 
@@ -3942,7 +4010,7 @@
           if (newToken) localStorage.setItem('boardpilot_api_token', newToken);
           else localStorage.removeItem('boardpilot_api_token');
         }
-        toast(`Security policy saved (${state.securityDraftMode.toUpperCase()})`);
+        toast(`安全策略已保存（${zhStatus(state.securityDraftMode, state.securityDraftMode.toUpperCase())}）`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -3953,7 +4021,7 @@
         const res = await api('/api/security/audit?limit=60');
         state.audit = res.audit || [];
         renderAuditLog();
-        toast('Audit log refreshed');
+        toast('审计日志已刷新');
       } catch (err) {
         toast(err.message, true);
       }
@@ -3990,7 +4058,7 @@
           body: JSON.stringify({ highlights: cleaned }),
         });
         closeModal('modal-highlights');
-        toast(`Saved ${cleaned.length} highlight rule(s)`);
+        toast(`已保存 ${cleaned.length} 条高亮规则`);
       } catch (err) {
         toast(err.message, true);
       }
@@ -4022,7 +4090,7 @@
       if (!sid) return;
       try {
         await api(`/api/sessions/${sid}/transfer/cancel`, { method: 'POST' });
-        toast('Sent CAN cancel sequence');
+        toast('已发送 CAN 取消序列');
       } catch (err) {
         toast(err.message, true);
       }
@@ -4031,7 +4099,7 @@
     $('#form-transfer')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const sid = $('#xfer-session-id').value || state.activeSessionId;
-      if (!sid) return toast('No active session selected', true);
+      if (!sid) return toast('未选择活动会话', true);
       const direction = $('#xfer-direction').value;
       const protocol = $('#xfer-protocol').value;
       const preCmd = $('#xfer-pre-cmd').value.trim();
@@ -4041,7 +4109,7 @@
       startBtn.disabled = true;
       cancelBtn.classList.remove('hidden');
       $('#xfer-progress-wrap')?.classList.remove('hidden');
-      $('#xfer-progress-label').textContent = `Starting ${protocol.toUpperCase()} ${direction}…`;
+      $('#xfer-progress-label').textContent = `正在开始 ${protocol.toUpperCase()} ${zhStatus(direction, direction)}…`;
       $('#xfer-progress-stats').textContent = '0%';
       $('#xfer-bar-fill').style.width = '0%';
 
@@ -4052,14 +4120,14 @@
             method: 'POST',
             body: JSON.stringify({ protocol, filename, preCmd }),
           });
-          toast(`Received "${res.filename}" (${formatBytes(res.totalBytes)})`);
+          toast(`已接收 "${res.filename}" (${formatBytes(res.totalBytes)})`);
           refreshTransferDownloads();
         } else {
           const fileInput = $('#xfer-file-input');
           const filePath = $('#xfer-file-path').value.trim();
           const file = fileInput?.files?.[0] || null;
           if (!file && !filePath) {
-            throw new Error('Choose a local file or enter a server/project file path');
+            throw new Error('请选择本地文件，或输入服务器/项目文件路径');
           }
           const payload = { protocol, preCmd };
           if (file) {
@@ -4072,7 +4140,7 @@
             method: 'POST',
             body: JSON.stringify(payload),
           });
-          toast(`Sent "${res.filename}" (${formatBytes(res.totalBytes)}) via ${protocol.toUpperCase()}`);
+          toast(`已发送 "${res.filename}" (${formatBytes(res.totalBytes)}), 通过 ${protocol.toUpperCase()}`);
         }
       } catch (err) {
         toast(err.message, true);
@@ -4087,32 +4155,32 @@
     const box = $('#hl-rules-list');
     if (!box) return;
     if (state.highlightDraft.length === 0) {
-      box.innerHTML = '<div class="muted">No highlight rules. Click "+ Add Rule" to create one.</div>';
+      box.innerHTML = '<div class="muted">还没有高亮规则。点击“+ 添加规则”创建。</div>';
       return;
     }
     const colorOpts = [
-      ['red', 'Red'],
-      ['yellow', 'Yellow'],
-      ['green', 'Green'],
-      ['cyan', 'Cyan'],
-      ['blue', 'Blue'],
-      ['magenta', 'Magenta'],
-      ['bg-red', 'Red BG'],
-      ['bg-yellow', 'Yellow BG'],
-      ['bg-green', 'Green BG'],
-      ['bg-cyan', 'Cyan BG'],
+      ['red', '红色'],
+      ['yellow', '黄色'],
+      ['green', '绿色'],
+      ['cyan', '青色'],
+      ['blue', '蓝色'],
+      ['magenta', '品红'],
+      ['bg-red', '红底'],
+      ['bg-yellow', '黄底'],
+      ['bg-green', '绿底'],
+      ['bg-cyan', '青底'],
     ];
     box.innerHTML = state.highlightDraft
       .map(
         (r, i) => `
         <div class="hl-row" data-hl-idx="${i}">
-          <input type="checkbox" data-hl-f="enabled" ${r.enabled !== false ? 'checked' : ''} title="Enable rule" />
-          <input type="text" data-hl-f="pattern" value="${escapeHtml(r.pattern || '')}" placeholder="Keyword or regex (e.g. i2c|spi|ble)" />
+          <input type="checkbox" data-hl-f="enabled" ${r.enabled !== false ? 'checked' : ''} title="启用规则" />
+          <input type="text" data-hl-f="pattern" value="${escapeHtml(r.pattern || '')}" placeholder="关键词或正则（例如 i2c|spi|ble）" />
           <select data-hl-f="color">
             ${colorOpts.map(([v, lbl]) => `<option value="${v}" ${r.color === v ? 'selected' : ''}>${lbl}</option>`).join('')}
           </select>
-          <label class="hex-toggle" title="Bold"><input type="checkbox" data-hl-f="bold" ${r.bold ? 'checked' : ''} />B</label>
-          <button type="button" class="btn btn-xs btn-ghost" data-hl-rm="${i}" title="Remove rule">&times;</button>
+          <label class="hex-toggle" title="加粗"><input type="checkbox" data-hl-f="bold" ${r.bold ? 'checked' : ''} />B</label>
+          <button type="button" class="btn btn-xs btn-ghost" data-hl-rm="${i}" title="移除规则">&times;</button>
         </div>`
       )
       .join('');
@@ -4151,7 +4219,7 @@
         const idx = res.indexOf(',');
         resolve(idx >= 0 ? res.slice(idx + 1) : res);
       };
-      reader.onerror = () => reject(new Error('Failed to read selected file'));
+      reader.onerror = () => reject(new Error('读取所选文件失败'));
       reader.readAsDataURL(file);
     });
   }
@@ -4166,10 +4234,10 @@
     const fill = $('#xfer-bar-fill');
     const speedKb = ((p.speedBps || 0) / 1024).toFixed(1);
     if (lbl) {
-      lbl.textContent = `${p.protocol.toUpperCase()} ${p.direction}: ${p.filename} (${p.status})`;
+      lbl.textContent = `${p.protocol.toUpperCase()} ${zhStatus(p.direction, p.direction)}：${p.filename}（${zhStatus(p.status, p.status)}）`;
     }
     if (stats) {
-      stats.textContent = `${p.percent || 0}% · ${formatBytes(p.transferredBytes)} / ${formatBytes(p.totalBytes)} · ${speedKb} KB/s${p.retries ? ` · ${p.retries} retries` : ''}`;
+      stats.textContent = `${p.percent || 0}% · ${formatBytes(p.transferredBytes)} / ${formatBytes(p.totalBytes)} · ${speedKb} KB/s${p.retries ? ` · ${p.retries} 次重试` : ''}`;
     }
     if (fill) {
       fill.style.width = `${Math.min(100, Math.max(0, p.percent || 0))}%`;
@@ -4189,7 +4257,7 @@
       const res = await api('/api/transfers');
       const files = res.downloads || [];
       if (files.length === 0) {
-        box.innerHTML = '<div class="muted">No files received from board yet.</div>';
+        box.innerHTML = '<div class="muted">尚未从开发板接收文件。</div>';
         return;
       }
       box.innerHTML = files
@@ -4198,22 +4266,22 @@
           <div class="activity-item">
             <div class="activity-head">
               <span class="mono">${escapeHtml(f.filename)} (${formatBytes(f.size)})</span>
-              <a class="btn btn-xs btn-secondary" href="/api/transfers/download/${encodeURIComponent(f.filename)}" download="${escapeHtml(f.filename)}">Download</a>
+              <a class="btn btn-xs btn-secondary" href="/api/transfers/download/${encodeURIComponent(f.filename)}" download="${escapeHtml(f.filename)}">下载</a>
             </div>
           </div>`
         )
         .join('');
     } catch {
-      box.innerHTML = '<div class="muted">Unable to load downloads.</div>';
+      box.innerHTML = '<div class="muted">无法加载下载列表。</div>';
     }
   }
 
   function openTransferModal(sessionId) {
     const sid = sessionId || state.activeSessionId;
-    if (!sid) return toast('Open a serial or Telnet session first', true);
+    if (!sid) return toast('请先打开串口或 Telnet 会话', true);
     const s = state.sessions.get(sid);
     $('#xfer-session-id').value = sid;
-    $('#modal-xfer-title').textContent = `Serial File Transfer — ${s?.name || sid}`;
+    $('#modal-xfer-title').textContent = `串口文件传输 — ${s?.name || sid}`;
     refreshTransferDownloads();
     openModal('modal-transfer');
   }
