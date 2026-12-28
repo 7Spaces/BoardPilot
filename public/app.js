@@ -4286,6 +4286,205 @@
     openModal('modal-transfer');
   }
 
+  // ===== WSL: Map Windows COM ports into WSL (usbipd-win) =====
+  let wslComRows = [];
+  let wslComRequestSeq = 0;
+
+  const USBIPD_STATE_ZH = {
+    attached: '已映射到 WSL',
+    shared: '已共享',
+    not_shared: '未共享',
+  };
+
+  function stripComSuffix(name) {
+    return String(name || '').replace(/\s*\(COM\d+\)\s*$/i, '');
+  }
+
+  function setWslComMessage(text, kind = '') {
+    const el = $('#wsl-com-message');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = `wsl-com-message${kind ? ` is-${kind}` : ''}${text ? '' : ' hidden'}`;
+  }
+
+  function wslComRowHtml(row) {
+    const u = row.usbipd;
+    const comLabel = row.com || '未识别 COM';
+    const name = stripComSuffix(row.name) || comLabel;
+    const subParts = [];
+    if (u) {
+      subParts.push(`BUSID ${u.busid}`);
+      if (u.vidpid) subParts.push(u.vidpid);
+      subParts.push(USBIPD_STATE_ZH[u.state] || u.stateRaw || '状态未知');
+    } else {
+      subParts.push('usbipd-win 中未找到对应的 USB 设备');
+    }
+    if (row.manufacturer) subParts.push(row.manufacturer);
+
+    let badge;
+    if (row.mapped) badge = '<span class="badge ok">已映射</span>';
+    else if (row.action === 'attach') badge = '<span class="badge">已共享</span>';
+    else if (row.action === 'bind_attach') badge = '<span class="badge warn">未共享</span>';
+    else if (row.reason === 'unknown_state') badge = '<span class="badge warn">状态未知</span>';
+    else badge = '<span class="badge">不可映射</span>';
+
+    let button;
+    if (row.mapped) {
+      button = '<button type="button" class="btn btn-xs btn-secondary" disabled>已映射</button>';
+    } else if (row.mappable && u) {
+      const label = row.action === 'bind_attach' ? '绑定并映射' : '映射到 WSL';
+      button = `<button type="button" class="btn btn-xs btn-primary" data-wsl-attach="${escapeHtml(u.busid)}">${label}</button>`;
+    } else {
+      button = '<button type="button" class="btn btn-xs btn-secondary" disabled>不可映射</button>';
+    }
+
+    return `
+      <div class="wsl-com-item">
+        <div class="wsl-com-main">
+          <div class="wsl-com-line">
+            <span class="wsl-com-port mono">${escapeHtml(comLabel)}</span>
+            <span class="wsl-com-name" title="${escapeHtml(row.name)}">${escapeHtml(name)}</span>
+          </div>
+          <div class="wsl-com-sub muted">${escapeHtml(subParts.join(' · '))}</div>
+        </div>
+        <div class="wsl-com-actions">
+          ${badge}
+          ${button}
+        </div>
+      </div>`;
+  }
+
+  function renderWslComPorts(data) {
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    wslComRows = rows;
+    const summary = $('#wsl-com-summary');
+    if (summary) {
+      const distro = data.distro ? `WSL 发行版 ${data.distro}` : 'WSL';
+      summary.textContent = `${distro} · 发现 ${rows.length} 个 Windows COM 口`;
+    }
+    const list = $('#wsl-com-list');
+    if (list) {
+      list.innerHTML = rows.length
+        ? rows.map(wslComRowHtml).join('')
+        : '<div class="muted" style="font-size:11px;">未在 Windows 中找到 COM 串口。</div>';
+    }
+    const tty = $('#wsl-com-tty');
+    if (tty) {
+      const devices = data.ttyDevices || [];
+      tty.textContent = devices.length
+        ? `当前 WSL 串口节点：${devices.join('  ')}`
+        : '当前 WSL 尚未出现 /dev/ttyUSB* 或 /dev/ttyACM* 节点。';
+    }
+  }
+
+  async function refreshWslComPorts() {
+    const seq = ++wslComRequestSeq;
+    const refreshBtn = $('#btn-wsl-com-refresh');
+    if (refreshBtn) refreshBtn.disabled = true;
+    setWslComMessage('正在枚举 Windows COM 口和 usbipd-win 状态…', 'info');
+    try {
+      const data = await api('/api/wsl-com/ports');
+      if (seq !== wslComRequestSeq) return;
+      renderWslComPorts(data);
+      setWslComMessage('');
+    } catch (err) {
+      if (seq !== wslComRequestSeq) return;
+      wslComRows = [];
+      const list = $('#wsl-com-list');
+      if (list) list.innerHTML = '';
+      const summary = $('#wsl-com-summary');
+      if (summary) summary.textContent = '无法枚举 Windows COM 口';
+      const tty = $('#wsl-com-tty');
+      if (tty) tty.textContent = '';
+      setWslComMessage(err.message || '枚举 Windows COM 口失败', 'error');
+    } finally {
+      if (seq === wslComRequestSeq && refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  function bindWslComEvents() {
+    const openers = [$('#btn-wsl-com-map'), $('#btn-wsl-com-map-serial')].filter(Boolean);
+    if (openers.length === 0) return;
+    openers.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openModal('modal-wsl-com');
+        refreshWslComPorts();
+      });
+    });
+    $('#btn-wsl-com-refresh')?.addEventListener('click', () => refreshWslComPorts());
+    $('#wsl-com-list')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-wsl-attach]');
+      if (!btn || btn.disabled) return;
+      const busid = btn.dataset.wslAttach;
+      const row = wslComRows.find((item) => item.usbipd?.busid === busid);
+      if (!row) return;
+
+      const comLabel = row.com || busid;
+      const needsBind = row.action === 'bind_attach';
+      const originalLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = needsBind ? '等待 UAC…' : '映射中…';
+      setWslComMessage(
+        needsBind
+          ? `正在绑定 ${comLabel} 并映射到 WSL。请在 Windows 桌面弹出的 UAC 窗口点击“是”…`
+          : `正在将 ${comLabel} 映射到 WSL…`,
+        'info'
+      );
+
+      try {
+        const res = await api('/api/wsl-com/attach', {
+          method: 'POST',
+          body: JSON.stringify({ busid }),
+        });
+        const newDevices = res.newDevices || [];
+        const label = res.com || comLabel;
+        if (res.alreadyAttached) {
+          toast(`${label} 已经映射到 WSL`);
+        } else if (newDevices.length) {
+          toast(`${label} 已映射到 WSL：${newDevices.join(', ')}`);
+        } else {
+          toast(`${label} 已映射到 WSL`);
+        }
+        await refreshWslComPorts();
+        await scanPorts();
+        if (res.warning) {
+          setWslComMessage(res.warning, 'warn');
+        } else if (newDevices.length) {
+          setWslComMessage(`映射成功：${newDevices.join(', ')}。请关闭本窗口并点击“+ 串口”选择该端口。`, 'success');
+        } else if (res.alreadyAttached) {
+          setWslComMessage(`${label} 之前已经映射到 WSL。`, 'success');
+        } else {
+          setWslComMessage(`${label} 已映射到 WSL。`, 'success');
+        }
+      } catch (err) {
+        setWslComMessage(err.message || '映射失败', 'error');
+        toast(err.message || '映射失败', true);
+        btn.disabled = false;
+        btn.textContent = originalLabel;
+      }
+    });
+  }
+
+  async function initWslComUi() {
+    const buttons = [$('#btn-wsl-com-map'), $('#btn-wsl-com-map-serial')].filter(Boolean);
+    if (buttons.length === 0) return;
+    try {
+      const status = await api('/api/wsl-com/status');
+      if (!status.isWsl) return;
+      const title = status.supported
+        ? `通过 usbipd-win 将 Windows COM 映射到 WSL${status.distro ? `（${status.distro}）` : ''}`
+        : status.message || '当前 WSL 环境缺少 Windows 互操作或 usbipd-win';
+      buttons.forEach((btn) => {
+        btn.classList.remove('hidden');
+        btn.title = title;
+      });
+    } catch {
+      // Older backend (404) or no WSL support: keep the button hidden.
+    }
+  }
+
   initEvents();
+  bindWslComEvents();
+  initWslComUi();
   connectWs();
 })();

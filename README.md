@@ -93,6 +93,7 @@ npm run setup:codex
 
 **WSL2 推荐接法**：
 - **方案 A（推荐）**：BoardPilot 直接跑在 WSL 内，Windows 浏览器访问 `http://127.0.0.1:3456`，用 Windows `usbipd-win` 把 USB 串口透传到 WSL（`usbipd attach --wsl --busid <BUSID>`）。
+- **在界面里映射 Windows COM**：左侧“连接”区域和“+ 串口”弹窗中会显示“映射 Windows COM 到 WSL”按钮（仅在 WSL 环境中出现）。点击后会列出 Windows COM 口及 usbipd-win 状态，可按设备执行“绑定并映射”或“映射到 WSL”。首次绑定未共享设备时，Windows 会弹出 UAC 授权窗口，请点击“是”；映射成功后串口列表会自动刷新，选择新出现的 `/dev/ttyUSB*` 或 `/dev/ttyACM*` 即可。前提是 Windows 已安装 usbipd-win（`winget install --id dorssel.usbipd-win -e`）且 WSL 的 Windows 互操作可用。如需把设备还给 Windows，可在 Windows 终端执行 `usbipd detach --busid <BUSID>`。
 - **方案 B（串口留 Windows）**：Windows 运行 `HOST=0.0.0.0 npm start` 管 `COM` 口；WSL 里运行 `npm run setup:antigravity -- --url http://<Windows宿主机IP>:3456`。
 
 ## 接入 Codex Desktop（Codex Plugin + 内置浏览器面板）

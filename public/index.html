@@ -91,6 +91,9 @@
           <button id="btn-add-virtual-pair" class="btn btn-xs btn-ghost full-width" style="margin-top:6px;">
             + 打开虚拟演示 Telnet
           </button>
+          <button id="btn-wsl-com-map" class="btn btn-xs btn-secondary full-width hidden" style="margin-top:6px;" title="通过 usbipd-win 将 Windows COM 映射到 WSL">
+            映射 Windows COM 到 WSL
+          </button>
         </section>
 
         <section class="side-section">
@@ -488,6 +491,9 @@
             <button id="btn-rescan-ports" type="button" class="btn btn-sm btn-secondary">扫描</button>
           </div>
         </label>
+        <button id="btn-wsl-com-map-serial" type="button" class="btn btn-xs btn-secondary hidden" style="align-self:flex-start;" title="通过 usbipd-win 将 Windows COM 映射到 WSL">
+          映射 Windows COM 到 WSL
+        </button>
         <label class="field">
           <span>自定义路径（可选，覆盖上方选择）</span>
           <input id="serial-port-custom" type="text" placeholder="/dev/ttyUSB0 或 COM3 或 VIRTUAL://UART1" />
@@ -860,6 +866,31 @@
           <div id="xfer-downloads-list" class="activity-list" style="max-height:110px;overflow-y:auto;"></div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Map Windows COM Ports into WSL (usbipd-win) -->
+  <div id="modal-wsl-com" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-wsl-com-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="modal-wsl-com-title">映射 Windows COM 到 WSL</h3>
+        <button class="btn-close" data-close="modal-wsl-com">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="block-head">
+          <span id="wsl-com-summary" class="muted" style="font-size:11px;">正在检查 WSL 环境…</span>
+          <button id="btn-wsl-com-refresh" type="button" class="btn btn-xs btn-ghost" title="重新枚举 Windows COM 口和 usbipd 状态">刷新</button>
+        </div>
+        <div id="wsl-com-message" class="wsl-com-message hidden" role="status"></div>
+        <div id="wsl-com-list" class="wsl-com-list"></div>
+        <div id="wsl-com-tty" class="wsl-com-tty muted"></div>
+        <div class="wsl-com-hint">
+          <strong>说明：</strong>首次映射未共享的设备时，Windows 会弹出 UAC 授权窗口，请点击“是”。映射成功后，关闭此窗口并点击左侧“+ 串口”，选择新出现的 <code>/dev/ttyUSB*</code> 或 <code>/dev/ttyACM*</code>。WSL 重启后映射可能失效，可再次点击本按钮重新映射。
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-wsl-com">关闭</button>
+        </div>
+      </div>
     </div>
   </div>
 

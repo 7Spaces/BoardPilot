@@ -2179,3 +2179,123 @@ body.mode-plugin .itab[data-tab="mcp"] {
   transition: width 0.12s ease;
 }
 
+/* ===== WSL Windows COM Mapping (usbipd-win) ===== */
+.wsl-com-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.wsl-com-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+}
+
+.wsl-com-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wsl-com-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wsl-com-port {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.wsl-com-name {
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wsl-com-sub {
+  font-size: 10.5px;
+}
+
+.wsl-com-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wsl-com-tty {
+  min-height: 14px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.wsl-com-hint {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.wsl-com-hint code {
+  color: var(--text);
+}
+
+.wsl-com-message {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.wsl-com-message.is-info {
+  border-color: rgba(74, 163, 240, 0.4);
+  color: #8fc6fa;
+}
+
+.wsl-com-message.is-success {
+  border-color: rgba(52, 211, 153, 0.4);
+  color: var(--user-color);
+}
+
+.wsl-com-message.is-warn {
+  border-color: rgba(245, 185, 66, 0.4);
+  color: var(--warn-color);
+}
+
+.wsl-com-message.is-error {
+  border-color: rgba(242, 109, 109, 0.4);
+  color: var(--err-color);
+}
+
+@media (max-width: 560px) {
+  .wsl-com-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .wsl-com-actions {
+    justify-content: flex-end;
+  }
+}

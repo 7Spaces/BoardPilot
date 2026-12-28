@@ -921,6 +921,73 @@ async function main() {
     );
     console.log('[PASS] DeepSeek Harness (dsh) AI Chat provider & NDJSON parser OK');
 
+    // WSL Windows COM mapping via usbipd-win
+    const wslCom = require('../server/wsl-com');
+    const usbipdSample = [
+      'Connected:',
+      'BUSID  VID:PID    DEVICE                                                        STATE',
+      '5-2    10c4:ea60  Silicon Labs CP210x USB to UART Bridge (COM9)                 Shared',
+      '5-3    10c4:ea60  Silicon Labs CP210x USB to UART Bridge (COM10)                Not shared',
+      '6-2    10c4:ea60  Silicon Labs CP210x USB to UART Bridge (COM14)                Not shared',
+      '',
+      'Persisted:',
+      'GUID                                  DEVICE',
+      '06e3185b-7486-4abd-b170-e329b7940ceb  Silicon Labs CP210x USB to UART Bridge (COM3)',
+    ].join('\n');
+    const usbipdDevices = wslCom.parseUsbipdList(usbipdSample);
+    assert.strictEqual(usbipdDevices.length, 3);
+    assert.strictEqual(usbipdDevices[0].busid, '5-2');
+    assert.strictEqual(usbipdDevices[0].state, 'shared');
+    assert.strictEqual(usbipdDevices[1].state, 'not_shared');
+    assert.strictEqual(wslCom.extractComPort(usbipdDevices[2].device), 'COM14');
+    assert.strictEqual(wslCom.extractComPort('no serial port here'), null);
+
+    const pnpSample = JSON.stringify([
+      {
+        Name: 'Silicon Labs CP210x USB to UART Bridge (COM9)',
+        Status: 'OK',
+        Manufacturer: 'Silicon Labs',
+        DeviceID: 'USB\\VID_10C4&PID_EA60\\A',
+      },
+      {
+        Name: 'Silicon Labs CP210x USB to UART Bridge (COM10)',
+        Status: 'OK',
+        Manufacturer: 'Silicon Labs',
+        DeviceID: 'USB\\VID_10C4&PID_EA60\\B',
+      },
+      {
+        Name: 'Silicon Labs CP210x USB to UART Bridge (COM14)',
+        Status: 'OK',
+        Manufacturer: 'Silicon Labs',
+        DeviceID: 'USB\\VID_10C4&PID_EA60\\C',
+      },
+    ]);
+    const pnpPorts = wslCom.parseWindowsComJson(pnpSample);
+    assert.strictEqual(pnpPorts.length, 3);
+    const mergedRows = wslCom.mergeComPorts(pnpPorts, usbipdDevices);
+    const row9 = mergedRows.find((row) => row.com === 'COM9');
+    const row10 = mergedRows.find((row) => row.com === 'COM10');
+    assert.strictEqual(row9.action, 'attach');
+    assert.strictEqual(row9.mappable, true);
+    assert.strictEqual(row9.mapped, false);
+    assert.strictEqual(row9.usbipd.busid, '5-2');
+    assert.strictEqual(row10.action, 'bind_attach');
+    assert.strictEqual(row10.usbipd.busid, '5-3');
+    const attachedRows = wslCom.mergeComPorts(
+      pnpPorts,
+      usbipdDevices.map((device) =>
+        device.busid === '5-2' ? { ...device, state: 'attached', stateRaw: 'Attached' } : device
+      )
+    );
+    assert.strictEqual(attachedRows.find((row) => row.com === 'COM9').mapped, true);
+    const unmappableRows = wslCom.mergeComPorts(pnpPorts, []);
+    assert.strictEqual(unmappableRows.every((row) => !row.mappable && row.reason === 'not_usbipd'), true);
+
+    const wslStatus = await req('/api/wsl-com/status');
+    assert.strictEqual(typeof wslStatus.isWsl, 'boolean');
+    assert.strictEqual(typeof wslStatus.supported, 'boolean');
+    console.log('[PASS] WSL Windows COM mapping (usbipd-win) parsing & status API OK');
+
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');
   } finally {
     // Restore original buggy sample config so repo stays ready for first-run demo

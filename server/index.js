@@ -23,6 +23,7 @@ const { FileTransferManager } = require('./transfer');
 const { analyzeLogs } = require('./analyzer');
 const { symbolizeCrash, findElfFiles } = require('./symbolizer');
 const { McpDispatcher, MCP_TOOLS, buildMcpConfigs } = require('./mcp-handler');
+const wslCom = require('./wsl-com');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
@@ -104,6 +105,10 @@ function createBoardPilotServer(options = {}) {
         res.status(400).json({ error: err.message || 'Request failed' });
       }
     }
+  };
+  const noStore = (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
   };
 
   // Health & overview
@@ -191,6 +196,9 @@ function createBoardPilotServer(options = {}) {
 
   // Serial ports
   app.get('/api/ports', wrap(() => sessionManager.listPorts()));
+  app.get('/api/wsl-com/status', noStore, wrap(() => wslCom.getStatus()));
+  app.get('/api/wsl-com/ports', noStore, wrap(() => wslCom.listPorts()));
+  app.post('/api/wsl-com/attach', noStore, wrap((req) => wslCom.attachPort(req.body?.busid)));
 
   // Sessions (multi-serial & multi-Telnet)
   app.get('/api/sessions', wrap(() => ({ sessions: sessionManager.list() })));
