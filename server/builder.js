@@ -33,7 +33,11 @@ class BuildFlashRunner {
       this.running = true;
       this.eventBus.emit('job_started', { id: job.id, kind, cmd, cwd, startedAt });
 
-      const proc = spawn('bash', ['-lc', cmd], {
+      const MAX_OUTPUT = 512 * 1024;
+      const shellCmd = process.platform === 'win32'
+        ? { bin: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
+        : { bin: 'bash', args: ['-lc', cmd] };
+      const proc = spawn(shellCmd.bin, shellCmd.args, {
         cwd,
         env: { ...process.env, BOARDPILOT: '1' },
       });
@@ -41,7 +45,15 @@ class BuildFlashRunner {
       const push = (chunk) => {
         const text = chunk.toString('utf8');
         job.output += text;
+        if (job.output.length > MAX_OUTPUT) {
+          job.output = job.output.slice(-MAX_OUTPUT);
+        }
         this.eventBus.emit('job_output', { id: job.id, kind, text });
+      };
+
+      const pushHistory = () => {
+        this.history.push(job);
+        if (this.history.length > 50) this.history.shift();
       };
 
       proc.stdout.on('data', push);
@@ -52,8 +64,7 @@ class BuildFlashRunner {
         job.status = code === 0 ? 'success' : 'failed';
         job.finishedAt = Date.now();
         this.running = false;
-        this.history.push(job);
-        if (this.history.length > 50) this.history.shift();
+        pushHistory();
         this.eventBus.emit('job_finished', job);
         resolve(job);
       });
@@ -64,7 +75,7 @@ class BuildFlashRunner {
         job.status = 'failed';
         job.finishedAt = Date.now();
         this.running = false;
-        this.history.push(job);
+        pushHistory();
         this.eventBus.emit('job_finished', job);
         resolve(job);
       });

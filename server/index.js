@@ -77,6 +77,7 @@ function createBoardPilotServer(options = {}) {
     profiles,
     testRunner,
     transferManager,
+    serverUrl,
   });
   const chatManager = new ChatManager({
     eventBus,
@@ -104,13 +105,21 @@ function createBoardPilotServer(options = {}) {
     return '';
   }
 
+  function tokensEqual(a, b) {
+    if (!a || !b) return false;
+    const ba = Buffer.from(String(a), 'utf8');
+    const bb = Buffer.from(String(b), 'utf8');
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  }
+
   app.use((req, res, next) => {
     const requiredToken = settingsManager.getEffectiveToken();
     if (!requiredToken) return next();
     if (req.path === '/api/health') return next();
     if (!req.path.startsWith('/api/') && req.path !== '/mcp') return next();
     const provided = extractToken(req);
-    if (provided && provided === requiredToken) return next();
+    if (tokensEqual(provided, requiredToken)) return next();
     res.status(401).json({ error: 'Unauthorized: valid BoardPilot API token required' });
   });
 
@@ -128,15 +137,11 @@ function createBoardPilotServer(options = {}) {
 
   // Health & overview
   app.get('/api/health', (req, res) => {
-    const cfg = settingsManager.getSafe();
+    const safeSettings = settingsManager.getSafe();
     const authRequired = Boolean(settingsManager.getEffectiveToken());
-    const safeSettings = {
-      ...cfg,
-      security: {
-        ...(cfg.security || {}),
-        apiToken: authRequired ? '***configured***' : '',
-      },
-    };
+    if (authRequired) {
+      safeSettings.security = { ...(safeSettings.security || {}), hasApiToken: true };
+    }
     res.json({
       ok: true,
       name: 'BoardPilot',
@@ -418,6 +423,15 @@ function createBoardPilotServer(options = {}) {
 
   // MCP Info, Config Snippets, One-Click DSH Linker & Streamable HTTP JSON-RPC endpoint
   const mcpHttpSessions = new Map(); // sessionId -> { createdAt, protocolVersion }
+  const MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+  function pruneMcpSessions() {
+    const now = Date.now();
+    for (const [sid, info] of mcpHttpSessions) {
+      if (!info || now - info.createdAt > MCP_SESSION_TTL_MS || mcpHttpSessions.size > 500) {
+        mcpHttpSessions.delete(sid);
+      }
+    }
+  }
 
   app.get('/api/mcp/info', (req, res) => {
     const reqUrl = `http://${req.headers.host || `${HOST}:${PORT}`}`;
@@ -448,20 +462,28 @@ function createBoardPilotServer(options = {}) {
     return result;
   }));
 
-  function setMcpCorsHeaders(res) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+  function setMcpCorsHeaders(req, res) {
+    const origin = req.headers.origin;
+    const hasToken = Boolean(settingsManager.getEffectiveToken());
+    if (origin) {
+      const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin);
+      if (hasToken || isLoopback) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    }
     res.setHeader('Access-Control-Allow-Methods', 'POST, GET, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization, X-BoardPilot-Token, Mcp-Session-Id, Mcp-Protocol-Version');
     res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, Mcp-Protocol-Version');
   }
 
   app.options('/mcp', (req, res) => {
-    setMcpCorsHeaders(res);
+    setMcpCorsHeaders(req, res);
     res.status(204).end();
   });
 
   app.get('/mcp', (req, res) => {
-    setMcpCorsHeaders(res);
+    setMcpCorsHeaders(req, res);
     res.setHeader('Allow', 'POST, DELETE');
     res.status(405).json({
       jsonrpc: '2.0',
@@ -471,14 +493,15 @@ function createBoardPilotServer(options = {}) {
   });
 
   app.delete('/mcp', (req, res) => {
-    setMcpCorsHeaders(res);
+    setMcpCorsHeaders(req, res);
     const sid = req.headers['mcp-session-id'];
     if (sid) mcpHttpSessions.delete(String(sid));
     res.status(204).end();
   });
 
   app.post('/mcp', async (req, res) => {
-    setMcpCorsHeaders(res);
+    setMcpCorsHeaders(req, res);
+    pruneMcpSessions();
     const incomingSid = req.headers['mcp-session-id'] ? String(req.headers['mcp-session-id']) : null;
 
     if (Array.isArray(req.body)) {
@@ -598,7 +621,7 @@ function createBoardPilotServer(options = {}) {
       } catch {
         provided = '';
       }
-      if (!provided || provided !== requiredToken) {
+      if (!tokensEqual(provided, requiredToken)) {
         ws.close(1008, 'Unauthorized: valid API token required');
         return;
       }
@@ -689,7 +712,23 @@ function createBoardPilotServer(options = {}) {
         });
       }),
     stop: () => {
+      transferManager.cancelAll();
+      guard.dispose();
+      prompts.dispose();
+      chatManager.stopAll();
       sessionManager.closeAll();
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        wss.close();
+      } catch {
+        // ignore
+      }
       try {
         server.close();
       } catch {

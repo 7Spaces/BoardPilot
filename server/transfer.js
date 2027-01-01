@@ -243,6 +243,12 @@ class FileTransferManager {
     this.activeBySession = new Map(); // sessionId -> { record, reader }
     this.history = [];
     fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+    if (this.eventBus) {
+      this.eventBus.on('transfer_abort', ({ sessionId }) => {
+        const active = this.activeBySession.get(sessionId);
+        if (active) active.reader.abort('Session closed or disconnected');
+      });
+    }
   }
 
   list() {
@@ -305,7 +311,38 @@ class FileTransferManager {
     return { ok: true, id: active.record.id };
   }
 
+  cancelAll() {
+    for (const sid of Array.from(this.activeBySession.keys())) {
+      this.cancel(sid);
+    }
+  }
+
+  _resolveSendPath(filePath) {
+    const proj = this.projectManager?.getActive();
+    const rootDir = proj?.rootPath || ROOT_DIR;
+    const candidate = path.isAbsolute(filePath) ? filePath : path.resolve(rootDir, filePath);
+    if (!fs.existsSync(candidate)) throw new Error(`File not found: ${filePath}`);
+    const realTarget = fs.realpathSync(candidate);
+    const allowedRoots = [rootDir, DOWNLOADS_DIR].map((dir) => {
+      try {
+        return fs.realpathSync(dir);
+      } catch {
+        return path.resolve(dir);
+      }
+    });
+    const isAllowed = allowedRoots.some(
+      (root) => realTarget === root || realTarget.startsWith(root + path.sep)
+    );
+    if (!isAllowed) {
+      throw new Error(`File path must be inside the active project or downloads directory: ${filePath}`);
+    }
+    return realTarget;
+  }
+
   async sendFile(sessionId, { protocol = 'ymodem', filename = 'firmware.bin', contentBase64 = '', filePath = '', preCmd = '' } = {}) {
+    if (this.activeBySession.has(sessionId)) {
+      throw new Error(`Session ${sessionId} already has an active file transfer.`);
+    }
     const proto = String(protocol || 'ymodem').toLowerCase();
     if (!['xmodem', 'xmodem-1k', 'ymodem', 'zmodem'].includes(proto)) {
       throw new Error(`Unsupported protocol: ${protocol}. Use xmodem, xmodem-1k, ymodem, or zmodem.`);
@@ -314,11 +351,7 @@ class FileTransferManager {
     let fileBuf;
     let resolvedName = filename;
     if (filePath) {
-      const proj = this.projectManager?.getActive();
-      const fullPath = path.isAbsolute(filePath)
-        ? filePath
-        : path.resolve(proj?.rootPath || ROOT_DIR, filePath);
-      if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${filePath}`);
+      const fullPath = this._resolveSendPath(filePath);
       fileBuf = fs.readFileSync(fullPath);
       resolvedName = filename && filename !== 'firmware.bin' ? filename : path.basename(fullPath);
     } else if (contentBase64) {
@@ -513,6 +546,7 @@ class FileTransferManager {
     const chunkSize = 1024;
     let offset = 0;
     let blk = 0;
+    let lastEmit = 0;
     while (offset < fileBuf.length) {
       const slice = fileBuf.subarray(offset, offset + chunkSize);
       const isLast = offset + slice.length >= fileBuf.length;
@@ -522,7 +556,11 @@ class FileTransferManager {
       blk += 1;
       record.block = blk;
       record.transferredBytes = offset;
-      this._emitProgress(record);
+      const now = Date.now();
+      if (now - lastEmit >= 120 || isLast) {
+        lastEmit = now;
+        this._emitProgress(record);
+      }
       await new Promise((r) => setTimeout(r, 4));
     }
 
@@ -545,11 +583,17 @@ class FileTransferManager {
   }
 
   async receiveFile(sessionId, { protocol = 'ymodem', filename = 'received.bin', preCmd = '' } = {}) {
+    if (this.activeBySession.has(sessionId)) {
+      throw new Error(`Session ${sessionId} already has an active file transfer.`);
+    }
     const proto = String(protocol || 'ymodem').toLowerCase();
     if (!['xmodem', 'xmodem-1k', 'ymodem'].includes(proto)) {
       throw new Error(`Receive supports xmodem, xmodem-1k, or ymodem (got: ${protocol}).`);
     }
 
+    const MAX_RETRIES = 20;
+    const MAX_GARBAGE = 4096;
+    const MAX_RECEIVE_BYTES = 64 * 1024 * 1024;
     const reader = new ByteStreamReader();
     const record = {
       id: `xfer-${crypto.randomBytes(4).toString('hex')}`,
@@ -607,6 +651,8 @@ class FileTransferManager {
       this._emitProgress(record);
 
       let head = firstByte;
+      let garbageBytes = 0;
+      let lastEmit = 0;
       while (true) {
         if (head === CAN) throw new Error('Sender cancelled transfer (CAN)');
         if (head === EOT) {
@@ -628,9 +674,14 @@ class FileTransferManager {
           break;
         }
         if (head !== SOH && head !== STX) {
+          garbageBytes += 1;
+          if (garbageBytes > MAX_GARBAGE) {
+            throw new Error('Too many unexpected bytes during receive');
+          }
           head = await reader.readByte(10000);
           continue;
         }
+        garbageBytes = 0;
         const blockSize = head === STX ? 1024 : 128;
         const body = await reader.readBytes(2 + blockSize + 2, 10000);
         const seq = body[0];
@@ -641,6 +692,27 @@ class FileTransferManager {
 
         if (((seq + seqInv) & 0xff) !== 0xff || rxCrc !== calcCrc) {
           record.retries += 1;
+          if (record.retries > MAX_RETRIES) {
+            throw new Error(`Too many CRC/framing retries (${MAX_RETRIES})`);
+          }
+          this.sessionManager.writeRawBytes(sessionId, Buffer.from([NAK]));
+          head = await reader.readByte(10000);
+          continue;
+        }
+
+        // Retransmitted previous block (e.g., lost ACK): ACK without duplicating payload
+        if (seq === ((expectedSeq - 1) & 0xff)) {
+          record.retries += 1;
+          this.sessionManager.writeRawBytes(sessionId, Buffer.from([ACK]));
+          head = await reader.readByte(10000);
+          continue;
+        }
+
+        if (seq !== expectedSeq) {
+          record.retries += 1;
+          if (record.retries > MAX_RETRIES) {
+            throw new Error(`Sequence mismatch (expected ${expectedSeq}, got ${seq})`);
+          }
           this.sessionManager.writeRawBytes(sessionId, Buffer.from([NAK]));
           head = await reader.readByte(10000);
           continue;
@@ -654,6 +726,9 @@ class FileTransferManager {
             const sizeMatch = rest.match(/^(\d+)/);
             if (sizeMatch) {
               expectedSize = Number(sizeMatch[1]);
+              if (expectedSize > MAX_RECEIVE_BYTES) {
+                throw new Error(`Incoming file exceeds 64MB limit (${expectedSize} bytes)`);
+              }
               record.totalBytes = expectedSize;
             }
           }
@@ -663,12 +738,19 @@ class FileTransferManager {
           continue;
         }
 
+        if (record.transferredBytes + payload.length > MAX_RECEIVE_BYTES) {
+          throw new Error('Received data exceeds 64MB limit');
+        }
         chunks.push(Buffer.from(payload));
         record.block = seq;
         record.transferredBytes += payload.length;
         expectedSeq = (expectedSeq + 1) & 0xff;
         this.sessionManager.writeRawBytes(sessionId, Buffer.from([ACK]));
-        this._emitProgress(record);
+        const now = Date.now();
+        if (now - lastEmit >= 120) {
+          lastEmit = now;
+          this._emitProgress(record);
+        }
         head = await reader.readByte(10000);
       }
 

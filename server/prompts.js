@@ -28,6 +28,21 @@ class UserActionQueue {
     return this.prompts.get(id) || null;
   }
 
+  _prune() {
+    if (this.prompts.size <= 200) return;
+    for (const [id, rec] of this.prompts) {
+      if (this.prompts.size <= 200) break;
+      if (rec.status !== 'pending') this.prompts.delete(id);
+    }
+  }
+
+  dispose() {
+    for (const pending of this.resolvers.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.resolvers.clear();
+  }
+
   /**
    * Create a user prompt and optionally wait until the user responds or timeout hits.
    */
@@ -49,6 +64,7 @@ class UserActionQueue {
     };
 
     this.prompts.set(id, record);
+    this._prune();
     this.eventBus.emit('user_prompt', record);
 
     if (sessionId) {

@@ -1908,6 +1908,34 @@ class ChatManager {
     return { ok: true, stopped: false };
   }
 
+  stopAll() {
+    this.cancelAgyAuth();
+    this.queues.clear();
+    for (const entry of Array.from(this.runningProcs.values())) {
+      entry.interrupted = true;
+      entry.pauseQueue = true;
+      if (entry.killTimer) {
+        clearTimeout(entry.killTimer);
+        entry.killTimer = null;
+      }
+      if (entry.proc) {
+        try {
+          entry.proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof entry.cleanup === 'function') {
+        try {
+          entry.cleanup();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.runningProcs.clear();
+  }
+
   removeQueuedMessage(threadId, queueId) {
     const q = (this.queues.get(threadId) || []).filter((item) => item.id !== queueId);
     this.queues.set(threadId, q);

@@ -91,9 +91,10 @@ class VirtualBoardRuntime {
     this.bootCount = 0;
     this.sensorReads = 0;
     this.ledState = false;
-    this.timers = [];
+    this.timers = new Set();
     this.closed = false;
     this._xfer = null; // active virtual XMODEM/YMODEM/ZMODEM responder
+    this._lastChar = '';
   }
 
   _sendRaw(buf) {
@@ -146,9 +147,10 @@ class VirtualBoardRuntime {
 
   _later(ms, fn) {
     const t = setTimeout(() => {
+      this.timers.delete(t);
       if (!this.closed) fn();
     }, ms);
-    this.timers.push(t);
+    this.timers.add(t);
   }
 
   start() {
@@ -212,15 +214,19 @@ class VirtualBoardRuntime {
         continue;
       }
       if (ch === '\r' || ch === '\n') {
-        if (this.lineBuf.length > 0 || ch === '\n' || ch === '\r') {
-          const cmd = this.lineBuf.trim();
-          this.lineBuf = '';
-          this._send('\r\n');
-          if (cmd) this._handleCommand(cmd);
-          else this._prompt();
+        if (ch === '\n' && this._lastChar === '\r') {
+          this._lastChar = ch;
+          continue;
         }
+        this._lastChar = ch;
+        const cmd = this.lineBuf.trim();
+        this.lineBuf = '';
+        this._send('\r\n');
+        if (cmd) this._handleCommand(cmd);
+        else this._prompt();
         continue;
       }
+      this._lastChar = ch;
       if (ch === '\x7f' || ch === '\b') {
         if (this.lineBuf.length > 0) this.lineBuf = this.lineBuf.slice(0, -1);
         continue;
@@ -339,13 +345,14 @@ class VirtualBoardRuntime {
       this._send('Hit any key to stop autoboot:  2 ');
       this._ubootWaiting = true;
       this._ubootTimer = setTimeout(() => {
+        this.timers.delete(this._ubootTimer);
         if (this._ubootWaiting && !this.closed) {
           this._ubootWaiting = false;
           this._send('\r\nBooting default image...\r\n');
           this.boot();
         }
       }, 1500);
-      this.timers.push(this._ubootTimer);
+      this.timers.add(this._ubootTimer);
       return;
     }
 
@@ -519,7 +526,7 @@ class VirtualBoardRuntime {
     this.closed = true;
     this._xfer = null;
     for (const t of this.timers) clearTimeout(t);
-    this.timers = [];
+    this.timers.clear();
   }
 }
 
@@ -1060,6 +1067,10 @@ class SessionManager {
       this._handleIncomingRaw(session, chunk);
     });
 
+    proc.stdin.on('error', () => {
+      // ignore EPIPE race if bridge exited
+    });
+
     proc.stderr.on('data', (chunk) => {
       const msg = chunk.toString('utf8').trim();
       if (msg) {
@@ -1083,6 +1094,7 @@ class SessionManager {
     });
 
     proc.on('error', (err) => {
+      if (session.handle !== proc) return;
       session.lastError = err.message;
       session.status = 'error';
       this._pushEntry(session, 'system', `[SYS ERR] Failed to start serial bridge: ${err.message}. Press Enter to retry...\r\n`);
@@ -1178,6 +1190,7 @@ class SessionManager {
     });
 
     socket.on('error', (err) => {
+      if (session.handle !== socket) return;
       session.lastError = err.message;
       session.status = 'error';
       this._pushEntry(session, 'system', `[TELNET ERR] ${err.message}\r\n`);
@@ -1592,12 +1605,33 @@ class SessionManager {
     return this._publicView(s);
   }
 
+  _abortRawTransfer(s) {
+    if (s._rawTransferHook) {
+      s._rawTransferHook = null;
+      this.eventBus.emit('transfer_abort', { sessionId: s.id });
+    }
+  }
+
   close(id) {
     const s = this.sessions.get(id);
     if (!s) return { ok: false, error: 'Session not found' };
     this.stopPeriodicSend(id, { silent: true });
-    s._rawTransferHook = null;
+    this._abortRawTransfer(s);
     s.status = 'closed';
+    for (const waiter of Array.from(this.waiters)) {
+      if (waiter.sessionId === id) {
+        this.waiters.delete(waiter);
+        if (typeof waiter.onClose === 'function') waiter.onClose();
+      }
+    }
+    const suffix = `:${id}`;
+    for (const key of Array.from(this.cursors.keys())) {
+      if (key.endsWith(suffix)) this.cursors.delete(key);
+    }
+    for (const trig of this.triggers.values()) {
+      trig._lastMatchEndBySession?.delete(id);
+      trig._lastHitAtBySession?.delete(id);
+    }
     this._destroyHandle(s);
     this._closeLogStream(s);
     this.sessions.delete(id);
@@ -1609,7 +1643,7 @@ class SessionManager {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
     this.stopPeriodicSend(id, { silent: true });
-    s._rawTransferHook = null;
+    this._abortRawTransfer(s);
     if (s.status === 'disconnected' && !s.handle) {
       return this._publicView(s);
     }
@@ -1727,9 +1761,10 @@ class SessionManager {
     }
   }
 
-  pauseSerialForFlash() {
+  pauseSerialForFlash(targetSessionId = null) {
     const paused = [];
     for (const s of this.sessions.values()) {
+      if (targetSessionId && s.id !== targetSessionId) continue;
       if ((s.type === 'serial' || s.type === 'virtual-serial') && s.status === 'connected') {
         s.pausedForFlash = true;
         s.status = 'paused';
@@ -1752,9 +1787,14 @@ class SessionManager {
     }
   }
 
-  waitFor(id, pattern, timeoutMs = 10000) {
+  waitFor(id, pattern, timeoutOrOpts = 10000) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
+
+    const opts = timeoutOrOpts && typeof timeoutOrOpts === 'object' ? timeoutOrOpts : { timeoutMs: timeoutOrOpts };
+    const rawTimeout = Number(opts.timeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(200, Math.min(rawTimeout, 600000)) : 10000;
+    const sinceSeq = opts.sinceSeq !== undefined && opts.sinceSeq !== null ? Number(opts.sinceSeq) : null;
 
     let regex;
     try {
@@ -1763,19 +1803,54 @@ class SessionManager {
       regex = new RegExp(String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     }
 
-    const startSeq = s.seq;
+    const startSeq = Number.isFinite(sinceSeq) ? sinceSeq : s.seq;
+    let seedAcc = '';
+    if (Number.isFinite(sinceSeq)) {
+      const buffered = s.buffer instanceof RingBuffer ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.filter((e) => e.seq > sinceSeq);
+      for (const entry of buffered) {
+        if (entry.source === 'user' || entry.source === 'ai') continue;
+        seedAcc += entry._clean ?? stripAnsi(entry.text);
+        const match = seedAcc.match(regex);
+        if (match) {
+          return Promise.resolve({
+            matched: true,
+            pattern: String(pattern),
+            matchText: match[0],
+            output: seedAcc,
+            lastSeq: entry.seq,
+            startSeq,
+          });
+        }
+      }
+    }
+
     return new Promise((resolve) => {
-      let acc = '';
+      let acc = seedAcc;
+      let settled = false;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.waiters.delete(waiter);
+        resolve(payload);
+      };
+
       const waiter = {
         sessionId: id,
+        onClose: () => finish({
+          matched: false,
+          pattern: String(pattern),
+          output: acc,
+          lastSeq: s.seq,
+          startSeq,
+          closed: true,
+        }),
         onEntry: (entry) => {
           if (entry.source === 'user' || entry.source === 'ai') return;
-          acc += stripAnsi(entry.text);
+          acc += entry._clean ?? stripAnsi(entry.text);
           const match = acc.match(regex);
           if (match) {
-            clearTimeout(timer);
-            this.waiters.delete(waiter);
-            resolve({
+            finish({
               matched: true,
               pattern: String(pattern),
               matchText: match[0],
@@ -1788,8 +1863,7 @@ class SessionManager {
       };
 
       const timer = setTimeout(() => {
-        this.waiters.delete(waiter);
-        resolve({
+        finish({
           matched: false,
           pattern: String(pattern),
           output: acc,
@@ -1797,7 +1871,7 @@ class SessionManager {
           startSeq,
           timedOut: true,
         });
-      }, Math.max(200, Math.min(timeoutMs, 600000)));
+      }, timeoutMs);
 
       this.waiters.add(waiter);
     });
@@ -1859,6 +1933,19 @@ class SessionManager {
 
       const waiter = {
         sessionId: id,
+        onClose: () => {
+          if (finished) return;
+          cleanup();
+          resolve({
+            entered: false,
+            triggered,
+            pulsesSent,
+            output: acc,
+            lastSeq: s.seq,
+            startSeq,
+            closed: true,
+          });
+        },
         onEntry: (entry) => {
           if (finished || entry.source === 'user' || entry.source === 'ai') return;
           acc += stripAnsi(entry.text);
@@ -2026,6 +2113,7 @@ class SessionManager {
 
       const waiter = {
         sessionId: id,
+        onClose: () => finish(false),
         onEntry: (entry) => {
           if (entry.source !== 'device') return;
           acc += stripAnsi(entry.text);

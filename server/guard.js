@@ -71,37 +71,38 @@ function parseHexOrInt(val) {
 function checkProtectedFlashRegions(commandText, regions = []) {
   if (!commandText || !Array.isArray(regions) || regions.length === 0) return null;
   const text = String(commandText);
+  const ranges = [];
 
-  // sf erase <offset> <len> | sf write <addr> <offset> <len> | nand erase <offset> <len> | nand write <addr> <offset> <len>
-  let offset = NaN;
-  let len = 0x1000;
-
-  let m = text.match(/\b(?:sf|nand)\s+(?:erase|scrub)\s+(0x[0-9a-f]+|\d+)(?:\s+(\+?0x[0-9a-f]+|\+?\d+))?/i);
-  if (m) {
-    offset = parseHexOrInt(m[1]);
-    if (m[2]) len = parseHexOrInt(m[2]) || len;
-  } else {
-    m = text.match(/\b(?:sf|nand)\s+(?:write|update)\s+(?:0x[0-9a-f]+|\d+|\$\{?[a-z0-9_]+\}?)\s+(0x[0-9a-f]+|\d+)(?:\s+(0x[0-9a-f]+|\d+))?/i);
-    if (m) {
-      offset = parseHexOrInt(m[1]);
-      if (m[2]) len = parseHexOrInt(m[2]) || len;
-    }
+  // Inspect ALL occurrences so chained commands ("sf write safe && sf erase 0x0 0x80000") cannot bypass locks.
+  const eraseRe = /\b(?:sf|nand)\s+(?:erase(?:\.chip|\.part|\.spread)?|scrub)\s+(0x[0-9a-f]+|\d+)(?:\s+(\+?0x[0-9a-f]+|\+?\d+))?/gi;
+  let m;
+  while ((m = eraseRe.exec(text)) !== null) {
+    const offset = parseHexOrInt(m[1]);
+    const len = m[2] ? (parseHexOrInt(m[2]) || 0x1000) : 0x1000;
+    if (Number.isFinite(offset)) ranges.push({ start: offset, end: offset + Math.max(1, len) });
   }
 
-  if (!Number.isFinite(offset)) return null;
-  const cmdStart = offset;
-  const cmdEnd = offset + Math.max(1, len);
+  const writeRe = /\b(?:sf|nand)\s+(?:write|update)\s+(?:0x[0-9a-f]+|\d+|\$\{?[a-z0-9_]+\}?)\s+(0x[0-9a-f]+|\d+)(?:\s+(0x[0-9a-f]+|\d+))?/gi;
+  while ((m = writeRe.exec(text)) !== null) {
+    const offset = parseHexOrInt(m[1]);
+    const len = m[2] ? (parseHexOrInt(m[2]) || 0x1000) : 0x1000;
+    if (Number.isFinite(offset)) ranges.push({ start: offset, end: offset + Math.max(1, len) });
+  }
 
-  for (const r of regions) {
-    const rStart = parseHexOrInt(r.start);
-    const rEnd = parseHexOrInt(r.end);
-    if (!Number.isFinite(rStart) || !Number.isFinite(rEnd)) continue;
-    if (cmdStart < rEnd && cmdEnd > rStart) {
-      return {
-        region: r,
-        cmdRange: `0x${cmdStart.toString(16)}-0x${cmdEnd.toString(16)}`,
-        reason: `Address range 0x${cmdStart.toString(16)}-0x${cmdEnd.toString(16)} overlaps protected partition "${r.name}" (${r.start}-${r.end})!`,
-      };
+  if (ranges.length === 0) return null;
+
+  for (const cmd of ranges) {
+    for (const r of regions) {
+      const rStart = parseHexOrInt(r.start);
+      const rEnd = parseHexOrInt(r.end);
+      if (!Number.isFinite(rStart) || !Number.isFinite(rEnd)) continue;
+      if (cmd.start < rEnd && cmd.end > rStart) {
+        return {
+          region: r,
+          cmdRange: `0x${cmd.start.toString(16)}-0x${cmd.end.toString(16)}`,
+          reason: `Address range 0x${cmd.start.toString(16)}-0x${cmd.end.toString(16)} overlaps protected partition "${r.name}" (${r.start}-${r.end})!`,
+        };
+      }
     }
   }
   return null;
@@ -262,7 +263,7 @@ class CommandGuard {
     } else if (mode === 'autonomous' && !inspection.dangerous && policy === 'ask') {
       policy = 'allow';
     }
-    if (policy === 'ask' && trustedRules.includes(ruleId)) {
+    if (policy === 'ask' && !inspection.protectedRegionHit && trustedRules.includes(ruleId)) {
       policy = 'allow';
     }
 
@@ -323,6 +324,21 @@ class CommandGuard {
     return { allowed: true };
   }
 
+  _prune() {
+    if (this.approvals.size <= 200) return;
+    for (const [id, rec] of this.approvals) {
+      if (this.approvals.size <= 200) break;
+      if (rec.status !== 'pending') this.approvals.delete(id);
+    }
+  }
+
+  dispose() {
+    for (const waiter of this.waiters.values()) {
+      clearTimeout(waiter.timer);
+    }
+    this.waiters.clear();
+  }
+
   list() {
     return Array.from(this.approvals.values()).sort((a, b) => b.createdAt - a.createdAt);
   }
@@ -348,6 +364,7 @@ class CommandGuard {
     };
 
     this.approvals.set(id, record);
+    this._prune();
     this.eventBus.emit('guard_approval', record);
 
     if (sessionId && this.sessionManager) {
@@ -382,11 +399,11 @@ class CommandGuard {
     if (record.status !== 'pending') return record;
 
     record.status = approved ? 'approved' : 'rejected';
-    record.alwaysAllow = Boolean(approved && alwaysAllow);
+    record.alwaysAllow = Boolean(approved && alwaysAllow && record.ruleId !== 'protected_flash_region');
     record.note = String(note || '');
     record.resolvedAt = Date.now();
 
-    if (approved && alwaysAllow && this.settingsManager) {
+    if (record.alwaysAllow && this.settingsManager) {
       const sec = this.settingsManager.get().security || {};
       const nextRules = Array.from(new Set([...(sec.trustedRules || []), record.ruleId].filter(Boolean)));
       const secPatch = { trustedRules: nextRules };
@@ -394,11 +411,12 @@ class CommandGuard {
         secPatch.permissions = { [record.category]: 'allow' };
       }
       this.settingsManager.update({ security: secPatch });
+      this.eventBus.emit('settings_updated', this.settingsManager.getSafe());
     }
 
     if (record.sessionId && this.sessionManager) {
       try {
-        const tag = approved ? (alwaysAllow ? '[GUARD ALWAYS ALLOWED]' : '[GUARD APPROVED]') : '[GUARD REJECTED]';
+        const tag = approved ? (record.alwaysAllow ? '[GUARD ALWAYS ALLOWED]' : '[GUARD APPROVED]') : '[GUARD REJECTED]';
         const suffix = record.note ? ` — "${record.note}"` : '';
         this.sessionManager.appendSystem(
           record.sessionId,

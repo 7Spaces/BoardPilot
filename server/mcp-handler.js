@@ -10,6 +10,7 @@ const PROTOCOL_VERSION = '2024-11-05';
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const WORKBENCH_URI = 'ui://boardpilot/workbench.html';
 const WORKBENCH_HTML_PATH = path.resolve(__dirname, '..', 'mcp', 'ui-workbench.html');
+const PKG_VERSION = require('../package.json').version || '0.8.2';
 
 const MCP_RESOURCES = [
   {
@@ -942,7 +943,7 @@ env = { BOARDPILOT_URL = "${serverUrl}" }
 }
 
 class McpDispatcher {
-  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts, timeline, workflow, profiles, testRunner, transferManager }) {
+  constructor({ eventBus, settingsManager, projectManager, sessionManager, guard, builder, prompts, timeline, workflow, profiles, testRunner, transferManager, serverUrl }) {
     this.eventBus = eventBus;
     this.settingsManager = settingsManager;
     this.projectManager = projectManager;
@@ -955,6 +956,7 @@ class McpDispatcher {
     this.profiles = profiles;
     this.testRunner = testRunner;
     this.transferManager = transferManager;
+    this.serverUrl = serverUrl ? String(serverUrl).replace(/\/+$/, '') : '';
     this.activity = [];
   }
 
@@ -985,6 +987,18 @@ class McpDispatcher {
   async callTool(name, args = {}) {
     const t0 = Date.now();
     try {
+      const result = await this._dispatchTool(name, args);
+      if (name !== 'boardpilot_ui_poll') {
+        this._recordActivity(name, args, 'ok', Date.now() - t0, JSON.stringify(result).slice(0, 120));
+      }
+      return result;
+    } catch (err) {
+      this._recordActivity(name, args, 'error', Date.now() - t0, err.message);
+      throw err;
+    }
+  }
+
+  async _dispatchTool(name, args = {}) {
       let result;
       switch (name) {
         case 'boardpilot_list_projects':
@@ -1010,7 +1024,7 @@ class McpDispatcher {
           result = this.sessionManager.close(args.sessionId);
           break;
         case 'boardpilot_pause_serial': {
-          const pausedSessions = this.sessionManager.pauseSerialForFlash();
+          const pausedSessions = this.sessionManager.pauseSerialForFlash(args.sessionId || null);
           result = { ok: true, pausedSessions };
           break;
         }
@@ -1364,7 +1378,7 @@ class McpDispatcher {
             applyProtectedRegions: args.applyProtectedRegions !== false,
           });
           this.eventBus.emit('project_changed', applied.project);
-          this.eventBus.emit('settings_updated', this.settingsManager.get());
+          this.eventBus.emit('settings_updated', this.settingsManager.getSafe());
           result = applied;
           break;
         }
@@ -1389,7 +1403,7 @@ class McpDispatcher {
           break;
         }
         case 'boardpilot_start': {
-          const baseUrl = (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+          const baseUrl = this.serverUrl || (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
           const ports = await this.sessionManager.listPorts();
           result = {
             ok: true,
@@ -1402,7 +1416,7 @@ class McpDispatcher {
           break;
         }
         case 'boardpilot_open_panel': {
-          const baseUrl = (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+          const baseUrl = this.serverUrl || (process.env.BOARDPILOT_URL || 'http://127.0.0.1:3456').replace(/\/+$/, '');
           const sessions = this.sessionManager.list();
           const activeId = args.sessionId || sessions[0]?.id || null;
           const url = activeId ? `${baseUrl}/?session=${encodeURIComponent(activeId)}` : baseUrl;
@@ -1542,13 +1556,27 @@ class McpDispatcher {
         case 'boardpilot_trigger': {
           const act = args.action || 'list';
           if (act === 'add') {
+            const trigAct = args.triggerAction || 'send';
+            if (trigAct === 'send') {
+              const gate = await this._enforceGuard({
+                tool: name,
+                category: 'serialWrite',
+                command: args.payload || 'trigger_send',
+                sessionId: args.sessionId || null,
+                channel: 'serial',
+              });
+              if (!gate.allowed) {
+                result = { ok: false, ...gate };
+                break;
+              }
+            }
             const rawEol = args.lineEnding !== undefined ? String(args.lineEnding) : '\r\n';
             result = this.sessionManager.addTrigger({
               id: args.id,
               name: args.name,
               sessionId: args.sessionId || '*',
               pattern: args.pattern,
-              action: args.triggerAction || 'send',
+              action: trigAct,
               payload: args.payload,
               lineEnding: rawEol.replace(/\\r/g, '\r').replace(/\\n/g, '\n'),
               cooldown_ms: args.cooldown_ms,
@@ -1563,7 +1591,7 @@ class McpDispatcher {
           break;
         }
         case 'boardpilot_open':
-          return this.callTool('boardpilot_open_panel', args);
+          return this._dispatchTool('boardpilot_open_panel', args);
         case 'boardpilot_status': {
           const ports = await this.sessionManager.listPorts();
           result = {
@@ -1578,14 +1606,14 @@ class McpDispatcher {
         }
         case 'boardpilot_connect': {
           if (args.type === 'telnet') {
-            return this.callTool('boardpilot_open_telnet', {
+            return this._dispatchTool('boardpilot_open_telnet', {
               host: args.host || '127.0.0.1',
               port: args.telnetPort || 23,
               virtual: args.virtual,
               name: args.name,
             });
           }
-          return this.callTool('boardpilot_open_serial', {
+          return this._dispatchTool('boardpilot_open_serial', {
             port: args.port || 'VIRTUAL://UART0',
             baudRate: args.baudRate || 115200,
             name: args.name,
@@ -1593,11 +1621,11 @@ class McpDispatcher {
         }
         case 'boardpilot_disconnect': {
           const act = args.action || 'close';
-          if (act === 'disconnect') return this.callTool('boardpilot_disconnect_session', { sessionId: args.sessionId });
-          if (act === 'pause') return this.callTool('boardpilot_pause_serial', { sessionId: args.sessionId });
-          if (act === 'resume') return this.callTool('boardpilot_resume_serial', { sessionId: args.sessionId });
-          if (act === 'reconnect') return this.callTool('boardpilot_reconnect_session', { sessionId: args.sessionId });
-          return this.callTool('boardpilot_close_session', { sessionId: args.sessionId });
+          if (act === 'disconnect') return this._dispatchTool('boardpilot_disconnect_session', { sessionId: args.sessionId });
+          if (act === 'pause') return this._dispatchTool('boardpilot_pause_serial', { sessionId: args.sessionId });
+          if (act === 'resume') return this._dispatchTool('boardpilot_resume_serial', { sessionIds: args.sessionId ? [args.sessionId] : undefined });
+          if (act === 'reconnect') return this._dispatchTool('boardpilot_reconnect_session', { sessionId: args.sessionId });
+          return this._dispatchTool('boardpilot_close_session', { sessionId: args.sessionId });
         }
         case 'boardpilot_transfer_file': {
           if (!this.transferManager) throw new Error('FileTransferManager not initialized');
@@ -1630,7 +1658,7 @@ class McpDispatcher {
           break;
         }
         case 'boardpilot_wait':
-          return this.callTool('boardpilot_watch_log', args);
+          return this._dispatchTool('boardpilot_watch_log', args);
         case 'boardpilot_control': {
           const act = args.action;
           if (act === 'get') {
@@ -1640,13 +1668,13 @@ class McpDispatcher {
             };
             break;
           }
-          if (act === 'set_mode') return this.callTool('boardpilot_set_control_mode', { mode: args.mode });
-          if (act === 'take') return this.callTool('boardpilot_take_control', args);
-          if (act === 'release') return this.callTool('boardpilot_release_control', args);
+          if (act === 'set_mode') return this._dispatchTool('boardpilot_set_control_mode', { mode: args.mode });
+          if (act === 'take') return this._dispatchTool('boardpilot_take_control', args);
+          if (act === 'release') return this._dispatchTool('boardpilot_release_control', args);
           throw new Error(`Unknown control action: ${act}`);
         }
         case 'boardpilot_workflow':
-          return this.callTool('boardpilot_run_workflow', args);
+          return this._dispatchTool('boardpilot_run_workflow', args);
         case 'boardpilot_snapshot': {
           const allSessions = this.sessionManager.list();
           const level = ['brief', 'normal', 'full'].includes(args.level) ? args.level : 'normal';
@@ -1713,14 +1741,7 @@ class McpDispatcher {
         default:
           throw new Error(`Unknown MCP tool: ${name}`);
       }
-      if (name !== 'boardpilot_ui_poll') {
-        this._recordActivity(name, args, 'ok', Date.now() - t0, JSON.stringify(result).slice(0, 120));
-      }
       return result;
-    } catch (err) {
-      this._recordActivity(name, args, 'error', Date.now() - t0, err.message);
-      throw err;
-    }
   }
 
   async handleJsonRpc(msg) {
@@ -1753,7 +1774,7 @@ class McpDispatcher {
             },
             serverInfo: {
               name: 'BoardPilot MCP',
-              version: '0.8.2',
+              version: PKG_VERSION,
             },
           },
         };

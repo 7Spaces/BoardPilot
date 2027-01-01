@@ -20,7 +20,7 @@ async function req(p, opts = {}) {
   return text ? JSON.parse(text) : null;
 }
 
-async function waitForServer(timeoutMs = 8000) {
+async function waitForServer(timeoutMs = 8000, getStderr = null) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
@@ -30,7 +30,8 @@ async function waitForServer(timeoutMs = 8000) {
       await new Promise((r) => setTimeout(r, 150));
     }
   }
-  throw new Error('Server did not start in time');
+  const errTail = getStderr ? getStderr() : '';
+  throw new Error(`Server did not start in time${errTail ? `\nstderr:\n${errTail}` : ''}`);
 }
 
 async function mcpCall(name, args = {}, id = 1) {
@@ -56,9 +57,13 @@ async function main() {
     env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DEMO_SESSION: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  let serverStderr = '';
+  server.stderr.on('data', (d) => {
+    serverStderr = (serverStderr + d.toString('utf8')).slice(-4000);
+  });
 
   try {
-    const health = await waitForServer();
+    const health = await waitForServer(8000, () => serverStderr);
     assert.strictEqual(health.name, 'BoardPilot');
     console.log('[PASS] Server health check OK');
 
@@ -1950,6 +1955,97 @@ process.stdin.on('data', (c) => {
       }
 
       console.log('[PASS] WSL UNC parsing, instant agy OAuth interception & interactive login --no-browser flow OK');
+    }
+
+    // 41. Commit 1 regression tests: boardpilot_wait/watch_log, alwaysAllow trustedRules, apiToken masking, chained flash guard, XMODEM dup seq
+    {
+      // 41a. boardpilot_wait live match (must NOT instantly time out in 1ms)
+      const waitLivePromise = mcpCall('boardpilot_wait', {
+        sessionId: 'demo-uart0',
+        pattern: '\\[STATUS\\]',
+        timeoutMs: 3000,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      await mcpCall('boardpilot_send', { sessionId: 'demo-uart0', data: 'status' });
+      const waitLive = await waitLivePromise;
+      assert.strictEqual(waitLive.matched, true, `Expected boardpilot_wait to match live output, got ${JSON.stringify(waitLive)}`);
+
+      // 41b. boardpilot_watch_log sinceSeq matches already-buffered output
+      const waitBuffered = await mcpCall('boardpilot_watch_log', {
+        sessionId: 'demo-uart0',
+        pattern: 'SYSTEM_READY|\\[STATUS\\]',
+        sinceSeq: 0,
+        timeoutMs: 2000,
+      });
+      assert.strictEqual(waitBuffered.matched, true, `Expected sinceSeq buffered match, got ${JSON.stringify(waitBuffered)}`);
+
+      // 41c. Chained protected flash command bypass check
+      const { checkProtectedFlashRegions } = require('../server/guard');
+      const regions = [{ name: 'Bootloader', start: '0x00000000', end: '0x00080000' }];
+      const chainedHit = checkProtectedFlashRegions('sf write 0x80000000 0x100000 0x1000 && sf erase 0x0 0x80000', regions);
+      assert.ok(chainedHit && chainedHit.region.name === 'Bootloader', 'Chained command hitting Bootloader must be detected');
+
+      // 41d. alwaysAllow persists trustedRules while protected_flash_region remains blocked; apiToken masked in getSafe()
+      const settingsPath41 = path.join(__dirname, '..', 'data', 'settings.json');
+      const hadSettings41 = fs.existsSync(settingsPath41);
+      const origSettings41 = hadSettings41 ? fs.readFileSync(settingsPath41, 'utf8') : null;
+      try {
+        const { SettingsManager } = require('../server/settings');
+        const smCfg = new SettingsManager();
+        smCfg.update({ security: { apiToken: 'secret-token-xyz-999', trustedRules: ['uboot_sf_erase', 'protected_flash_region'] } });
+        const safeCfg = smCfg.getSafe();
+        assert.strictEqual(safeCfg.security.apiToken, '', 'getSafe() must redact security.apiToken');
+        assert.strictEqual(safeCfg.security.hasApiToken, true);
+        assert.ok(safeCfg.security.trustedRules.includes('uboot_sf_erase'), 'trustedRules must persist');
+        assert.ok(!safeCfg.security.trustedRules.includes('protected_flash_region'), 'protected_flash_region must never be trusted');
+
+        // Verify live /api/settings redaction too
+        await req('/api/settings', { method: 'PUT', body: JSON.stringify({ security: { apiToken: '' } }) });
+        const liveSec = await req('/api/settings');
+        assert.strictEqual(liveSec.security.apiToken, '');
+        assert.ok('hasApiToken' in liveSec.security);
+      } finally {
+        if (hadSettings41) fs.writeFileSync(settingsPath41, origSettings41, 'utf8');
+        else if (fs.existsSync(settingsPath41)) fs.unlinkSync(settingsPath41);
+      }
+
+      // 41e. FileTransferManager receiveFile handles duplicate retransmitted XMODEM block without corrupting payload
+      const { EventEmitter } = require('events');
+      const { FileTransferManager, crc16Xmodem } = require('../server/transfer');
+      const sentBytes = [];
+      let rxHook = null;
+      const fakeSm = {
+        appendSystem: () => {},
+        attachRawTransfer: (_id, cb) => { rxHook = cb; },
+        detachRawTransfer: () => { rxHook = null; },
+        writeRawBytes: (_id, buf) => {
+          sentBytes.push(Buffer.from(buf));
+          // Reply to initial 'C' with block 1, then duplicate block 1, then EOT
+          if (buf.length === 1 && buf[0] === 0x43 && sentBytes.length === 1) {
+            setImmediate(() => {
+              const makePkt = (seq, fill) => {
+                const payload = Buffer.alloc(128, fill);
+                const crc = crc16Xmodem(payload);
+                return Buffer.concat([Buffer.from([0x01, seq, 0xff - seq]), payload, Buffer.from([(crc >> 8) & 0xff, crc & 0xff])]);
+              };
+              rxHook?.(makePkt(1, 0x41));
+              setImmediate(() => {
+                rxHook?.(makePkt(1, 0x42)); // duplicate seq=1 -> must be ACKed and discarded
+                setImmediate(() => rxHook?.(Buffer.from([0x04]))); // EOT
+              });
+            });
+          }
+        },
+      };
+      const fm = new FileTransferManager({ eventBus: new EventEmitter(), sessionManager: fakeSm, projectManager: null });
+      const rxRes = await fm.receiveFile('mock-rx', { protocol: 'xmodem', filename: 'dup_test.bin' });
+      assert.strictEqual(rxRes.totalBytes, 128, `Duplicate XMODEM block must not be appended (got ${rxRes.totalBytes}B)`);
+      const dlPath = fm.getDownloadPath('dup_test.bin').full;
+      const dlBuf = fs.readFileSync(dlPath);
+      assert.strictEqual(dlBuf[0], 0x41, 'Original block 1 data must be preserved');
+      fs.unlinkSync(dlPath);
+
+      console.log('[PASS] Commit 1 regressions (waitFor/watch_log, trustedRules, apiToken masking, chained flash guard, XMODEM dup seq) OK');
     }
 
     console.log('\nALL BOARDPILOT SMOKE TESTS PASSED!');

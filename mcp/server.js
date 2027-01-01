@@ -32,6 +32,9 @@ function parseLocalTarget(urlStr) {
   return null;
 }
 
+let mcpSessionId = null;
+let mcpProtocolVersion = null;
+
 async function ensureBackendRunning() {
   if (!AUTO_START) return false;
   const local = parseLocalTarget(BASE_URL);
@@ -55,6 +58,7 @@ async function ensureBackendRunning() {
           return true;
         }
         console.error('[boardpilot-mcp] Auto-start failed:', err.message);
+        autoStartPromise = null;
         return false;
       }
     })();
@@ -63,22 +67,43 @@ async function ensureBackendRunning() {
 }
 
 async function postRpc(msg) {
-  const res = await fetch(`${BASE_URL}/mcp`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(msg),
-  });
-  if (res.status === 204) return null;
-  if (!res.ok) {
-    throw new Error(`BoardPilot HTTP ${res.status}: ${await res.text()}`);
+  const headers = { 'Content-Type': 'application/json' };
+  const token = (process.env.BOARDPILOT_TOKEN || '').trim();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (mcpSessionId) headers['Mcp-Session-Id'] = mcpSessionId;
+  if (mcpProtocolVersion) headers['Mcp-Protocol-Version'] = mcpProtocolVersion;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 120000);
+  try {
+    const res = await fetch(`${BASE_URL}/mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(msg),
+      signal: ctrl.signal,
+    });
+    const sid = res.headers.get('mcp-session-id');
+    const ver = res.headers.get('mcp-protocol-version');
+    if (sid) mcpSessionId = sid;
+    if (ver) mcpProtocolVersion = ver;
+    if (res.status === 202 || res.status === 204) return null;
+    if (!res.ok) {
+      const httpErr = new Error(`BoardPilot HTTP ${res.status}: ${await res.text()}`);
+      httpErr.isHttpError = true;
+      throw httpErr;
+    }
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+  } finally {
+    clearTimeout(timer);
   }
-  return res.json();
 }
 
 async function forwardJsonRpc(msg) {
   try {
     return await postRpc(msg);
   } catch (err) {
+    if (err && err.isHttpError) throw err;
     const started = await ensureBackendRunning();
     if (started) {
       return await postRpc(msg);

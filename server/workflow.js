@@ -44,11 +44,16 @@ class DebugWorkflowEngine {
     };
   }
 
+  _pushHistory(wf) {
+    this.history.push(wf);
+    if (this.history.length > 30) this.history.shift();
+  }
+
   start({ goal = 'Closed-loop embedded debug & verify', sessionId = null, maxIterations = 3, verifyPattern = '' } = {}) {
     if (this.current && !TERMINAL_STATES.has(this.current.state)) {
       this.current.state = 'ABORTED';
       this.current.finishedAt = Date.now();
-      this.history.push(this.current);
+      this._pushHistory(this.current);
     }
 
     const proj = this.projectManager.getActive();
@@ -90,6 +95,9 @@ class DebugWorkflowEngine {
     if (!this.current) {
       throw new Error('No active debug workflow. Call start() first.');
     }
+    if (TERMINAL_STATES.has(this.current.state)) {
+      throw new Error(`Workflow is already in terminal state "${this.current.state}". Call start() to begin a new loop.`);
+    }
     const target = String(toState || '').toUpperCase();
     if (!WORKFLOW_STATES.includes(target)) {
       throw new Error(`Invalid workflow state: ${toState}. Allowed: ${WORKFLOW_STATES.join(', ')}`);
@@ -108,7 +116,7 @@ class DebugWorkflowEngine {
           iteration: this.current.iteration,
           note: this.current.lastNote,
         });
-        this.history.push(this.current);
+        this._pushHistory(this.current);
         this.eventBus.emit('workflow_updated', this.current);
         return this.current;
       }
@@ -132,8 +140,7 @@ class DebugWorkflowEngine {
 
     if (TERMINAL_STATES.has(target)) {
       this.current.finishedAt = now;
-      this.history.push(this.current);
-      if (this.history.length > 30) this.history.shift();
+      this._pushHistory(this.current);
     }
 
     this.eventBus.emit('workflow_updated', this.current);

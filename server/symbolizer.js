@@ -124,6 +124,9 @@ function findAddr2line(explicitPath, projectRoot) {
   };
 
   if (explicitPath) {
+    if (!path.basename(String(explicitPath)).toLowerCase().includes('addr2line')) {
+      throw new Error('addr2linePath must reference an addr2line binary');
+    }
     const found = checkExecutable(explicitPath);
     if (found) return found;
   }
@@ -158,7 +161,9 @@ function findAddr2line(explicitPath, projectRoot) {
 function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2linePath = '', projectRoot = '' } = {}) {
   const addrList =
     Array.isArray(addresses) && addresses.length > 0
-      ? addresses.map((a) => String(a).trim()).filter(Boolean)
+      ? addresses
+          .map((a) => String(a).trim())
+          .filter((a) => /^0x[0-9a-f]{4,16}$/i.test(a))
       : extractCrashAddresses(logText);
 
   const discoveredElfs = projectRoot ? findElfFiles(projectRoot) : [];
@@ -173,7 +178,20 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
     resolvedElf = discoveredElfs[0].path;
   }
 
-  const tool = findAddr2line(addr2linePath, projectRoot);
+  let tool = null;
+  try {
+    tool = findAddr2line(addr2linePath, projectRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err.message,
+      addresses: addrList,
+      elfPath: resolvedElf || null,
+      discoveredElfs,
+      addr2line: null,
+      frames: [],
+    };
+  }
 
   if (addrList.length === 0) {
     return {
@@ -212,7 +230,7 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
   }
 
   try {
-    const out = execFileSync(tool, ['-pfiaCe', resolvedElf, ...addrList], {
+    const out = execFileSync(tool, ['-pfiaCe', resolvedElf, '--', ...addrList], {
       encoding: 'utf8',
       timeout: 15000,
     });

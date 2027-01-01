@@ -34,16 +34,21 @@ class HilTestRunner {
   }
 
   async _collectOutputSince(sessionId, startSeq, timeoutMs, expectRe, forbidRe) {
-    const deadline = Date.now() + Math.max(500, Math.min(Number(timeoutMs || 5000), 120000));
-    let collectedText = '';
+    const { stripAnsi } = require('./analyzer');
+    const maxWait = Math.max(500, Math.min(Number(timeoutMs || 5000), 120000));
+    const MAX_BUF = 256 * 1024;
+    const capBuf = (str) => (str.length > MAX_BUF ? str.slice(-MAX_BUF) : str);
 
-    while (Date.now() <= deadline) {
-      const read = this.sessionManager.read(sessionId, { sinceSeq: startSeq, maxEntries: 400 });
-      collectedText = read.entries
+    // Seed with entries already buffered after startSeq
+    const initRead = this.sessionManager.read(sessionId, { sinceSeq: startSeq, maxEntries: 2000 });
+    let collectedText = capBuf(
+      initRead.entries
         .filter((e) => e.source === 'device')
-        .map((e) => e.text)
-        .join('');
+        .map((e) => e._clean ?? stripAnsi(e.text))
+        .join('')
+    );
 
+    const checkForbidden = () => {
       if (forbidRe && forbidRe.test(collectedText)) {
         return {
           ok: false,
@@ -52,50 +57,78 @@ class HilTestRunner {
           output: collectedText,
         };
       }
+      return null;
+    };
 
-      if (expectRe && expectRe.test(collectedText)) {
-        // Give a brief settle window so trailing lines (e.g. error right after) aren't missed
-        await new Promise((r) => setTimeout(r, 120));
-        const finalRead = this.sessionManager.read(sessionId, { sinceSeq: startSeq, maxEntries: 400 });
-        const finalText = finalRead.entries.filter((e) => e.source === 'device').map((e) => e.text).join('');
-        if (forbidRe && forbidRe.test(finalText)) {
-          return {
-            ok: false,
-            forbiddenMatched: finalText.match(forbidRe)?.[0] || String(forbidRe),
-            matched: true,
-            output: finalText,
-          };
-        }
-        return {
-          ok: true,
-          matched: true,
-          matchedText: finalText.match(expectRe)?.[0] || '',
-          output: finalText,
-        };
-      }
+    const immediateForbid = checkForbidden();
+    if (immediateForbid) return immediateForbid;
 
-      if (!expectRe && Date.now() + 300 >= deadline) {
-        break;
-      }
-
-      await new Promise((r) => setTimeout(r, 100));
-    }
-
-    // Final check after timeout
-    const finalRead = this.sessionManager.read(sessionId, { sinceSeq: startSeq, maxEntries: 400 });
-    collectedText = finalRead.entries.filter((e) => e.source === 'device').map((e) => e.text).join('');
-    if (forbidRe && forbidRe.test(collectedText)) {
+    if (expectRe && expectRe.test(collectedText)) {
+      await new Promise((r) => setTimeout(r, 120));
+      const postRead = this.sessionManager.read(sessionId, { sinceSeq: startSeq, maxEntries: 2000 });
+      collectedText = capBuf(
+        postRead.entries
+          .filter((e) => e.source === 'device')
+          .map((e) => e._clean ?? stripAnsi(e.text))
+          .join('')
+      );
+      const postForbid = checkForbidden();
+      if (postForbid) return { ...postForbid, matched: true };
       return {
-        ok: false,
-        forbiddenMatched: collectedText.match(forbidRe)?.[0] || String(forbidRe),
-        matched: false,
+        ok: true,
+        matched: true,
+        matchedText: collectedText.match(expectRe)?.[0] || '',
         output: collectedText,
       };
     }
-    if (!expectRe) {
-      return { ok: true, matched: true, output: collectedText };
-    }
-    return { ok: false, matched: false, timedOut: true, output: collectedText };
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let settleTimer = null;
+      let deadlineTimer = null;
+
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        if (settleTimer) clearTimeout(settleTimer);
+        this.eventBus.off('session_data', onData);
+        resolve(result);
+      };
+
+      const onData = ({ sessionId: evSid, entry }) => {
+        if (settled || evSid !== sessionId || !entry || entry.source !== 'device') return;
+        collectedText = capBuf(collectedText + (entry._clean ?? stripAnsi(entry.text)));
+
+        const hitForbid = checkForbidden();
+        if (hitForbid) {
+          finish({ ...hitForbid, matched: Boolean(expectRe && expectRe.test(collectedText)) });
+          return;
+        }
+
+        if (expectRe && !settleTimer && expectRe.test(collectedText)) {
+          const matchedText = collectedText.match(expectRe)?.[0] || '';
+          // Brief settle window so trailing errors right after expected token aren't missed
+          settleTimer = setTimeout(() => {
+            const lateForbid = checkForbidden();
+            if (lateForbid) finish({ ...lateForbid, matched: true });
+            else finish({ ok: true, matched: true, matchedText, output: collectedText });
+          }, 120);
+        }
+      };
+
+      this.eventBus.on('session_data', onData);
+      deadlineTimer = setTimeout(() => {
+        const hitForbid = checkForbidden();
+        if (hitForbid) {
+          finish(hitForbid);
+        } else if (!expectRe) {
+          finish({ ok: true, matched: true, output: collectedText });
+        } else {
+          finish({ ok: false, matched: false, timedOut: true, output: collectedText });
+        }
+      }, maxWait);
+    });
   }
 
   async runSuite({ profileId = null, suiteId = null, suite = null, sessionId = null } = {}) {

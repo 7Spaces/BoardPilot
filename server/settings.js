@@ -154,6 +154,13 @@ class SettingsManager {
       hasApiKey: Boolean(rawKey),
       apiKeyMasked: maskSecret(rawKey),
     };
+    const rawToken = String(out.security?.apiToken || '').trim();
+    out.security = {
+      ...(out.security || {}),
+      apiToken: '',
+      hasApiToken: Boolean(rawToken),
+      apiTokenMasked: maskSecret(rawToken),
+    };
     return out;
   }
 
@@ -273,6 +280,19 @@ class SettingsManager {
             end: String(r.end).trim(),
           }))
           .slice(0, 30);
+      }
+      if (Array.isArray(sec.trustedRules)) {
+        const seen = new Set();
+        const rules = [];
+        for (const r of sec.trustedRules) {
+          const rule = String(r || '').trim();
+          if (rule && rule !== 'protected_flash_region' && !seen.has(rule)) {
+            seen.add(rule);
+            rules.push(rule);
+            if (rules.length >= 100) break;
+          }
+        }
+        next.security.trustedRules = rules;
       }
       if (sec.apiToken !== undefined) {
         next.security.apiToken = String(sec.apiToken).trim();

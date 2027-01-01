@@ -183,11 +183,30 @@ class ProjectManager {
     const idx = this.state.projects.findIndex((p) => p.id === id);
     if (idx === -1) throw new Error(`Project not found: ${id}`);
     const current = this.state.projects[idx];
+    const allowed = [
+      'name',
+      'rootPath',
+      'board',
+      'description',
+      'buildCmd',
+      'flashCmd',
+      'autoReopenSerial',
+      'verifyPattern',
+      'connections',
+      'macros',
+      'profileId',
+    ];
+    const cleanPatch = {};
+    for (const key of allowed) {
+      if (patch && Object.prototype.hasOwnProperty.call(patch, key)) {
+        cleanPatch[key] = patch[key];
+      }
+    }
     const updated = {
       ...current,
-      ...patch,
+      ...cleanPatch,
       id: current.id,
-      rootPath: patch.rootPath ? path.resolve(patch.rootPath) : current.rootPath,
+      rootPath: cleanPatch.rootPath ? path.resolve(cleanPatch.rootPath) : current.rootPath,
       updatedAt: new Date().toISOString(),
     };
     this.state.projects[idx] = updated;
@@ -216,6 +235,24 @@ class ProjectManager {
     const resolved = path.resolve(root, cleaned);
     if (resolved !== root && !resolved.startsWith(root + path.sep)) {
       throw new Error(`Path escapes project root: ${relPath}`);
+    }
+    let realRoot = root;
+    try {
+      realRoot = fs.realpathSync(root);
+    } catch {
+      return { root, resolved };
+    }
+    let checkPath = resolved;
+    while (!fs.existsSync(checkPath) && path.dirname(checkPath) !== checkPath) {
+      checkPath = path.dirname(checkPath);
+    }
+    try {
+      const realCheck = fs.realpathSync(checkPath);
+      if (realCheck !== realRoot && !realCheck.startsWith(realRoot + path.sep)) {
+        throw new Error(`Path escapes project root via symlink: ${relPath}`);
+      }
+    } catch (err) {
+      if (err && /escapes project root/.test(err.message)) throw err;
     }
     return { root, resolved };
   }
