@@ -9,7 +9,6 @@ class BuildFlashRunner {
     this.projectManager = projectManager;
     this.sessionManager = sessionManager;
     this.history = [];
-    this.running = false;
   }
 
   getHistory() {
@@ -30,7 +29,6 @@ class BuildFlashRunner {
         startedAt,
         finishedAt: null,
       };
-      this.running = true;
       this.eventBus.emit('job_started', { id: job.id, kind, cmd, cwd, startedAt });
 
       const MAX_OUTPUT = 512 * 1024;
@@ -63,7 +61,6 @@ class BuildFlashRunner {
         job.exitCode = code;
         job.status = code === 0 ? 'success' : 'failed';
         job.finishedAt = Date.now();
-        this.running = false;
         pushHistory();
         this.eventBus.emit('job_finished', job);
         resolve(job);
@@ -74,7 +71,6 @@ class BuildFlashRunner {
         job.exitCode = -1;
         job.status = 'failed';
         job.finishedAt = Date.now();
-        this.running = false;
         pushHistory();
         this.eventBus.emit('job_finished', job);
         resolve(job);

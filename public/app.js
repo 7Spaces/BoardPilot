@@ -26,7 +26,6 @@
     paneRxMode: new Map(), // id -> 'text' | 'hex' | 'dump'
     paneRepeatOpen: new Map(), // id -> boolean
     highlightDraft: [],
-    activeTransfer: null,
     xtermMap: new Map(), // id -> { term, fitAddon, resizeObs, atLineStart, hexOffset }
     activeSessionId: null,
     sessionOrder: [],
@@ -55,14 +54,12 @@
     timeline: {
       events: [],
       cores: [],
-      offsets: {},
       level: 'all',
       q: '',
       correlation: null,
     },
     workflow: {
       current: null,
-      history: [],
     },
     profiles: [],
     selectedProfileId: 'demo-mcu',
@@ -85,9 +82,14 @@
     toast._t = setTimeout(() => el.classList.add('hidden'), 2800);
   }
 
+  let sharedAudioCtx = null;
   function playAlertTone(urgent = false) {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtor) return;
+      if (!sharedAudioCtx) sharedAudioCtx = new AudioCtor();
+      if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
+      const ctx = sharedAudioCtx;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = urgent ? 'triangle' : 'sine';
@@ -238,7 +240,6 @@
       if (payload.controlMode) state.controlMode = payload.controlMode;
       const urlMode = new URLSearchParams(window.location.search).get('mode');
       const isPluginMode = (urlMode || payload.mode || 'standalone') === 'plugin';
-      state.uiMode = isPluginMode ? 'plugin' : 'standalone';
       document.body.classList.toggle('mode-plugin', isPluginMode);
       if (isPluginMode && $('.itab.active')?.dataset?.tab === 'chat') {
         switchInspectorTab('diag');
@@ -337,10 +338,19 @@
     }
 
     if (type === 'session_closed') {
-      disposeXterm(payload.sessionId);
-      state.sessions.delete(payload.sessionId);
-      state.buffers.delete(payload.sessionId);
-      if (state.activeSessionId === payload.sessionId) {
+      const sid = payload.sessionId;
+      disposeXterm(sid);
+      state.sessions.delete(sid);
+      state.buffers.delete(sid);
+      state.cmdHistory.delete(sid);
+      state.cmdHistIdx.delete(sid);
+      state.paneFilters.delete(sid);
+      state.paneTimestamps.delete(sid);
+      state.paneDrafts.delete(sid);
+      state.paneRawMode.delete(sid);
+      state.paneRxMode.delete(sid);
+      state.paneRepeatOpen.delete(sid);
+      if (state.activeSessionId === sid) {
         state.activeSessionId = state.sessions.size > 0 ? Array.from(state.sessions.keys())[0] : null;
       }
       renderSessions();
@@ -408,12 +418,14 @@
       $('#job-status-badge').textContent = ok ? `${payload.kind.toUpperCase()} OK` : `${payload.kind.toUpperCase()} FAIL (${payload.exitCode})`;
       $('#job-status-badge').className = `badge ${ok ? 'ok' : 'err'}`;
       state.jobs.unshift(payload);
+      if (state.jobs.length > 100) state.jobs.length = 100;
       toast(ok ? `${payload.kind} completed` : `${payload.kind} failed (exit ${payload.exitCode})`, !ok);
       return;
     }
 
     if (type === 'guard_approval') {
       state.guardApprovals.unshift(payload);
+      if (state.guardApprovals.length > 100) state.guardApprovals.length = 100;
       renderGuardApprovals();
       playAlertTone(true);
       toast(`GUARD BLOCKED: ${payload.command}`, true);
@@ -430,6 +442,7 @@
 
     if (type === 'user_prompt') {
       state.prompts.unshift(payload);
+      if (state.prompts.length > 100) state.prompts.length = 100;
       renderPrompts();
       playAlertTone(false);
       toast(`AI needs your action: ${payload.title}`);
@@ -476,13 +489,13 @@
     }
 
     if (type === 'transfer_progress') {
-      state.activeTransfer = payload;
       updateTransferProgress(payload);
       return;
     }
 
     if (type === 'test_run_started') {
       state.testRuns.unshift(payload);
+      if (state.testRuns.length > 100) state.testRuns.length = 100;
       renderTestRuns();
       return;
     }
@@ -916,7 +929,7 @@
           ? `${item.port} · ${item.baudRate}`
           : `${item.host}:${item.port}`;
         return `
-          <div class="conn-history-item" data-hist-key="${escapeHtml(item.key)}">
+          <div class="conn-history-item">
             <div class="conn-hist-meta" data-hist-connect="${escapeHtml(item.key)}" title="Click to connect ${escapeHtml(sub)}">
               <div class="conn-hist-name">${escapeHtml(item.name)}</div>
               <div class="conn-hist-sub">${escapeHtml(sub)}</div>
@@ -1351,7 +1364,7 @@
       e.stopPropagation();
       const sel = term.getSelection();
       if (sel) {
-        navigator.clipboard?.writeText(sel);
+        copyToClipboard(sel);
         toast('Copied selection');
         term.clearSelection();
         floatBar.classList.add('hidden');
@@ -1490,7 +1503,7 @@
     // Copy on Cmd+C / Ctrl+C when selection exists; otherwise let Ctrl+C go to device
     term.attachCustomKeyEventHandler((ev) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
-        navigator.clipboard?.writeText(term.getSelection());
+        copyToClipboard(term.getSelection());
         return false;
       }
       if (ev.metaKey && ev.key.toLowerCase() === 'v') {
@@ -1552,7 +1565,7 @@
         }
         sendToSession(sessionId, draft, { lineEnding: eol });
         if (draft) {
-          if (hist[hist.length - 1] !== draft) hist.push(draft);
+          if (hist[hist.length - 1] !== draft) { hist.push(draft); if (hist.length > 200) hist.shift(); }
           state.cmdHistory.set(sessionId, hist);
           state.cmdHistIdx.set(sessionId, hist.length);
         }
@@ -2236,7 +2249,7 @@
       sendToSession(sessionId, val, { lineEnding: eol, hex });
       if (val) {
         const hist = state.cmdHistory.get(sessionId) || [];
-        if (hist[hist.length - 1] !== val) hist.push(val);
+        if (hist[hist.length - 1] !== val) { hist.push(val); if (hist.length > 200) hist.shift(); }
         state.cmdHistory.set(sessionId, hist);
         state.cmdHistIdx.set(sessionId, hist.length);
       }
@@ -2477,6 +2490,8 @@
     $$('.itab').forEach((t) => t.classList.toggle('active', t.dataset.tab === tabName));
     $$('.ipanel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tabName}`));
     $('#inspector-drawer').classList.remove('collapsed');
+    $('#resizer-right')?.classList.remove('hidden');
+    localStorage.setItem('bp_inspector_collapsed', '0');
   }
 
   async function runBuild() {
@@ -3122,9 +3137,6 @@
     }
   }
 
-  function renderChatModels() {
-    renderChatPickers();
-  }
 
   function renderChatStatus() {
     const bar = $('#chat-provider-status');
@@ -3846,7 +3858,6 @@
     $('#btn-clear-conn-history')?.addEventListener('click', () => {
       saveConnHistory([]);
       renderConnHistory();
-      renderWorkspace();
       toast('Connection history cleared');
     });
 
@@ -3864,9 +3875,6 @@
     });
 
     $('#btn-rescan-ports')?.addEventListener('click', scanPorts);
-    $('#btn-quick-build')?.addEventListener('click', runBuild);
-    $('#btn-quick-flash')?.addEventListener('click', runFlash);
-    $('#btn-quick-verify')?.addEventListener('click', runVerify);
     $('#btn-panel-build')?.addEventListener('click', runBuild);
     $('#btn-panel-flash')?.addEventListener('click', runFlash);
     $('#btn-panel-verify')?.addEventListener('click', runVerify);
@@ -4014,7 +4022,16 @@
     });
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeChatPickers();
+      if (e.key === 'Escape') {
+        closeChatPickers();
+        $$('.modal:not(.hidden)').forEach((m) => m.classList.add('hidden'));
+      }
+    });
+
+    $$('.modal').forEach((m) => {
+      m.addEventListener('click', (e) => {
+        if (e.target === m) m.classList.add('hidden');
+      });
     });
 
     window.addEventListener('resize', closeChatPickers);
@@ -4197,25 +4214,25 @@
     });
 
     $('#btn-copy-dsh')?.addEventListener('click', () => {
-      navigator.clipboard?.writeText($('#dsh-config-pre').textContent);
+      copyToClipboard($('#dsh-config-pre').textContent);
       toast('Copied DeepSeek Harness YAML config');
     });
 
     $('#btn-copy-dsh-prompt')?.addEventListener('click', () => {
       const promptText = state.mcpInfo?.dshSelfInstallPrompt || '';
       if (promptText) {
-        navigator.clipboard?.writeText(promptText);
+        copyToClipboard(promptText);
         toast('Copied self-install prompt — paste into DeepSeek Harness chat');
       }
     });
 
     $('#btn-copy-codex').addEventListener('click', () => {
-      navigator.clipboard?.writeText($('#codex-config-pre').textContent);
+      copyToClipboard($('#codex-config-pre').textContent);
       toast('Copied Codex MCP config');
     });
 
     $('#btn-copy-antigravity').addEventListener('click', () => {
-      navigator.clipboard?.writeText($('#antigravity-config-pre').textContent);
+      copyToClipboard($('#antigravity-config-pre').textContent);
       toast('Copied Antigravity MCP config');
     });
 
@@ -4622,7 +4639,7 @@
         e.stopPropagation();
         const sel = getTlSelection();
         if (sel) {
-          navigator.clipboard?.writeText(sel);
+          copyToClipboard(sel);
           toast('Copied selection');
           window.getSelection()?.removeAllRanges();
           tlFloat.classList.add('hidden');
@@ -4919,7 +4936,6 @@
     });
 
     $('#btn-sec-mode-pill')?.addEventListener('click', () => {
-      $('#inspector-drawer')?.classList.remove('collapsed');
       switchInspectorTab('security');
     });
 

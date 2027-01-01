@@ -78,6 +78,7 @@ const MCP_TOOLS = [
       properties: {
         id: { type: 'string' },
         approved: { type: 'boolean' },
+        alwaysAllow: { type: 'boolean' },
         note: { type: 'string' },
       },
       required: ['id', 'approved'],
@@ -1302,6 +1303,7 @@ class McpDispatcher {
         case 'boardpilot_ui_resolve_guard':
           result = this.guard.resolveApproval(args.id, {
             approved: Boolean(args.approved),
+            alwaysAllow: Boolean(args.alwaysAllow),
             note: args.note || '',
           });
           break;
@@ -1805,7 +1807,14 @@ class McpDispatcher {
       if (method === 'resources/read') {
         const uri = params?.uri;
         if (uri === WORKBENCH_URI) {
-          const html = fs.readFileSync(WORKBENCH_HTML_PATH, 'utf8');
+          const mtime = fs.statSync(WORKBENCH_HTML_PATH).mtimeMs;
+          if (!this._workbenchCache || this._workbenchCache.mtime !== mtime) {
+            this._workbenchCache = {
+              mtime,
+              html: fs.readFileSync(WORKBENCH_HTML_PATH, 'utf8'),
+            };
+          }
+          const html = this._workbenchCache.html;
           return {
             jsonrpc: '2.0',
             id,

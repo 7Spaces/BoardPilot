@@ -372,34 +372,42 @@
         return state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0] || null;
       }
 
+      let lastTabsSig = '';
+      let lastGuardId = null;
+      let lastPromptId = null;
+
       function renderHeaderAndTabs() {
         const tabs = $('#tabs');
-        if (state.sessions.length === 0) {
-          tabs.innerHTML = '<span style="color:var(--muted);font-size:11px;padding:4px;">No active sessions — click + Connect</span>';
-        } else {
-          tabs.innerHTML = state.sessions.map((s) => `
-            <button class="tab ${s.id === state.activeSessionId ? 'active' : ''}" data-sid="${esc(s.id)}">
-              <span class="dot ${esc(s.status)}"></span>
-              <span>${esc(s.name)}</span>
-              <span class="tab-x" data-close-sid="${esc(s.id)}">&times;</span>
-            </button>
-          `).join('');
-          tabs.querySelectorAll('.tab').forEach((el) => {
-            el.addEventListener('click', (e) => {
-              if (e.target.dataset.closeSid) return;
-              state.activeSessionId = el.dataset.sid;
-              renderHeaderAndTabs();
-              renderTerminalFull();
-              pollNow();
+        const tabsSig = state.sessions.map((s) => `${s.id}:${s.name}:${s.status}:${s.id === state.activeSessionId ? 1 : 0}`).join('|');
+        if (tabsSig !== lastTabsSig) {
+          lastTabsSig = tabsSig;
+          if (state.sessions.length === 0) {
+            tabs.innerHTML = '<span style="color:var(--muted);font-size:11px;padding:4px;">No active sessions — click + Connect</span>';
+          } else {
+            tabs.innerHTML = state.sessions.map((s) => `
+              <button class="tab ${s.id === state.activeSessionId ? 'active' : ''}" data-sid="${esc(s.id)}">
+                <span class="dot ${esc(s.status)}"></span>
+                <span>${esc(s.name)}</span>
+                <span class="tab-x" data-close-sid="${esc(s.id)}">&times;</span>
+              </button>
+            `).join('');
+            tabs.querySelectorAll('.tab').forEach((el) => {
+              el.addEventListener('click', (e) => {
+                if (e.target.dataset.closeSid) return;
+                state.activeSessionId = el.dataset.sid;
+                renderHeaderAndTabs();
+                renderTerminalFull();
+                pollNow();
+              });
             });
-          });
-          tabs.querySelectorAll('[data-close-sid]').forEach((btn) => {
-            btn.addEventListener('click', async (e) => {
-              e.stopPropagation();
-              await callTool('boardpilot_close_session', { sessionId: btn.dataset.closeSid });
-              pollNow();
+            tabs.querySelectorAll('[data-close-sid]').forEach((btn) => {
+              btn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await callTool('boardpilot_disconnect', { action: 'close', sessionId: btn.dataset.closeSid });
+                pollNow();
+              });
             });
-          });
+          }
         }
 
         const active = getActiveSession();
@@ -453,8 +461,12 @@
 
         if (sessionId === state.activeSessionId) {
           const logEl = $('#term-log');
+          const contentEl = $('#term-content');
           const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 80;
-          $('#term-content').insertAdjacentHTML('beforeend', newEntries.map(formatEntryHtml).join(''));
+          contentEl.insertAdjacentHTML('beforeend', newEntries.map(formatEntryHtml).join(''));
+          while (contentEl.childElementCount > 2000) {
+            contentEl.removeChild(contentEl.firstElementChild);
+          }
           if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
         }
       }
@@ -462,65 +474,79 @@
       function renderBanners() {
         const gBanner = $('#guard-banner');
         const pendingGuard = state.guards.find((g) => g.status === 'pending');
-        if (pendingGuard) {
-          gBanner.classList.remove('hidden');
-          gBanner.innerHTML = `
-            <div>
-              <div class="alert-title">HIGH-RISK COMMAND BLOCKED</div>
-              <div><span class="alert-cmd">${esc(pendingGuard.command)}</span> <span style="color:var(--muted);">${esc(pendingGuard.reason)}</span></div>
-            </div>
-            <div class="bar-grp">
-              <button class="btn btn-danger" id="g-allow">Allow</button>
-              <button class="btn" id="g-reject">Reject</button>
-            </div>
-          `;
-          $('#g-allow').onclick = async () => {
-            await callTool('boardpilot_ui_resolve_guard', { id: pendingGuard.id, approved: true });
-            toast('Approved dangerous command');
-            pollNow();
-          };
-          $('#g-reject').onclick = async () => {
-            await callTool('boardpilot_ui_resolve_guard', { id: pendingGuard.id, approved: false });
-            toast('Rejected dangerous command');
-            pollNow();
-          };
-        } else {
-          gBanner.classList.add('hidden');
-          gBanner.innerHTML = '';
+        const nextGuardId = pendingGuard ? pendingGuard.id : null;
+        if (nextGuardId !== lastGuardId) {
+          lastGuardId = nextGuardId;
+          if (pendingGuard) {
+            const allowAlways = pendingGuard.ruleId !== 'protected_flash_region';
+            gBanner.classList.remove('hidden');
+            gBanner.innerHTML = `
+              <div>
+                <div class="alert-title">HIGH-RISK COMMAND BLOCKED</div>
+                <div><span class="alert-cmd">${esc(pendingGuard.command)}</span> <span style="color:var(--muted);">${esc(pendingGuard.reason)}</span></div>
+              </div>
+              <div class="bar-grp">
+                ${allowAlways ? '<label style="display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--muted);"><input type="checkbox" id="g-always" /> Always allow</label>' : ''}
+                <button class="btn btn-danger" id="g-allow">Allow</button>
+                <button class="btn" id="g-reject">Reject</button>
+              </div>
+            `;
+            $('#g-allow').onclick = async () => {
+              await callTool('boardpilot_ui_resolve_guard', {
+                id: pendingGuard.id,
+                approved: true,
+                alwaysAllow: Boolean($('#g-always')?.checked),
+              });
+              toast('Approved command');
+              pollNow();
+            };
+            $('#g-reject').onclick = async () => {
+              await callTool('boardpilot_ui_resolve_guard', { id: pendingGuard.id, approved: false });
+              toast('Rejected dangerous command');
+              pollNow();
+            };
+          } else {
+            gBanner.classList.add('hidden');
+            gBanner.innerHTML = '';
+          }
         }
 
         const pBanner = $('#prompt-banner');
         const pendingPrompt = state.prompts.find((p) => p.status === 'pending');
-        if (pendingPrompt) {
-          pBanner.classList.remove('hidden');
-          pBanner.innerHTML = `
-            <div>
-              <div class="alert-title">AI Needs Action: ${esc(pendingPrompt.title)}</div>
-              <div>${esc(pendingPrompt.instruction)}</div>
-            </div>
-            <div class="bar-grp">
-              <input id="p-note" type="text" placeholder="Note…" style="width:120px;" />
-              <button class="btn btn-warn" id="p-done">Done / Continue</button>
-            </div>
-          `;
-          $('#p-done').onclick = async () => {
-            await callTool('boardpilot_ui_resolve_prompt', {
-              id: pendingPrompt.id,
-              status: 'completed',
-              note: $('#p-note').value,
-            });
-            toast('Continued AI debugging');
-            pollNow();
-          };
-        } else {
-          pBanner.classList.add('hidden');
-          pBanner.innerHTML = '';
+        const nextPromptId = pendingPrompt ? pendingPrompt.id : null;
+        if (nextPromptId !== lastPromptId) {
+          lastPromptId = nextPromptId;
+          if (pendingPrompt) {
+            pBanner.classList.remove('hidden');
+            pBanner.innerHTML = `
+              <div>
+                <div class="alert-title">AI Needs Action: ${esc(pendingPrompt.title)}</div>
+                <div>${esc(pendingPrompt.instruction)}</div>
+              </div>
+              <div class="bar-grp">
+                <input id="p-note" type="text" placeholder="Note…" style="width:120px;" />
+                <button class="btn btn-warn" id="p-done">Done / Continue</button>
+              </div>
+            `;
+            $('#p-done').onclick = async () => {
+              await callTool('boardpilot_ui_resolve_prompt', {
+                id: pendingPrompt.id,
+                status: 'completed',
+                note: $('#p-note').value,
+              });
+              toast('Continued AI debugging');
+              pollNow();
+            };
+          } else {
+            pBanner.classList.add('hidden');
+            pBanner.innerHTML = '';
+          }
         }
       }
 
       // ===== Live Polling via MCP tools/call (Zero CSP issues!) =====
       async function pollNow() {
-        if (state.inFlightPoll) return;
+        if (document.hidden || state.inFlightPoll) return;
         state.inFlightPoll = true;
         try {
           const sid = state.activeSessionId || '';
@@ -703,7 +729,7 @@
         $('#btn-reconnect').addEventListener('click', async () => {
           const a = getActiveSession();
           if (!a) return;
-          await callTool('boardpilot_reconnect_session', { sessionId: a.id });
+          await callTool('boardpilot_disconnect', { action: 'reconnect', sessionId: a.id });
           pollNow();
         });
         $('#baud-select').addEventListener('change', async (e) => {
@@ -725,14 +751,15 @@
           try {
             if (t === 'serial') {
               const port = $('#conn-custom').value.trim() || $('#port-list').value;
-              const s = await callTool('boardpilot_open_serial', { port, baudRate: Number($('#conn-baud').value) });
+              const s = await callTool('boardpilot_connect', { type: 'serial', port, baudRate: Number($('#conn-baud').value) });
               if (s?.id) state.activeSessionId = s.id;
             } else {
               const raw = $('#conn-custom').value.trim() || '127.0.0.1:2323';
               const [host, pStr] = raw.split(':');
-              const s = await callTool('boardpilot_open_telnet', {
+              const s = await callTool('boardpilot_connect', {
+                type: 'telnet',
                 host: host || '127.0.0.1',
-                port: Number(pStr || (t === 'virtual-telnet' ? 2323 : 23)),
+                telnetPort: Number(pStr || (t === 'virtual-telnet' ? 2323 : 23)),
                 virtual: t === 'virtual-telnet',
               });
               if (s?.id) state.activeSessionId = s.id;
@@ -768,9 +795,10 @@
 
       async function scanPorts() {
         try {
-          const res = await callTool('boardpilot_list_ports', {});
+          const res = await callTool('boardpilot_status', {});
+          const ports = res?.ports?.ports || res?.ports || [];
           const sel = $('#port-list');
-          sel.innerHTML = (res.ports || []).map((p) =>
+          sel.innerHTML = ports.map((p) =>
             `<option value="${esc(p.path)}">${esc(p.path)} (${esc(p.description || '')})</option>`
           ).join('');
         } catch {
@@ -780,9 +808,12 @@
 
       async function boot() {
         bindUi();
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden) pollNow();
+        });
         try {
           const initRes = await sendRpc('ui/initialize', {
-            appInfo: { name: 'BoardPilot MCP App', version: '0.4.0' },
+            appInfo: { name: 'BoardPilot MCP App', version: '0.8.2' },
             appCapabilities: {},
             protocolVersion: '2026-01-26',
           });

@@ -160,10 +160,6 @@ class ByteStreamReader {
     }
   }
 
-  clear() {
-    this.buf = Buffer.alloc(0);
-  }
-
   _flush() {
     while (this.waiters.length > 0) {
       const w = this.waiters[0];

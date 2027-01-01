@@ -1,6 +1,6 @@
 {
   "name": "boardpilot",
-  "version": "0.6.0",
+  "version": "0.8.2",
   "description": "Collaborative embedded debugging workbench & MCP server for Codex Desktop, Antigravity, and generic MCP clients: multi-Serial/Telnet, control modes (Manual/Collaborative/Autopilot), session locks, and closed-loop build/flash/verify.",
   "author": {
     "name": "7Spaces",

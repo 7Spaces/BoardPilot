@@ -6,21 +6,18 @@
   <title>BoardPilot — Collaborative Embedded Debugging &amp; MCP Workbench</title>
   <meta name="description" content="Open-source multi-serial, multi-Telnet visual terminal and Codex/Antigravity MCP workbench for collaborative AI embedded debugging." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230c0f14' stroke='%232ea8a0' stroke-width='2'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='monospace' font-weight='700' font-size='14' fill='%232ea8a0'%3EBP%3C/text%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/vendor/xterm/css/xterm.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
+  <div class="app-shell">
     <!-- Top Header Bar -->
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">BP</span>
           <span class="brand-name">BoardPilot</span>
-          <span class="brand-ver">v0.8</span>
+          <span id="brand-ver" class="brand-ver">v0.8.2</span>
         </div>
         <div class="divider-v"></div>
         <label class="sr-only" for="project-select">Project</label>
@@ -30,10 +27,10 @@
 
       <div class="topbar-center">
         <div class="segmented" role="group" aria-label="Terminal Layout">
-          <button id="layout-tabs" class="seg-btn active" data-layout="tabs">Tabs</button>
-          <button id="layout-split" class="seg-btn" data-layout="split">Split 2</button>
-          <button id="layout-grid" class="seg-btn" data-layout="grid">Grid 2×2</button>
-          <button id="layout-timeline" class="seg-btn" data-layout="timeline" title="Unified millisecond-aligned multi-core log timeline">Timeline</button>
+          <button class="seg-btn active" data-layout="tabs">Tabs</button>
+          <button class="seg-btn" data-layout="split">Split 2</button>
+          <button class="seg-btn" data-layout="grid">Grid 2×2</button>
+          <button class="seg-btn" data-layout="timeline" title="Unified millisecond-aligned multi-core log timeline">Timeline</button>
         </div>
         <button id="btn-split-dir" class="btn btn-xs btn-ghost hidden" title="Toggle Split Direction (Left/Right vs Top/Bottom)">⬌ 左右</button>
         <button id="btn-split-swap" class="btn btn-xs btn-ghost hidden" title="Swap Left/Right (or Top/Bottom) Serial Panes">⇄ 互换</button>
@@ -43,7 +40,7 @@
           <button class="seg-btn split-preset-btn" data-split-ratio="30">3:7</button>
         </div>
         <button id="btn-grid-row-preset" class="btn btn-xs btn-ghost hidden" title="Cycle Grid row ratio (1:1 / 7:3 / 3:7)">行 1:1</button>
-        <div class="segmented" id="control-mode-bar" role="group" aria-label="AI Control Mode" title="User vs AI Terminal Control Mode">
+        <div class="segmented" role="group" aria-label="AI Control Mode" title="User vs AI Terminal Control Mode">
           <button class="ctrl-mode-btn" data-ctrl-mode="manual" title="Manual: User read/write, AI read-only">Manual</button>
           <button class="ctrl-mode-btn active" data-ctrl-mode="collaborative" title="Collaborative: Shared I/O with session locks during flash/reboot">Collab</button>
           <button class="ctrl-mode-btn" data-ctrl-mode="autopilot" title="Autopilot: AI closed-loop execution, user can take over anytime">Autopilot</button>
@@ -104,7 +101,7 @@
         </section>
 
         <section class="side-section side-footer">
-          <div class="project-meta">
+          <div>
             <div class="meta-label">Target Board</div>
             <div id="meta-board" class="meta-value">—</div>
             <div class="meta-label" style="margin-top:8px;">Workspace Path</div>
@@ -143,7 +140,7 @@
             <select id="chat-thread-select" class="chat-thread-select" title="Switch conversation"></select>
             <div class="chat-header-actions">
               <button id="btn-chat-new" type="button" class="chat-icon-btn" title="New conversation">+</button>
-              <button id="btn-chat-env-toggle" type="button" class="chat-icon-btn chat-env-btn" title="CLI status, Custom API relay, auto-link MCP &amp; WSL settings">
+              <button id="btn-chat-env-toggle" type="button" class="chat-icon-btn" title="CLI status, Custom API relay, auto-link MCP &amp; WSL settings">
                 <span id="chat-active-dot" class="chat-status-dot"></span>
               </button>
               <button id="btn-chat-del" type="button" class="chat-icon-btn danger" title="Delete conversation">&times;</button>
@@ -470,7 +467,7 @@
                 <button id="btn-run-diag" class="btn btn-xs btn-primary">Analyze</button>
               </div>
             </div>
-            <div id="diag-summary" class="diag-summary muted">
+            <div id="diag-summary" class="muted">
               Click "Analyze" to scan the active terminal for HardFaults, panics, watchdogs, I2C/SPI errors, and baud rate mismatches.
             </div>
           </div>

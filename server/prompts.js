@@ -24,10 +24,6 @@ class UserActionQueue {
     return this.list().filter((p) => p.status === 'pending');
   }
 
-  getById(id) {
-    return this.prompts.get(id) || null;
-  }
-
   _prune() {
     if (this.prompts.size <= 200) return;
     for (const [id, rec] of this.prompts) {

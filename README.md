@@ -5,7 +5,7 @@
 
 ---
 
-## 核心特性 (v0.1.0)
+## 核心特性 (v0.8.2)
 
 - **项目管理 (Project Selection)**：支持创建、切换和管理多个嵌入式项目（绑定目标板、工作目录、编译命令、烧录命令、验证正则及快捷命令宏）。
 - **多串口 & 多 Telnet**：同时打开多个串口（支持真实硬件 `/dev/ttyUSB*`, `/dev/ttyACM*`, `COM*` 与内置虚拟开发板）和多个 Telnet 会话（内置 IAC 协议协商处理）。
@@ -97,7 +97,7 @@ npm run setup:codex
 
 ## 接入 Codex Desktop（Codex Plugin + 内置浏览器面板）
 
-仓库已内置标准 Codex Plugin 与本地市场清单（[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)、[`.codex-plugin/plugin.json`](.codex-plugin/plugin.json)、[`.mcp.json`](.mcp.json)、[`mcp.json`](mcp.json)）：
+仓库已内置标准 Codex Plugin 与本地市场清单（[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json)、[`.codex-plugin/plugin.json`](.codex-plugin/plugin.json)、[`.mcp.json`](.mcp.json)）：
 
 1. 在本地执行：
    ```bash
@@ -107,7 +107,7 @@ npm run setup:codex
    ```
 2. 在 Codex Desktop 中使用内置浏览器面板打开 `http://127.0.0.1:3456`（或对 Codex 说：`使用内置浏览器打开 http://127.0.0.1:3456，保持调试面板可见，通过 BoardPilot MCP 操作开发板`）。
 3. **两种运行模式（`Standalone` 独立版 vs `Plugin` 插件精简版）**：
-   - `BOARDPILOT_MODE=plugin`（`.mcp.json` / `mcp.json` 默认启用）：MCP 工具集收敛为约 14 个核心工具（兼容旧工具调用），前端隐藏与 IDE 重复的 `Files` / `AI Chat` / `MCP` 面板，且默认不自动打开虚拟串口（需演示时可加 `DEMO_SESSION=1`）。
+   - `BOARDPILOT_MODE=plugin`（`.mcp.json` 默认启用）：MCP 工具集收敛为约 15 个核心工具（兼容旧工具调用），前端隐藏与 IDE 重复的 `Files` / `AI Chat` / `MCP` 面板，且默认不自动打开虚拟串口（需演示时可加 `DEMO_SESSION=1`）。
 4. **三种人机控制模式**（顶部栏可随时切换）：
    - **Manual**：用户读写，AI 只读观察
    - **Collaborative（默认）**：人机共享会话，烧录/重启/交互命令期间通过会话锁防输入干扰

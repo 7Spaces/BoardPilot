@@ -36,8 +36,10 @@ out_zip = ${JSON.stringify(zipPath)}
 prefix = "BoardPilot-v${ver}"
 include_items = [
     "package.json", "package-lock.json", "README.md", "LICENSE",
-    "start.sh", "start.bat",
-    "server", "mcp", "public", "scripts", "samples"
+    "start.sh", "start.bat", "stop.sh", "stop.bat",
+    "restart.sh", "restart.bat", "desktop.sh", "desktop.bat",
+    ".mcp.json", "mcp_config.json", "plugin.json",
+    "electron", "server", "mcp", "public", "scripts", "samples", "skills"
 ]
 skip_dirs = {"node_modules", ".git", "dist", "data", "build", "__pycache__"}
 

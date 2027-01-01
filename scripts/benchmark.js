@@ -226,7 +226,8 @@ async function benchMcpHttp() {
 }
 
 async function main() {
-  console.log('Running BoardPilot v0.8.1 Benchmarks...\n');
+  const ver = require('../package.json').version;
+  console.log(`Running BoardPilot v${ver} Benchmarks...\n`);
   const ringBuffer = await benchRingBufferAndRead();
   const triggers = await benchTriggers();
   const utf8Stream = await benchUtf8Stream();
