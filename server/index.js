@@ -25,7 +25,7 @@ const { analyzeLogs } = require('./analyzer');
 const { symbolizeCrash, findElfFiles } = require('./symbolizer');
 const { McpDispatcher, MCP_TOOLS, buildMcpConfigs } = require('./mcp-handler');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
+const { ROOT_DIR } = require('./utils');
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const PKG_VERSION = require('../package.json').version || '0.8.2';
 

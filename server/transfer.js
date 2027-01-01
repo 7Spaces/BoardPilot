@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
+const { ROOT_DIR } = require('./utils');
 const DOWNLOADS_DIR = path.join(ROOT_DIR, 'data', 'downloads');
 
 // Standard XMODEM / YMODEM control bytes

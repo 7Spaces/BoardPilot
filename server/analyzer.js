@@ -72,10 +72,7 @@ const RULES = [
   },
 ];
 
-function stripAnsi(str) {
-  // eslint-disable-next-line no-control-regex
-  return String(str).replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-}
+const { stripAnsi } = require('./utils');
 
 function analyzeLogs(entries, options = {}) {
   const maxLines = options.maxLines || 500;

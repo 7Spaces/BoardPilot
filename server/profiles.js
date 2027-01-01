@@ -4,8 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
+const { ROOT_DIR, DATA_DIR } = require('./utils');
 const PROFILES_FILE = path.join(DATA_DIR, 'profiles.json');
 
 const BUILTIN_PROFILES = [

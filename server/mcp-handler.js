@@ -1390,12 +1390,14 @@ class McpDispatcher {
               verifyPattern: args.verifyPattern,
               timeoutMs: args.timeoutMs || 20000,
             });
-            const sessions = this.sessionManager.list();
-            const diagId = args.sessionId || sessions[0]?.id;
-            let diagnostics = null;
-            if (diagId) {
-              const rd = this.sessionManager.read(diagId, { maxEntries: 300 });
-              diagnostics = analyzeLogs(rd.entries, { maxLines: 300 });
+            let diagnostics = wfResult.analysis || null;
+            if (!diagnostics) {
+              const sessions = this.sessionManager.list();
+              const diagId = args.sessionId || wfResult.sessionId || sessions[0]?.id;
+              if (diagId) {
+                const rd = this.sessionManager.read(diagId, { maxEntries: 300 });
+                diagnostics = analyzeLogs(rd.entries, { maxLines: 300 });
+              }
             }
             result = { ...wfResult, diagnostics };
           } finally {

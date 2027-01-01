@@ -5,8 +5,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
+const { ROOT_DIR, DATA_DIR } = require('./utils');
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const SAMPLE_DIR = path.join(ROOT_DIR, 'samples', 'demo-mcu');
 

@@ -1,21 +1,10 @@
 'use strict';
 
-const { stripAnsi } = require('./analyzer');
+const { stripAnsi, formatTimeMs: formatMs } = require('./utils');
 const { RingBuffer } = require('./ring-buffer');
 
 const MAX_TIMELINE_EVENTS = 20000;
 const CORE_PALETTE = ['#2ea8a0', '#4aa3f0', '#f5b942', '#d18ce0', '#34d399', '#fb923c', '#f472b6'];
-
-function pad2(n) {
-  return String(n).padStart(2, '0');
-}
-function pad3(n) {
-  return String(n).padStart(3, '0');
-}
-function formatMs(ts) {
-  const d = new Date(ts);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
-}
 
 function classifyLevel(source, cleanText) {
   if (source === 'ai') return 'ai';

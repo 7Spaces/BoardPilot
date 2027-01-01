@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFile, execFileSync } = require('child_process');
 const { promisify } = require('util');
-const { stripAnsi } = require('./analyzer');
+const { stripAnsi } = require('./utils');
 
 const execFileAsync = promisify(execFile);
 const addr2lineCache = new Map();

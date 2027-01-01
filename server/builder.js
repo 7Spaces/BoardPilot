@@ -78,30 +78,29 @@ class BuildFlashRunner {
     });
   }
 
-  async runShell({ cmd, projectId, releaseSerial = false, kind = 'exec' } = {}) {
-    const project = projectId ? this.projectManager.getById(projectId) : this.projectManager.getActive();
-    if (!project) throw new Error('No active project');
-    if (!cmd || !String(cmd).trim()) throw new Error('Command is required');
-
+  async _runWithSerialRelease(releaseSerial, fn) {
     let pausedIds = [];
     if (releaseSerial) {
       pausedIds = this.sessionManager.pauseSerialForFlash();
     }
-
-    let job;
+    let result;
     try {
-      job = await this._runCommand(kind, String(cmd), project.rootPath);
+      result = await fn();
     } finally {
       if (pausedIds.length > 0) {
+        // Small settle delay so bootloader/USB-UART re-enumerates cleanly
         await new Promise((r) => setTimeout(r, 250));
         this.sessionManager.resumeSerialAfterFlash(pausedIds);
       }
     }
+    return { ...result, pausedSessions: pausedIds };
+  }
 
-    return {
-      ...job,
-      pausedSessions: pausedIds,
-    };
+  async runShell({ cmd, projectId, releaseSerial = false, kind = 'exec' } = {}) {
+    const project = projectId ? this.projectManager.getById(projectId) : this.projectManager.getActive();
+    if (!project) throw new Error('No active project');
+    if (!cmd || !String(cmd).trim()) throw new Error('Command is required');
+    return this._runWithSerialRelease(releaseSerial, () => this._runCommand(kind, String(cmd), project.rootPath));
   }
 
   async build(projectId, customCmd) {
@@ -121,28 +120,8 @@ class BuildFlashRunner {
     if (!cmd) {
       throw new Error('No flash command configured yet. Let AI inspect the codebase and run boardpilot_run_command with releaseSerial=true, or set flashCmd in project settings.');
     }
-
     const autoRelease = options.autoReopenSerial !== undefined ? options.autoReopenSerial : project.autoReopenSerial;
-    let pausedIds = [];
-    if (autoRelease) {
-      pausedIds = this.sessionManager.pauseSerialForFlash();
-    }
-
-    let job;
-    try {
-      job = await this._runCommand('flash', cmd, project.rootPath);
-    } finally {
-      if (pausedIds.length > 0) {
-        // Small settle delay so bootloader/USB-UART re-enumerates cleanly
-        await new Promise((r) => setTimeout(r, 250));
-        this.sessionManager.resumeSerialAfterFlash(pausedIds);
-      }
-    }
-
-    return {
-      ...job,
-      pausedSessions: pausedIds,
-    };
+    return this._runWithSerialRelease(autoRelease, () => this._runCommand('flash', cmd, project.rootPath));
   }
 
   async buildFlashVerify({ projectId, sessionId, verifyPattern, timeoutMs = 6000 } = {}) {

@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
+const { ROOT_DIR } = require('./utils');
 const MCP_ENTRY = path.join(ROOT_DIR, 'mcp', 'server.js');
 const SKILL_SRC = path.join(ROOT_DIR, 'skills', 'boardpilot-debug', 'SKILL.md');
 
