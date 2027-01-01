@@ -4,7 +4,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, execFileSync, spawnSync } = require('child_process');
+const { spawn, execFile, execFileSync, spawnSync } = require('child_process');
+const { promisify } = require('util');
+const { StringDecoder } = require('string_decoder');
+const execFileAsync = promisify(execFile);
 const { buildDshPatchYaml, MCP_TOOLS } = require('./mcp-handler');
 const { maskSecret } = require('./settings');
 
@@ -576,10 +579,8 @@ function parseAgyModelsOutput(raw) {
   for (const rawLine of cleaned.split(/\r?\n/)) {
     const line = rawLine.trim().replace(/^[-*•]\s+/, '');
     if (!line) continue;
-    if (/^(model|id|slug|available|name|---+|===+)/i.test(line) && !/^(gemini|claude|gpt|deepseek|orchestrator)/i.test(line)) {
-      if (/^(model|id|slug|available(\s+models)?|name)\b(\s+(label|display|description|name|status|plan))*\s*:?$/i.test(line) || /^[-=─━\s|+]+$/.test(line)) {
-        continue;
-      }
+    if (/^(model|id|slug|available(\s+models)?|name)\b(\s+(label|display|description|name|status|plan))*\s*:?$/i.test(line) || /^[-=─━\s|+]+$/.test(line)) {
+      continue;
     }
     const m = line.match(/^([a-z0-9][a-z0-9._:/-]{2,})(?:\s{2,}|\t+|\s+[|—–-]\s+|\s+)(.+)?$/i);
     if (!m) {
@@ -1319,8 +1320,329 @@ class ChatManager {
     this.queues = new Map(); // chatId -> Array<{ id, text, quotes, activeSessionId, provider, model, ts }>
     this.agyAuth = null;
     this.state = this._load();
-    this.providers = null;
-    this.detectProviders({ autoLink: true });
+    this._detectVersion = 0;
+    this._saveTimer = null;
+    this._saveDirty = false;
+    this.providers = this._buildDefaultProvidersSkeleton();
+    this._ensureInitialThread();
+    this.refreshCustomProvider();
+  }
+
+  _buildCustomProviderObj() {
+    const customCfg = this.getCustomApiConfig();
+    const customReady = Boolean(customCfg.baseUrl && customCfg.apiKey);
+    return {
+      id: 'custom',
+      name: customCfg.name || 'Custom API',
+      available: customReady,
+      binary: customCfg.baseUrl || null,
+      protocol: customCfg.protocol,
+      baseUrl: customCfg.baseUrl,
+      hasApiKey: Boolean(customCfg.apiKey),
+      apiKeyMasked: maskSecret(customCfg.apiKey),
+      defaultModel: customCfg.model,
+      enableTools: customCfg.enableTools !== false,
+      models: buildCustomModelsList(customCfg),
+      authHint: 'Configure your company relay Base URL & API Key in the AI Chat settings drawer (supports OpenAI Chat Completions & Anthropic Messages with built-in BoardPilot MCP tools).',
+    };
+  }
+
+  _buildDefaultProvidersSkeleton() {
+    const custom = this._buildCustomProviderObj();
+    return {
+      agy: {
+        id: 'agy',
+        name: 'Antigravity CLI (agy)',
+        available: false,
+        binary: null,
+        version: null,
+        diagnosticsVersion: 2,
+        ideLauncher: null,
+        models: DEFAULT_MODELS.agy.map((m) => ({ ...m })),
+        authHint: 'Install via `irm https://antigravity.google/cli/install.ps1 | iex` (Windows) or `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), then run `agy` once to sign in.',
+      },
+      codex: {
+        id: 'codex',
+        name: 'Codex CLI (codex)',
+        available: false,
+        binary: null,
+        models: DEFAULT_MODELS.codex.map((m) => ({ ...m })),
+        authHint: 'Uses your local ChatGPT/Codex account login (run `codex login` once).',
+      },
+      dsh: {
+        id: 'dsh',
+        name: 'DeepSeek Harness (dsh)',
+        available: false,
+        binary: null,
+        models: DEFAULT_MODELS.dsh.map((m) => ({ ...m })),
+        authHint: 'Uses your local DeepSeek Harness config (~/.dsh/). Install with `npm i -g @deepseek-ai/dsh`.',
+      },
+      custom,
+      wsl: {
+        supported: false,
+        distros: [],
+      },
+      defaultProvider: custom.available ? 'custom' : 'agy',
+      mcpLinked: { agy: false, codex: false, dsh: false },
+    };
+  }
+
+  _ensureInitialThread() {
+    if (this.state.threads.length === 0) {
+      this.createThread({
+        title: 'Debug Session #1',
+        provider: this.providers?.defaultProvider || 'agy',
+      });
+    } else if (!this.state.activeThreadId) {
+      this.state.activeThreadId = this.state.threads[0].id;
+    }
+  }
+
+  refreshCustomProvider() {
+    if (!this.providers) {
+      this.providers = this._buildDefaultProvidersSkeleton();
+    }
+    const custom = this._buildCustomProviderObj();
+    this.providers.custom = custom;
+    if (!this.providers.agy?.available && !this.providers.codex?.available && !this.providers.dsh?.available) {
+      this.providers.defaultProvider = custom.available ? 'custom' : 'agy';
+    }
+    return this.providers;
+  }
+
+  async _runAsyncProbe(bin, args, timeout = 3000, { includeStderr = false } = {}) {
+    try {
+      const spec = resolveSpawnCommand(bin, args, process.env);
+      const { stdout, stderr } = await execFileAsync(spec.cmd, spec.args, {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout,
+        shell: spec.shell,
+        env: spec.env,
+      });
+      return includeStderr ? `${stdout || ''}\n${stderr || ''}` : (stdout || '');
+    } catch {
+      return null;
+    }
+  }
+
+  async _runWslAsync(cmdArgs, wslDistro = '', timeout = 3000) {
+    if (process.platform !== 'win32') return null;
+    try {
+      const args = [];
+      if (wslDistro) args.push('-d', wslDistro);
+      args.push('--', ...cmdArgs);
+      const { stdout } = await execFileAsync('wsl.exe', args, {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout,
+      });
+      return stdout || '';
+    } catch {
+      return null;
+    }
+  }
+
+  async _locateBinaryAsync(name) {
+    const cmd = process.platform === 'win32' ? 'where' : 'which';
+    try {
+      const { stdout } = await execFileAsync(cmd, [name], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+      const lines = (stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const picked = pickBestBinaryCandidate(lines, process.platform);
+      if (picked && fs.existsSync(picked)) return picked;
+    } catch {
+      // fall through
+    }
+    const extras = getExtraBinaryPaths(name);
+    for (const cand of extras) {
+      try {
+        if (fs.existsSync(cand)) return cand;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  async detectProvidersAsync({ autoLink = false, useWsl = false, wslDistro = '' } = {}) {
+    const myVersion = ++this._detectVersion;
+    const [agyFoundPath, codexBin, dshBin, wslOut] = await Promise.all([
+      this._locateBinaryAsync('agy'),
+      this._locateBinaryAsync('codex'),
+      this._locateBinaryAsync('dsh'),
+      process.platform === 'win32'
+        ? this._runAsyncProbe('wsl.exe', ['-l', '-q'], 2500)
+        : Promise.resolve(null),
+    ]);
+
+    let agyBin = agyFoundPath;
+    let ideLauncher = null;
+    if (agyBin && isAntigravityIdeLauncher(agyBin)) {
+      ideLauncher = agyBin;
+      agyBin = null;
+    } else if (agyBin) {
+      const helpOut = await this._runAsyncProbe(agyBin, ['--help'], 3500, { includeStderr: true });
+      if (helpOut && /--install-extension|--list-extensions|--disable-extensions/i.test(helpOut) && !/--output-format/i.test(helpOut)) {
+        ideLauncher = agyBin;
+        agyBin = null;
+      }
+    }
+
+    const codexHome = getCodexHome();
+    const configuredCodexDefault = readCodexDefaultModel(codexHome);
+    const codexAutoLabel = configuredCodexDefault
+      ? `Auto (Codex default: ${configuredCodexDefault})`
+      : 'Auto (Codex default)';
+    let codexCacheModels = null;
+    try {
+      const cachePath = path.join(codexHome, 'models_cache.json');
+      if (fs.existsSync(cachePath)) {
+        const parsed = parseCodexModelsCatalog(JSON.parse(fs.readFileSync(cachePath, 'utf8')));
+        if (parsed.length > 0) codexCacheModels = parsed;
+      }
+    } catch {
+      // ignore malformed cache
+    }
+
+    const [agyVerOut, agyJsonOut, codexDebugOut] = await Promise.all([
+      agyBin ? this._runAsyncProbe(agyBin, ['--version'], 2000, { includeStderr: true }) : Promise.resolve(null),
+      agyBin ? this._runAsyncProbe(agyBin, ['models', '--json'], 3000) : Promise.resolve(null),
+      (!codexCacheModels && codexBin) ? this._runAsyncProbe(codexBin, ['debug', 'models'], 3000) : Promise.resolve(null),
+    ]);
+
+    let agyMapped = agyJsonOut ? parseAgyModelsOutput(agyJsonOut) : [];
+    if (agyMapped.length === 0 && agyBin) {
+      const agyPlainOut = await this._runAsyncProbe(agyBin, ['models'], 3000);
+      if (agyPlainOut) agyMapped = parseAgyModelsOutput(agyPlainOut);
+    }
+    if (agyMapped.length === 0 && useWsl && process.platform === 'win32') {
+      const wslAgyJson = await this._runWslAsync(['agy', 'models', '--json'], wslDistro);
+      if (wslAgyJson) agyMapped = parseAgyModelsOutput(wslAgyJson);
+      if (agyMapped.length === 0) {
+        const wslAgyPlain = await this._runWslAsync(['agy', 'models'], wslDistro);
+        if (wslAgyPlain) agyMapped = parseAgyModelsOutput(wslAgyPlain);
+      }
+    }
+
+    let codexMapped = codexCacheModels || [];
+    if (codexMapped.length === 0 && codexDebugOut) {
+      try {
+        codexMapped = parseCodexModelsCatalog(JSON.parse(codexDebugOut));
+      } catch {
+        // fallback to WSL / defaults
+      }
+    }
+    if (codexMapped.length === 0 && useWsl && process.platform === 'win32') {
+      const wslCache = await this._runWslAsync(['sh', '-lc', 'cat "$HOME/.codex/models_cache.json" 2>/dev/null'], wslDistro);
+      if (wslCache) {
+        try {
+          codexMapped = parseCodexModelsCatalog(JSON.parse(wslCache));
+        } catch {
+          // ignore
+        }
+      }
+      if (codexMapped.length === 0) {
+        const wslDebug = await this._runWslAsync(['codex', 'debug', 'models'], wslDistro);
+        if (wslDebug) {
+          try {
+            codexMapped = parseCodexModelsCatalog(JSON.parse(wslDebug));
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    if (myVersion !== this._detectVersion) {
+      return this.providers;
+    }
+
+    const agyVersion = agyVerOut
+      ? (stripAnsiSimple(agyVerOut).split(/\r?\n/).map((s) => s.trim()).find(Boolean) || '').slice(0, 80) || null
+      : null;
+    const agyModels = agyMapped.length > 0
+      ? [{ id: '', label: 'Auto (Antigravity default)' }, ...agyMapped]
+      : DEFAULT_MODELS.agy;
+    const codexModels = codexMapped.length > 0
+      ? [{ id: '', label: codexAutoLabel }, ...codexMapped]
+      : [{ id: '', label: codexAutoLabel }, ...DEFAULT_MODELS.codex.slice(1)];
+
+    const dshModels = probeModelsForDsh();
+    const wslDistros = wslOut
+      ? wslOut.replace(/\0/g, '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const custom = this._buildCustomProviderObj();
+    const agyAuthHint = !agyBin && ideLauncher
+      ? `Detected Antigravity IDE launcher (${ideLauncher}), not the standalone Antigravity CLI (agy). Install standalone CLI via \`irm https://antigravity.google/cli/install.ps1 | iex\` (Windows) or \`curl -fsSL https://antigravity.google/cli/install.sh | bash\` (macOS/Linux), run \`agy\` once to sign in, then click ↻ Re-scan.`
+      : 'Install via `irm https://antigravity.google/cli/install.ps1 | iex` (Windows) or `curl -fsSL https://antigravity.google/cli/install.sh | bash` (macOS/Linux), then run `agy` once to sign in.';
+
+    const prev = this.providers || {};
+    const providers = {
+      agy: {
+        ...prev.agy,
+        id: 'agy',
+        name: 'Antigravity CLI (agy)',
+        available: Boolean(agyBin),
+        binary: agyBin,
+        version: agyVersion,
+        diagnosticsVersion: 2,
+        ideLauncher: ideLauncher || null,
+        models: agyModels,
+        authHint: agyAuthHint,
+      },
+      codex: {
+        ...prev.codex,
+        id: 'codex',
+        name: 'Codex CLI (codex)',
+        available: Boolean(codexBin),
+        binary: codexBin,
+        models: codexModels,
+        authHint: 'Uses your local ChatGPT/Codex account login (run `codex login` once).',
+      },
+      dsh: {
+        ...prev.dsh,
+        id: 'dsh',
+        name: 'DeepSeek Harness (dsh)',
+        available: Boolean(dshBin),
+        binary: dshBin,
+        models: dshModels,
+        authHint: 'Uses your local DeepSeek Harness config (~/.dsh/). Install with `npm i -g @deepseek-ai/dsh`.',
+      },
+      custom,
+      wsl: {
+        supported: process.platform === 'win32' && wslDistros.length > 0,
+        distros: wslDistros,
+      },
+      defaultProvider: agyBin ? 'agy' : codexBin ? 'codex' : dshBin ? 'dsh' : custom.available ? 'custom' : 'agy',
+      mcpLinked: { ...(prev.mcpLinked || { agy: false, codex: false, dsh: false }) },
+    };
+
+    if (autoLink) {
+      providers.mcpLinked = autoLinkMcpConfigs(this.serverUrl, providers);
+    }
+
+    this.providers = providers;
+    this._migrateRetiredModels(providers);
+    this._ensureInitialThread();
+    return providers;
+  }
+
+  _migrateRetiredModels(providers) {
+    const codexModelIds = new Set((providers.codex?.models || []).map((m) => m.id).filter(Boolean));
+    const dshModelIds = new Set((providers.dsh?.models || []).map((m) => m.id).filter(Boolean));
+    let migrated = false;
+    for (const t of this.state.threads) {
+      if (t.provider === 'codex' && t.model && RETIRED_CODEX_MODELS.has(t.model) && !codexModelIds.has(t.model)) {
+        t.model = '';
+        t.externalThreadId = null;
+        migrated = true;
+      } else if (t.provider === 'dsh' && t.model && RETIRED_DSH_MODELS.has(t.model) && !dshModelIds.has(t.model)) {
+        t.model = '';
+        t.externalThreadId = null;
+        migrated = true;
+      }
+    }
+    if (migrated) this._save();
   }
 
   getAgyAuthStatus() {
@@ -1473,9 +1795,10 @@ class ChatManager {
       if (code === 0) {
         session.status = 'success';
         session.message = 'Antigravity CLI signed in! You can resend your message now.';
-        this.detectProviders({ autoLink: false, useWsl: effectiveUseWsl, wslDistro: cleanDistro });
         this.eventBus.emit('chat_agy_auth', this.getAgyAuthStatus());
-        this.eventBus.emit('chat_threads_updated', this.getOverview());
+        this.detectProvidersAsync({ autoLink: false, useWsl: effectiveUseWsl, wslDistro: cleanDistro })
+          .then(() => this.eventBus.emit('chat_threads_updated', this.getOverview()))
+          .catch(() => {});
       } else {
         session.status = 'error';
         const tail = stripAnsiSimple(session.rawOutput).trim().slice(-400);
@@ -1577,10 +1900,32 @@ class ChatManager {
     return { activeThreadId: null, threads: [] };
   }
 
-  _save() {
+  _save({ immediate = false } = {}) {
+    this._saveDirty = true;
+    if (immediate) {
+      this.flushSave();
+      return;
+    }
+    if (this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.flushSave();
+    }, 150);
+    if (typeof this._saveTimer.unref === 'function') this._saveTimer.unref();
+  }
+
+  flushSave() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    if (!this._saveDirty) return;
+    this._saveDirty = false;
     try {
       fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.writeFileSync(CHATS_FILE, JSON.stringify(this.state, null, 2), 'utf8');
+      const tmp = `${CHATS_FILE}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+      fs.renameSync(tmp, CHATS_FILE);
     } catch (err) {
       console.error('[chat] Failed to save chats.json:', err.message);
     }
@@ -1808,7 +2153,7 @@ class ChatManager {
     };
     this.state.threads.unshift(thread);
     this.state.activeThreadId = id;
-    this._save();
+    this._save({ immediate: true });
     this.eventBus.emit('chat_threads_updated', this.getOverview());
     return thread;
   }
@@ -1852,9 +2197,9 @@ class ChatManager {
       this.createThread({ title: 'Debug Session #1' });
     } else if (this.state.activeThreadId === id) {
       this.state.activeThreadId = this.state.threads[0].id;
-      this._save();
+      this._save({ immediate: true });
     } else {
-      this._save();
+      this._save({ immediate: true });
     }
     this.eventBus.emit('chat_threads_updated', this.getOverview());
     return this.getOverview();
@@ -1934,6 +2279,7 @@ class ChatManager {
       }
     }
     this.runningProcs.clear();
+    this.flushSave();
   }
 
   removeQueuedMessage(threadId, queueId) {
@@ -2047,7 +2393,7 @@ class ChatManager {
 
   _dispatchTurn(thread, { text, quotes = [], activeSessionId = null, provider, model } = {}) {
     const threadId = thread.id;
-    if (provider && VALID_PROVIDERS.has(provider)) {
+    if (provider && VALID_PROVIDERS.has(provider) && provider !== thread.provider) {
       this.updateThread(threadId, { provider });
     }
     if (model !== undefined) {
@@ -2091,7 +2437,9 @@ class ChatManager {
 
     const fullPrompt = this._buildPromptPayload(cleanText, cleanQuotes, activeSessionId);
     if (thread.provider === 'custom') {
-      this._runCustomApiTurn({ thread, userMsg, assistantMsg, fullPrompt });
+      this._runCustomApiTurn({ thread, userMsg, assistantMsg, fullPrompt }).catch((err) => {
+        console.error('[chat] Custom API turn error:', err.message);
+      });
       return { userMsg, assistantMsg };
     }
 
@@ -2113,7 +2461,7 @@ class ChatManager {
     if (missing.length > 0) {
       assistantMsg.status = 'error';
       assistantMsg.text = `Custom API 尚未配置完整（缺少：${missing.join('、')}）。\n\n请点击 AI Chat 右上角设置按钮，展开 **Custom API / 公司中转站**，填写 Base URL、API Key 与 Model ID 后点击 Save。`;
-      this._save();
+      this._save({ immediate: true });
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       this._drainQueue(thread.id);
       return;
@@ -2213,15 +2561,12 @@ class ChatManager {
           rawText += chunk;
           const trimmed = rawText.trimStart();
           if (!trimmed) continue;
-          if (trimmed.startsWith('data:')) {
+          if (trimmed.startsWith('data:') || trimmed.startsWith('event:')) {
             isSse = true;
             decided = true;
             buf = rawText;
             rawText = '';
             flushSseLines(false);
-          } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-            isSse = false;
-            decided = true;
           } else {
             isSse = false;
             decided = true;
@@ -2533,7 +2878,7 @@ class ChatManager {
       }
 
       thread.updatedAt = Date.now();
-      this._save();
+      this._save({ immediate: true });
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       if (!entry.pauseQueue) {
         this._drainQueue(thread.id);
@@ -2562,7 +2907,7 @@ class ChatManager {
         thread.provider === 'agy' && provInfo?.ideLauncher
           ? `Detected Antigravity IDE editor launcher (\`${provInfo.ideLauncher}\`), not the standalone Antigravity CLI (\`agy\`).\n\n${installHint}`
           : `Local CLI \`${cliName}\` was not found on this machine.\n\n${installHint}`;
-      this._save();
+      this._save({ immediate: true });
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       this._drainQueue(thread.id);
       return;
@@ -2691,7 +3036,7 @@ class ChatManager {
       cleanup();
       assistantMsg.status = 'error';
       assistantMsg.text = `Failed to launch ${launchSpec.cmd}: ${err.message}`;
-      this._save();
+      this._save({ immediate: true });
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       this._drainQueue(thread.id);
       return;
@@ -2707,6 +3052,7 @@ class ChatManager {
       cleanup,
     };
     this.runningProcs.set(thread.id, entry);
+    const stdoutDecoder = new StringDecoder('utf8');
     let stdoutBuf = '';
     let stderrAcc = '';
     let gotFinalText = false;
@@ -2729,21 +3075,7 @@ class ChatManager {
         useWsl,
         wslDistro: effectiveDistro,
       };
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      const forceTimer = setTimeout(() => {
-        if (proc.exitCode === null) {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }
-      }, 1500);
-      if (typeof forceTimer.unref === 'function') forceTimer.unref();
+      this._killEntry(entry);
 
       const envLabel = useWsl ? `WSL${effectiveDistro ? ` (${effectiveDistro})` : ''}` : 'local environment';
       const loginCmd = useWsl
@@ -2932,7 +3264,7 @@ class ChatManager {
       }
 
       thread.updatedAt = Date.now();
-      this._save();
+      this._save({ immediate: true });
       this.eventBus.emit('chat_done', { threadId: thread.id, assistantMsg });
       if (!entry.pauseQueue) {
         this._drainQueue(thread.id);
@@ -2954,9 +3286,11 @@ class ChatManager {
     };
 
     proc.stdout.on('data', (chunk) => {
-      stdoutBuf += chunk.toString('utf8');
-      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(stdoutBuf)) {
-        handleAgyAuthRequired(stdoutBuf);
+      const text = stdoutDecoder.write(chunk);
+      const authWindow = stdoutBuf.slice(-512) + text;
+      stdoutBuf += text;
+      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(authWindow)) {
+        handleAgyAuthRequired(authWindow);
         return;
       }
       const lines = stdoutBuf.split(/\r?\n/);
@@ -2966,13 +3300,16 @@ class ChatManager {
 
     proc.stderr.on('data', (chunk) => {
       const str = chunk.toString('utf8');
+      const authWindow = stderrAcc.slice(-512) + str;
       stderrAcc += str;
-      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(stderrAcc)) {
-        handleAgyAuthRequired(stderrAcc);
+      if (stderrAcc.length > 16384) stderrAcc = stderrAcc.slice(-16384);
+      if (thread.provider === 'agy' && receivedJsonEvents === 0 && isAgyAuthPromptText(authWindow)) {
+        handleAgyAuthRequired(authWindow);
       }
     });
 
     proc.on('close', (code) => {
+      stdoutBuf += stdoutDecoder.end();
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       if (entry.interrupted) {
         finalize('done');

@@ -2,8 +2,12 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
+const { promisify } = require('util');
 const { stripAnsi } = require('./analyzer');
+
+const execFileAsync = promisify(execFile);
+const addr2lineCache = new Map();
 
 const ADDR2LINE_CANDIDATES = [
   'arm-none-eabi-addr2line',
@@ -109,8 +113,15 @@ function findElfFiles(projectRoot) {
  * Locate an addr2line binary: explicit path -> project toolchain dir -> PATH candidates.
  */
 function findAddr2line(explicitPath, projectRoot) {
-  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  if (explicitPath && !path.basename(String(explicitPath)).toLowerCase().includes('addr2line')) {
+    throw new Error('addr2linePath must reference an addr2line binary');
+  }
+  const cacheKey = `${explicitPath || ''}|${projectRoot || ''}`;
+  if (addr2lineCache.has(cacheKey)) {
+    return addr2lineCache.get(cacheKey);
+  }
 
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
   const checkExecutable = (candidate) => {
     if (!candidate) return null;
     if (path.isAbsolute(candidate) && fs.existsSync(candidate)) return candidate;
@@ -123,15 +134,16 @@ function findAddr2line(explicitPath, projectRoot) {
     }
   };
 
+  const remember = (val) => {
+    addr2lineCache.set(cacheKey, val);
+    return val;
+  };
+
   if (explicitPath) {
-    if (!path.basename(String(explicitPath)).toLowerCase().includes('addr2line')) {
-      throw new Error('addr2linePath must reference an addr2line binary');
-    }
     const found = checkExecutable(explicitPath);
-    if (found) return found;
+    if (found) return remember(found);
   }
 
-  // Check if project has a local toolchain/scripts/bin folder with *-addr2line
   if (projectRoot && fs.existsSync(projectRoot)) {
     const localDirs = ['toolchain/bin', 'tools/bin', 'bin', '.pio/packages'];
     for (const sub of localDirs) {
@@ -141,7 +153,7 @@ function findAddr2line(explicitPath, projectRoot) {
         for (const name of fs.readdirSync(fullSub)) {
           if (name.includes('addr2line')) {
             const p = path.join(fullSub, name);
-            if (fs.statSync(p).isFile()) return p;
+            if (fs.statSync(p).isFile()) return remember(p);
           }
         }
       } catch {
@@ -152,19 +164,31 @@ function findAddr2line(explicitPath, projectRoot) {
 
   for (const cand of ADDR2LINE_CANDIDATES) {
     const found = checkExecutable(cand);
-    if (found) return found;
+    if (found) return remember(found);
   }
 
-  return null;
+  return remember(null);
 }
 
-function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2linePath = '', projectRoot = '' } = {}) {
+async function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2linePath = '', projectRoot = '' } = {}) {
   const addrList =
     Array.isArray(addresses) && addresses.length > 0
       ? addresses
           .map((a) => String(a).trim())
           .filter((a) => /^0x[0-9a-f]{4,16}$/i.test(a))
       : extractCrashAddresses(logText);
+
+  if (addrList.length === 0) {
+    return {
+      ok: false,
+      reason: 'No crash addresses (PC/LR/Backtrace/Oops) found in logs.',
+      addresses: [],
+      elfPath: elfPath || null,
+      discoveredElfs: [],
+      addr2line: null,
+      frames: [],
+    };
+  }
 
   const discoveredElfs = projectRoot ? findElfFiles(projectRoot) : [];
   let resolvedElf = '';
@@ -176,6 +200,18 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
         : path.resolve(elfPath);
   } else if (discoveredElfs.length > 0) {
     resolvedElf = discoveredElfs[0].path;
+  }
+
+  if (!resolvedElf || !fs.existsSync(resolvedElf)) {
+    return {
+      ok: false,
+      reason: 'No .elf / vmlinux file found. Pass elfPath (the ELF built/flashed by your project) to decode these addresses.',
+      addresses: addrList,
+      elfPath: resolvedElf || null,
+      discoveredElfs,
+      addr2line: null,
+      frames: [],
+    };
   }
 
   let tool = null;
@@ -193,30 +229,6 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
     };
   }
 
-  if (addrList.length === 0) {
-    return {
-      ok: false,
-      reason: 'No crash addresses (PC/LR/Backtrace/Oops) found in logs.',
-      addresses: [],
-      elfPath: resolvedElf || null,
-      discoveredElfs,
-      addr2line: tool,
-      frames: [],
-    };
-  }
-
-  if (!resolvedElf || !fs.existsSync(resolvedElf)) {
-    return {
-      ok: false,
-      reason: 'No .elf / vmlinux file found. Pass elfPath (the ELF built/flashed by your project) to decode these addresses.',
-      addresses: addrList,
-      elfPath: resolvedElf || null,
-      discoveredElfs,
-      addr2line: tool,
-      frames: [],
-    };
-  }
-
   if (!tool) {
     return {
       ok: false,
@@ -230,7 +242,7 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
   }
 
   try {
-    const out = execFileSync(tool, ['-pfiaCe', resolvedElf, '--', ...addrList], {
+    const { stdout: out } = await execFileAsync(tool, ['-pfiaCe', resolvedElf, '--', ...addrList], {
       encoding: 'utf8',
       timeout: 15000,
     });
@@ -240,7 +252,6 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
       .filter(Boolean);
 
     const frames = rawLines.map((line, idx) => {
-      // Typical format: 0x400d2a1c: sensor_read at /path/src/main.c:42
       const m = line.match(/^(0x[0-9a-f]+):\s*(.+?)\s+at\s+(.+)$/i);
       if (m) {
         return { address: m[1], symbol: m[2], location: m[3], raw: line };
@@ -269,4 +280,4 @@ function symbolizeCrash({ logText = '', addresses = [], elfPath = '', addr2lineP
   }
 }
 
-module.exports = { extractCrashAddresses, findElfFiles, findAddr2line, symbolizeCrash };
+module.exports = { findElfFiles, symbolizeCrash };

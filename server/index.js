@@ -169,7 +169,7 @@ function createBoardPilotServer(options = {}) {
     const safe = settingsManager.getSafe();
     eventBus.emit('settings_updated', safe);
     if (req.body && req.body.customApi) {
-      chatManager.detectProviders({ autoLink: false });
+      chatManager.refreshCustomProvider();
       eventBus.emit('chat_threads_updated', chatManager.getOverview());
     }
     return safe;
@@ -179,7 +179,7 @@ function createBoardPilotServer(options = {}) {
   app.get('/api/chat', wrap(() => chatManager.getOverview()));
   app.put('/api/chat/custom-api', wrap((req) => {
     settingsManager.update({ customApi: req.body || {} });
-    chatManager.detectProviders({ autoLink: false });
+    chatManager.refreshCustomProvider();
     const overview = chatManager.getOverview();
     const safeSettings = settingsManager.getSafe();
     eventBus.emit('settings_updated', safeSettings);
@@ -192,8 +192,8 @@ function createBoardPilotServer(options = {}) {
     };
   }));
   app.post('/api/chat/custom-api/models', wrap((req) => chatManager.fetchCustomApiModels(req.body || {})));
-  app.post('/api/chat/detect', wrap((req) => ({
-    providers: chatManager.detectProviders({
+  app.post('/api/chat/detect', wrap(async (req) => ({
+    providers: await chatManager.detectProvidersAsync({
       autoLink: req.body?.autoLink !== false,
       useWsl: Boolean(req.body?.useWsl),
       wslDistro: req.body?.wslDistro || '',
@@ -445,7 +445,7 @@ function createBoardPilotServer(options = {}) {
     });
   });
 
-  app.post('/api/mcp/link-dsh', wrap((req) => {
+  app.post('/api/mcp/link-dsh', wrap(async (req) => {
     const transport = req.body?.transport === 'streamable-http' || req.body?.transport === 'http'
       ? 'streamable-http'
       : 'stdio';
@@ -456,7 +456,7 @@ function createBoardPilotServer(options = {}) {
       dshHome: req.body?.dshHome || undefined,
       overwrite: true,
     });
-    const providers = chatManager.detectProviders({ autoLink: false });
+    const providers = await chatManager.detectProvidersAsync({ autoLink: false });
     providers.mcpLinked = { ...(providers.mcpLinked || {}), dsh: true };
     eventBus.emit('chat_threads_updated', chatManager.getOverview());
     return result;
@@ -560,11 +560,14 @@ function createBoardPilotServer(options = {}) {
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   function broadcast(type, payload) {
-    const message = JSON.stringify({ type, payload });
+    let message = null;
     for (const client of wss.clients) {
-      if (client.readyState === 1) {
-        client.send(message);
+      if (client.readyState !== 1) continue;
+      if (type === 'timeline_event' && !client._timelineSubscribed) continue;
+      if (message === null) {
+        message = JSON.stringify({ type, payload });
       }
+      client.send(message);
     }
   }
 
@@ -627,6 +630,8 @@ function createBoardPilotServer(options = {}) {
       }
     }
 
+    ws._timelineSubscribed = false;
+
     ws.send(
       JSON.stringify({
         type: 'snapshot',
@@ -665,6 +670,8 @@ function createBoardPilotServer(options = {}) {
           sessionManager.disconnect(msg.sessionId);
         } else if (msg.type === 'reconnect' && msg.sessionId) {
           sessionManager.reconnect(msg.sessionId);
+        } else if (msg.type === 'timeline_subscribe') {
+          ws._timelineSubscribed = Boolean(msg.active);
         }
       } catch (err) {
         ws.send(JSON.stringify({ type: 'error', payload: { message: err.message } }));
@@ -684,6 +691,8 @@ function createBoardPilotServer(options = {}) {
       baudRate: 115200,
     });
   }
+
+  let stopped = false;
 
   return {
     app,
@@ -706,12 +715,17 @@ function createBoardPilotServer(options = {}) {
           log(`  Web Terminal UI : ${url}`);
           log(`  MCP HTTP URL    : ${url}/mcp`);
           log(`  MCP Stdio Entry : node ${path.join(ROOT_DIR, 'mcp', 'server.js')}`);
-          const p = chatManager.providers;
-          log(`  Local AI CLIs   : agy=${p.agy.available ? 'ready' : 'not found'} | codex=${p.codex.available ? 'ready' : 'not found'}\n`);
+          log(`  Local AI CLIs   : detecting in background...\n`);
+          chatManager.detectProvidersAsync({ autoLink: true })
+            .then(() => {
+              if (!stopped) eventBus.emit('chat_threads_updated', chatManager.getOverview());
+            })
+            .catch(() => {});
           resolve({ url, port: actualPort, server });
         });
       }),
     stop: () => {
+      stopped = true;
       transferManager.cancelAll();
       guard.dispose();
       prompts.dispose();

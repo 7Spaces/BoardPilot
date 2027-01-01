@@ -1094,7 +1094,7 @@ class McpDispatcher {
           break;
         }
         case 'boardpilot_search_saved_logs':
-          result = this.sessionManager.searchSavedLog(args.sessionId, {
+          result = await this.sessionManager.searchSavedLog(args.sessionId, {
             query: args.query || '',
             tailLines: args.tailLines,
             maxMatches: args.maxMatches,
@@ -1136,7 +1136,7 @@ class McpDispatcher {
             const read = this.sessionManager.read(args.sessionId, { maxEntries: 500 });
             logText = read.text || '';
           }
-          result = symbolizeCrash({
+          result = await symbolizeCrash({
             logText,
             addresses: args.addresses,
             elfPath: args.elfPath || '',

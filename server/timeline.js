@@ -1,6 +1,7 @@
 'use strict';
 
 const { stripAnsi } = require('./analyzer');
+const { RingBuffer } = require('./ring-buffer');
 
 const MAX_TIMELINE_EVENTS = 20000;
 const CORE_PALETTE = ['#2ea8a0', '#4aa3f0', '#f5b942', '#d18ce0', '#34d399', '#fb923c', '#f472b6'];
@@ -31,6 +32,17 @@ function classifyLevel(source, cleanText) {
   return 'info';
 }
 
+function lowerBoundTs(arr, targetTs) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid].ts < targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * Multi-Core / Multi-Session Unified Timeline Aggregator
  * Merges real-time logs from all open Serial & Telnet sessions plus workflow/guard
@@ -41,7 +53,7 @@ class TimelineAggregator {
   constructor(eventBus, sessionManager) {
     this.eventBus = eventBus;
     this.sessionManager = sessionManager;
-    this.events = [];
+    this.events = new RingBuffer(MAX_TIMELINE_EVENTS);
     this.seq = 0;
     this.offsets = new Map(); // sessionId -> offsetMs
     this.colorMap = new Map(); // sessionId -> hex color
@@ -64,8 +76,9 @@ class TimelineAggregator {
       const s = this.sessionManager.get(sessionId);
       const coreName = s ? s.name : sessionId;
       const offsetMs = this.offsets.get(sessionId) || 0;
-      const alignedTs = (entry.ts || Date.now()) + offsetMs;
-      const clean = stripAnsi(entry.text || '');
+      const rawTs = entry.ts || Date.now();
+      const alignedTs = rawTs + offsetMs;
+      const clean = entry._clean !== undefined ? entry._clean : stripAnsi(entry.text || '');
       const lines = clean.split(/\r?\n/);
 
       for (let i = 0; i < lines.length; i++) {
@@ -73,7 +86,7 @@ class TimelineAggregator {
         if (!line.trim()) continue;
         this._push({
           ts: alignedTs,
-          rawTs: entry.ts || Date.now(),
+          rawTs,
           offsetMs,
           tsStr: formatMs(alignedTs),
           sessionId,
@@ -86,13 +99,19 @@ class TimelineAggregator {
       }
     });
 
+    this.eventBus.on('session_closed', ({ sessionId }) => {
+      this.offsets.delete(sessionId);
+      this.colorMap.delete(sessionId);
+    });
+
     this.eventBus.on('workflow_updated', (wf) => {
       if (!wf) return;
+      const now = Date.now();
       this._push({
-        ts: Date.now(),
-        rawTs: Date.now(),
+        ts: now,
+        rawTs: now,
         offsetMs: 0,
-        tsStr: formatMs(Date.now()),
+        tsStr: formatMs(now),
         sessionId: '__workflow__',
         coreName: 'AI-LOOP',
         color: '#a78bfa',
@@ -103,11 +122,12 @@ class TimelineAggregator {
     });
 
     this.eventBus.on('guard_approval', (rec) => {
+      const ts = rec.createdAt || Date.now();
       this._push({
-        ts: rec.createdAt || Date.now(),
-        rawTs: rec.createdAt || Date.now(),
+        ts,
+        rawTs: ts,
         offsetMs: 0,
-        tsStr: formatMs(rec.createdAt || Date.now()),
+        tsStr: formatMs(ts),
         sessionId: rec.sessionId || '__guard__',
         coreName: 'GUARD',
         color: '#f26d6d',
@@ -121,17 +141,8 @@ class TimelineAggregator {
   _push(ev) {
     this.seq += 1;
     const item = { id: this.seq, ...ev };
-    // Insert maintaining timestamp order (fast path: append at end)
-    if (this.events.length === 0 || this.events[this.events.length - 1].ts <= item.ts) {
-      this.events.push(item);
-    } else {
-      let idx = this.events.length - 1;
-      while (idx > 0 && this.events[idx - 1].ts > item.ts) idx--;
-      this.events.splice(idx, 0, item);
-    }
-    if (this.events.length > MAX_TIMELINE_EVENTS) {
-      this.events.splice(0, this.events.length - MAX_TIMELINE_EVENTS);
-    }
+    // O(1) push via RingBuffer
+    this.events.push(item);
     this.eventBus.emit('timeline_event', item);
     return item;
   }
@@ -139,23 +150,25 @@ class TimelineAggregator {
   setOffset(sessionId, offsetMs) {
     const val = Number(offsetMs || 0);
     if (!Number.isFinite(val)) throw new Error('Invalid offsetMs');
+    const rounded = Math.round(val);
     const prev = this.offsets.get(sessionId) || 0;
-    const delta = Math.round(val) - prev;
-    this.offsets.set(sessionId, Math.round(val));
+    this.offsets.set(sessionId, rounded);
 
-    // Re-align existing events for this session
-    if (delta !== 0) {
-      for (const ev of this.events) {
+    if (rounded !== prev) {
+      const all = this.events.toArray();
+      for (const ev of all) {
         if (ev.sessionId === sessionId) {
-          ev.offsetMs = Math.round(val);
-          ev.ts = ev.rawTs + ev.offsetMs;
+          ev.offsetMs = rounded;
+          ev.ts = ev.rawTs + rounded;
           ev.tsStr = formatMs(ev.ts);
         }
       }
-      this.events.sort((a, b) => a.ts - b.ts || a.id - b.id);
+      all.sort((a, b) => a.ts - b.ts || a.id - b.id);
+      this.events.clear();
+      for (const ev of all) this.events.push(ev);
     }
 
-    return { sessionId, offsetMs: Math.round(val), offsets: Object.fromEntries(this.offsets) };
+    return { sessionId, offsetMs: rounded, offsets: Object.fromEntries(this.offsets) };
   }
 
   getOffsets() {
@@ -163,12 +176,12 @@ class TimelineAggregator {
   }
 
   clear() {
-    this.events = [];
+    this.events.clear();
     return { ok: true };
   }
 
   query({ sessionIds = [], level = 'all', q = '', sinceId = 0, limit = 300 } = {}) {
-    let list = this.events;
+    let list = this.events.toArray();
     if (sinceId > 0) {
       list = list.filter((e) => e.id > sinceId);
     }
@@ -225,7 +238,11 @@ class TimelineAggregator {
    */
   correlate({ windowMs = 500, maxClusters = 10 } = {}) {
     const win = Math.max(50, Math.min(Number(windowMs || 500), 30000));
-    const errors = this.events.filter((e) => e.level === 'critical' || e.level === 'error');
+    const all = this.events.toArray();
+    const sorted = this.offsets.size > 0
+      ? all.slice().sort((a, b) => a.ts - b.ts || a.id - b.id)
+      : all;
+    const errors = sorted.filter((e) => e.level === 'critical' || e.level === 'error');
     const clusters = [];
     let lastAnchorTs = -Infinity;
 
@@ -234,8 +251,10 @@ class TimelineAggregator {
       if (Math.abs(anchor.ts - lastAnchorTs) < win / 2) continue;
       lastAnchorTs = anchor.ts;
 
-      const nearby = this.events
-        .filter((e) => Math.abs(e.ts - anchor.ts) <= win)
+      const lo = lowerBoundTs(sorted, anchor.ts - win);
+      const hi = lowerBoundTs(sorted, anchor.ts + win + 1);
+      const nearby = sorted
+        .slice(lo, hi)
         .map((e) => ({
           deltaMs: e.ts - anchor.ts,
           tsStr: e.tsStr,
@@ -246,6 +265,12 @@ class TimelineAggregator {
         }));
 
       const involvedCores = Array.from(new Set(nearby.map((e) => e.coreName)));
+      const closest = nearby
+        .slice()
+        .sort((a, b) => Math.abs(a.deltaMs) - Math.abs(b.deltaMs))
+        .slice(0, 40)
+        .sort((a, b) => a.deltaMs - b.deltaMs);
+
       clusters.push({
         anchor: {
           ts: anchor.ts,
@@ -258,7 +283,7 @@ class TimelineAggregator {
         windowMs: win,
         multiCore: involvedCores.length > 1,
         involvedCores,
-        events: nearby.slice(0, 40),
+        events: closest,
       });
     }
 

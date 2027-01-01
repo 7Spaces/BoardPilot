@@ -6,7 +6,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { StringDecoder } = require('string_decoder');
+const readline = require('readline');
 const { stripAnsi } = require('./analyzer');
+const { RingBuffer } = require('./ring-buffer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const BRIDGE_SCRIPT = path.join(ROOT_DIR, 'scripts', 'serial_bridge.py');
@@ -25,7 +27,21 @@ function formatTimeMs(ts) {
 }
 function formatFullMsTimestamp(ts) {
   const d = new Date(ts);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${formatTimeMs(ts)}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
+}
+
+function sliceUtf8Safe(str, budget, fromEnd = false) {
+  if (!budget || budget <= 0) return '';
+  const buf = Buffer.from(String(str || ''), 'utf8');
+  if (buf.length <= budget) return str;
+  if (!fromEnd) {
+    let end = budget;
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+    return buf.subarray(0, end).toString('utf8');
+  }
+  let start = buf.length - budget;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString('utf8');
 }
 function sanitizeFilePart(name) {
   return String(name || 'session')
@@ -39,6 +55,7 @@ function sanitizeFilePart(name) {
  * so interactive shells behave cleanly without raw binary junk.
  */
 function processTelnetBytes(buf, socket) {
+  if (buf.indexOf(0xff) === -1) return buf;
   const out = [];
   let i = 0;
   while (i < buf.length) {
@@ -259,8 +276,8 @@ class VirtualBoardRuntime {
       return;
     }
 
-    const fw = this._getFirmwareState();
     const low = cmd.toLowerCase();
+    const fw = /^(version|status|sensor|dmesg)/.test(low) ? this._getFirmwareState() : null;
 
     if (low === 'help' || low === '?') {
       this._send(
@@ -530,112 +547,6 @@ class VirtualBoardRuntime {
   }
 }
 
-class RingBuffer {
-  constructor(capacity = DEFAULT_MAX_BUFFER) {
-    this.capacity = Math.max(16, Number(capacity) || DEFAULT_MAX_BUFFER);
-    this._buf = new Array(this.capacity);
-    this._head = 0;
-    this._size = 0;
-  }
-
-  get length() {
-    return this._size;
-  }
-
-  setCapacity(cap) {
-    const nextCap = Math.max(16, Number(cap) || DEFAULT_MAX_BUFFER);
-    if (nextCap === this.capacity) return;
-    const all = this.toArray();
-    const keep = all.length > nextCap ? all.slice(all.length - nextCap) : all;
-    this.capacity = nextCap;
-    this._buf = new Array(nextCap);
-    for (let i = 0; i < keep.length; i++) this._buf[i] = keep[i];
-    this._head = 0;
-    this._size = keep.length;
-  }
-
-  push(item) {
-    const idx = (this._head + this._size) % this.capacity;
-    this._buf[idx] = item;
-    if (this._size < this.capacity) {
-      this._size += 1;
-    } else {
-      this._head = (this._head + 1) % this.capacity;
-    }
-  }
-
-  get(i) {
-    if (i < 0 || i >= this._size) return undefined;
-    return this._buf[(this._head + i) % this.capacity];
-  }
-
-  first() {
-    return this._size > 0 ? this._buf[this._head] : undefined;
-  }
-
-  last() {
-    return this._size > 0 ? this._buf[(this._head + this._size - 1) % this.capacity] : undefined;
-  }
-
-  clear() {
-    this._buf = new Array(this.capacity);
-    this._head = 0;
-    this._size = 0;
-  }
-
-  slice(start = 0, end = this._size) {
-    const len = this._size;
-    const s = start < 0 ? Math.max(0, len + start) : Math.min(len, start);
-    const e = end === undefined ? len : (end < 0 ? Math.max(0, len + end) : Math.min(len, end));
-    if (e <= s) return [];
-    const out = new Array(e - s);
-    for (let i = s; i < e; i++) {
-      out[i - s] = this._buf[(this._head + i) % this.capacity];
-    }
-    return out;
-  }
-
-  toArray() {
-    return this.slice(0, this._size);
-  }
-
-  findIndexAfterSeq(sinceSeq) {
-    if (this._size === 0) return 0;
-    if (!sinceSeq || sinceSeq <= 0) return 0;
-    const firstSeq = this.first().seq;
-    const lastSeq = this.last().seq;
-    if (sinceSeq >= lastSeq) return this._size;
-    const approxIdx = Math.max(0, sinceSeq - firstSeq + 1);
-    if (
-      approxIdx < this._size &&
-      this.get(approxIdx).seq > sinceSeq &&
-      (approxIdx === 0 || this.get(approxIdx - 1).seq <= sinceSeq)
-    ) {
-      return approxIdx;
-    }
-    let lo = 0;
-    let hi = this._size;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (this.get(mid).seq <= sinceSeq) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
-  }
-
-  countAfterSeq(sinceSeq) {
-    return Math.max(0, this._size - this.findIndexAfterSeq(sinceSeq));
-  }
-
-  sliceAfterSeq(sinceSeq, limit = Infinity) {
-    if (this._size === 0) return [];
-    const start = this.findIndexAfterSeq(sinceSeq);
-    if (start >= this._size) return [];
-    const end = Number.isFinite(limit) ? Math.min(this._size, start + Math.max(0, limit)) : this._size;
-    return this.slice(start, end);
-  }
-}
-
 class SessionManager {
   constructor(eventBus, projectManager, settingsManager = null) {
     this.eventBus = eventBus;
@@ -646,16 +557,32 @@ class SessionManager {
     this.cursors = new Map(); // `${cursorId}:${sessionId}` -> lastSeq
     this.triggers = new Map(); // id -> trigger config
     this.controlMode = 'collaborative'; // 'manual' | 'collaborative' | 'autopilot'
+    this._settingsCache = null;
+    this._refreshSettingsCache();
+    if (this.eventBus && typeof this.eventBus.on === 'function') {
+      this.eventBus.on('settings_updated', (safeCfg) => {
+        if (safeCfg) this._applySettingsCache(safeCfg);
+        else this._refreshSettingsCache();
+      });
+    }
+  }
+
+  _applySettingsCache(cfg) {
+    this._settingsCache = {
+      logDir: cfg.logDir || path.join(ROOT_DIR, 'logs'),
+      autoSaveLogs: cfg.autoSaveLogs !== false,
+      maxBufferLines: Number(cfg.maxBufferLines) || DEFAULT_MAX_BUFFER,
+    };
+  }
+
+  _refreshSettingsCache() {
+    const cfg = this.settingsManager ? this.settingsManager.get() : {};
+    this._applySettingsCache(cfg || {});
   }
 
   _getSettings() {
-    if (this.settingsManager) return this.settingsManager.get();
-    return {
-      logDir: path.join(ROOT_DIR, 'logs'),
-      autoSaveLogs: true,
-      maxBufferLines: DEFAULT_MAX_BUFFER,
-      showTimestamps: true,
-    };
+    if (!this._settingsCache) this._refreshSettingsCache();
+    return this._settingsCache;
   }
 
   _initLogFile(s) {
@@ -685,7 +612,7 @@ class SessionManager {
       this._initLogFile(s);
     }
     if (!s.logStream) return;
-    const clean = stripAnsi(entry.text);
+    const clean = entry._clean !== undefined ? entry._clean : stripAnsi(entry.text);
     const stamp = formatFullMsTimestamp(entry.ts);
     const tag = entry.source.toUpperCase();
     const lines = clean.split(/\r?\n/);
@@ -713,6 +640,27 @@ class SessionManager {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let out = '';
+      let settled = false;
+      const done = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve(payload);
+      };
+      const timeout = setTimeout(() => {
+        try { py.kill('SIGTERM'); } catch { /* ignore */ }
+        done({
+          backend: 'virtual-only',
+          ports: [{
+            path: 'VIRTUAL://UART0',
+            description: 'Virtual Embedded MCU (Demo Board Simulator)',
+            manufacturer: 'BoardPilot',
+            hwid: 'VIRTUAL-MCU-0',
+            backend: 'virtual',
+            virtual: true,
+          }],
+        });
+      }, 5000);
       py.stdout.on('data', (d) => (out += d.toString()));
       py.on('close', () => {
         let parsed = { backend: 'none', ports: [] };
@@ -739,13 +687,13 @@ class SessionManager {
             virtual: true,
           },
         ];
-        resolve({
+        done({
           backend: parsed.backend,
           ports: [...virtualPorts, ...(parsed.ports || [])],
         });
       });
       py.on('error', () => {
-        resolve({
+        done({
           backend: 'virtual-only',
           ports: [
             {
@@ -926,7 +874,8 @@ class SessionManager {
     s.seq += 1;
     const ts = Date.now();
     const strText = String(text || '');
-    const cleanLen = Buffer.byteLength(stripAnsi(strText), 'utf8');
+    const cleanText = stripAnsi(strText);
+    const cleanLen = Buffer.byteLength(cleanText, 'utf8');
     const entry = {
       seq: s.seq,
       ts,
@@ -934,6 +883,7 @@ class SessionManager {
       source, // 'device' | 'user' | 'ai' | 'system'
       text: strText,
     };
+    const rawByteLen = hasRaw ? rawBuf.length : Buffer.byteLength(strText, 'utf8');
     if (source !== 'system') {
       const b = hasRaw ? rawBuf : Buffer.from(strText, 'utf8');
       if (b.length > 0 && b.length <= 16384) {
@@ -941,27 +891,22 @@ class SessionManager {
       }
     }
     Object.defineProperty(entry, '_bytes', { value: cleanLen, enumerable: false });
+    Object.defineProperty(entry, '_clean', { value: cleanText, enumerable: false });
     const maxBuf = this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER;
-    if (!(s.buffer instanceof RingBuffer)) {
-      const rb = new RingBuffer(maxBuf);
-      if (Array.isArray(s.buffer)) {
-        for (const item of s.buffer) rb.push(item);
-      }
-      s.buffer = rb;
-    } else if (s.buffer.capacity !== maxBuf) {
+    if (s.buffer.capacity !== maxBuf) {
       s.buffer.setCapacity(maxBuf);
     }
     s.buffer.push(entry);
     if (source === 'device') {
-      s.rxBytes += hasRaw ? rawBuf.length : Buffer.byteLength(entry.text, 'utf8');
+      s.rxBytes += rawByteLen;
     } else if (source === 'user' || source === 'ai') {
-      s.txBytes += hasRaw ? rawBuf.length : Buffer.byteLength(entry.text, 'utf8');
+      s.txBytes += rawByteLen;
     }
     s.lastActivityAt = ts;
 
     this._appendDiskLog(s, entry);
     if (source === 'device') {
-      const clean = stripAnsi(entry.text);
+      const clean = cleanText;
       if (/(?:^|\r|\n)\s*(?:[\w.-]+@[\w.-]+:[^#$\r\n]*[#$]|root@[^#\r\n]*#|~?#)\s*$/.test(clean)) {
         s.detectedShell = 'linux';
       } else if (/(?:^|\r|\n)\s*(?:=>|U-Boot>|uboot>|boot>)\s*$/.test(clean)) {
@@ -1304,8 +1249,7 @@ class SessionManager {
     }
 
     let droppedLines = 0;
-    const isRb = s.buffer instanceof RingBuffer;
-    const firstEntry = isRb ? s.buffer.first() : s.buffer[0];
+    const firstEntry = s.buffer.first();
     if (sinceSeq > 0 && s.buffer.length > 0 && firstEntry && firstEntry.seq > sinceSeq + 1) {
       droppedLines = firstEntry.seq - sinceSeq - 1;
     }
@@ -1316,10 +1260,10 @@ class SessionManager {
     const format = ['text', 'entries', 'full'].includes(options.format) ? options.format : 'full';
     const offset = Math.max(0, Number(options.offset || 0));
 
-    const hasPostFilter = sinceTs > 0 || untilTs > 0 || Boolean(filterRe) || Boolean(patternStr);
+    const hasPostFilter = sinceTs > 0 || untilTs > 0 || Boolean(patternStr);
     let totalMatchingCount = null;
     let filtered;
-    if (isRb && !hasPostFilter) {
+    if (!hasPostFilter) {
       totalMatchingCount = s.buffer.countAfterSeq(sinceSeq);
       if (mode === 'incremental') {
         filtered = s.buffer.sliceAfterSeq(sinceSeq, maxEntries);
@@ -1329,37 +1273,21 @@ class SessionManager {
         filtered = s.buffer.slice(startIdx, s.buffer.length);
       }
     } else {
-      filtered = isRb
-        ? (sinceSeq > 0 ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.toArray())
-        : (sinceSeq > 0 ? s.buffer.filter((e) => e.seq > sinceSeq) : s.buffer);
+      filtered = sinceSeq > 0 ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.toArray();
       if (sinceTs > 0) filtered = filtered.filter((e) => e.ts >= sinceTs);
       if (untilTs > 0) filtered = filtered.filter((e) => e.ts <= untilTs);
       if (filterRe) {
-        filtered = filtered.filter((e) => filterRe.test(stripAnsi(e.text)));
+        filtered = filtered.filter((e) => filterRe.test(e._clean ?? stripAnsi(e.text)));
       } else if (patternStr) {
         const needle = patternStr.toLowerCase();
-        filtered = filtered.filter((e) => stripAnsi(e.text).toLowerCase().includes(needle));
+        filtered = filtered.filter((e) => (e._clean ?? stripAnsi(e.text)).toLowerCase().includes(needle));
       }
       totalMatchingCount = filtered.length;
     }
 
-    const sliceUtf8Safe = (str, budget, fromEnd = false) => {
-      if (!budget || budget <= 0) return '';
-      const buf = Buffer.from(String(str || ''), 'utf8');
-      if (buf.length <= budget) return str;
-      if (!fromEnd) {
-        let end = budget;
-        while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
-        return buf.subarray(0, end).toString('utf8');
-      }
-      let start = buf.length - budget;
-      while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
-      return buf.subarray(start).toString('utf8');
-    };
-
     const entryCost = (e) => {
       if (format === 'text') {
-        return e._bytes !== undefined ? e._bytes : Buffer.byteLength(stripAnsi(e.text), 'utf8');
+        return e._bytes !== undefined ? e._bytes : Buffer.byteLength(e._clean ?? stripAnsi(e.text), 'utf8');
       }
       if (e._jsonBytes === undefined) {
         Object.defineProperty(e, '_jsonBytes', {
@@ -1380,12 +1308,12 @@ class SessionManager {
       let used = 0;
       for (let i = 0; i < cap; i++) {
         const e = filtered[i];
-        const cost = entryCost(e);
+        const cost = maxBytes > 0 ? entryCost(e) : 0;
         if (maxBytes > 0 && entries.length > 0 && used + cost > maxBytes) {
           break;
         }
         if (maxBytes > 0 && entries.length === 0 && (offset > 0 || cost > maxBytes)) {
-          const clean = stripAnsi(e.text);
+          const clean = e._clean ?? stripAnsi(e.text);
           const buf = Buffer.from(clean, 'utf8');
           let start = Math.min(offset, buf.length);
           while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
@@ -1414,12 +1342,12 @@ class SessionManager {
       const picked = [];
       for (let i = filtered.length - 1; i >= startIdx; i--) {
         const e = filtered[i];
-        const cost = entryCost(e);
+        const cost = maxBytes > 0 ? entryCost(e) : 0;
         if (maxBytes > 0 && picked.length > 0 && used + cost > maxBytes) {
           break;
         }
         if (maxBytes > 0 && picked.length === 0 && cost > maxBytes) {
-          const chunk = sliceUtf8Safe(stripAnsi(e.text), maxBytes, true);
+          const chunk = sliceUtf8Safe(e._clean ?? stripAnsi(e.text), maxBytes, true);
           picked.push({ ...e, text: chunk });
           truncated = true;
           break;
@@ -1459,7 +1387,7 @@ class SessionManager {
       entries = merged.map(({ _clean, _repeat, ...rest }) => rest);
     }
 
-    const text = entries.map((e) => stripAnsi(e.text)).join('');
+    const text = (format === 'text' || format === 'full') ? entries.map((e) => e._clean ?? stripAnsi(e.text)).join('') : '';
 
     if (cursorKey && (consumedCount > 0 || !this.cursors.has(cursorKey))) {
       this.cursors.set(cursorKey, lastDeliveredSeq);
@@ -1489,8 +1417,7 @@ class SessionManager {
   clear(id) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
-    if (s.buffer instanceof RingBuffer) s.buffer.clear();
-    else s.buffer = new RingBuffer(this._getSettings().maxBufferLines || DEFAULT_MAX_BUFFER);
+    s.buffer.clear();
     this.eventBus.emit('session_cleared', { sessionId: id });
     return { ok: true, sessionId: id };
   }
@@ -1704,44 +1631,43 @@ class SessionManager {
     return this._publicView(s);
   }
 
-  searchSavedLog(id, { query = '', tailLines = 200, maxMatches = 100 } = {}) {
+  async searchSavedLog(id, { query = '', tailLines = 200, maxMatches = 100 } = {}) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session not found: ${id}`);
     if (!s.logFile || !fs.existsSync(s.logFile)) {
       return { sessionId: id, logFile: s.logFile || null, exists: false, lines: [] };
     }
-    const raw = fs.readFileSync(s.logFile, 'utf8');
-    const allLines = raw.split(/\r?\n/).filter(Boolean);
+    let re = null;
     if (query) {
-      let re;
       try {
         re = new RegExp(query, 'i');
       } catch {
         re = new RegExp(String(query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
       }
-      const matched = [];
-      for (let i = 0; i < allLines.length; i++) {
-        if (re.test(allLines[i])) {
-          matched.push({ lineNumber: i + 1, text: allLines[i] });
-          if (matched.length >= maxMatches) break;
-        }
-      }
-      return {
-        sessionId: id,
-        logFile: s.logFile,
-        exists: true,
-        totalLines: allLines.length,
-        matches: matched,
-      };
     }
-    const tail = allLines.slice(-Math.max(1, Math.min(Number(tailLines || 200), 2000)));
-    return {
-      sessionId: id,
-      logFile: s.logFile,
-      exists: true,
-      totalLines: allLines.length,
-      lines: tail,
-    };
+    const tailCap = Math.max(1, Math.min(Number(tailLines || 200), 2000));
+    const tailRing = re ? null : new RingBuffer(tailCap);
+    const matched = [];
+    let totalLines = 0;
+    const rl = readline.createInterface({
+      input: fs.createReadStream(s.logFile, { encoding: 'utf8' }),
+      crlfDelay: Infinity,
+    });
+    for await (const line of rl) {
+      if (!line) continue;
+      totalLines += 1;
+      if (re) {
+        if (matched.length < maxMatches && re.test(line)) {
+          matched.push({ lineNumber: totalLines, text: line });
+        }
+      } else {
+        tailRing.push(line);
+      }
+    }
+    if (re) {
+      return { sessionId: id, logFile: s.logFile, exists: true, totalLines, matches: matched };
+    }
+    return { sessionId: id, logFile: s.logFile, exists: true, totalLines, lines: tailRing.toArray() };
   }
 
   _destroyHandle(s) {
@@ -1806,7 +1732,7 @@ class SessionManager {
     const startSeq = Number.isFinite(sinceSeq) ? sinceSeq : s.seq;
     let seedAcc = '';
     if (Number.isFinite(sinceSeq)) {
-      const buffered = s.buffer instanceof RingBuffer ? s.buffer.sliceAfterSeq(sinceSeq) : s.buffer.filter((e) => e.seq > sinceSeq);
+      const buffered = s.buffer.sliceAfterSeq(sinceSeq);
       for (const entry of buffered) {
         if (entry.source === 'user' || entry.source === 'ai') continue;
         seedAcc += entry._clean ?? stripAnsi(entry.text);
@@ -1948,7 +1874,8 @@ class SessionManager {
         },
         onEntry: (entry) => {
           if (finished || entry.source === 'user' || entry.source === 'ai') return;
-          acc += stripAnsi(entry.text);
+          acc += entry._clean ?? stripAnsi(entry.text);
+          if (acc.length > 262144) acc = acc.slice(-262144);
 
           if (!triggered && triggerRegex.test(acc)) {
             triggered = true;
@@ -2116,17 +2043,18 @@ class SessionManager {
         onClose: () => finish(false),
         onEntry: (entry) => {
           if (entry.source !== 'device') return;
-          acc += stripAnsi(entry.text);
+          acc += entry._clean ?? stripAnsi(entry.text);
+          if (acc.length > 262144) acc = acc.slice(-262144);
           if (waitPrompt && promptRe.test(acc)) {
             if (!markerRe || markerRe.test(acc)) {
               finish(false);
               return;
             }
           }
-          clearTimeout(idleTimer);
-          idleTimer = setTimeout(() => {
-            if (!waitPrompt) finish(false);
-          }, idleMs);
+          if (!waitPrompt) {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => finish(false), idleMs);
+          }
         },
       };
 
@@ -2218,7 +2146,7 @@ class SessionManager {
 
   _runTriggers(s, entry) {
     if (this.triggers.size === 0) return;
-    const clean = stripAnsi(entry.text);
+    const clean = entry._clean ?? stripAnsi(entry.text);
     const prevTail = s.triggerTail || '';
     const combined = prevTail + clean;
     const baseOffset = (s.triggerTotalChars || 0) - prevTail.length;

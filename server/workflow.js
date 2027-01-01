@@ -175,7 +175,7 @@ class DebugWorkflowEngine {
     const read = this.sessionManager.read(sid, { maxEntries: 400 });
     const diag = analyzeLogs(read.entries);
     const proj = this.projectManager.getActive();
-    const sym = symbolizeCrash({ logText: read.text, projectRoot: proj?.rootPath || '' });
+    const sym = await symbolizeCrash({ logText: read.text, projectRoot: proj?.rootPath || '' });
     this.transition({
       toState: 'DIAGNOSE',
       note: diag.summary,

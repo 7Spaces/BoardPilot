@@ -428,7 +428,7 @@ async function main() {
         type: 'virtual-serial',
         status: 'connected',
         config: {},
-        buffer: [],
+        buffer: new RingBuffer(2000),
         seq: 0,
         txBytes: 0,
         rxBytes: 0,
@@ -464,7 +464,7 @@ async function main() {
       assert.strictEqual(rUtf8Next.truncated, false);
 
       // 21c. 1000-line incremental pagination without any missing/duplicate seq
-      const sBig = { ...sObj, id: 'unit-1k', buffer: [], seq: 0 };
+      const sBig = { ...sObj, id: 'unit-1k', buffer: new RingBuffer(2000), seq: 0 };
       sm.sessions.set(sBig.id, sBig);
       for (let i = 1; i <= 1000; i++) sm._pushEntry(sBig, 'device', `line-${i}\n`);
       let collected = 0;
@@ -541,7 +541,7 @@ async function main() {
     {
       const { EventEmitter } = require('events');
       const { spawn } = require('child_process');
-      const { SessionManager } = require('../server/sessions');
+      const { SessionManager, RingBuffer } = require('../server/sessions');
       const sm = new SessionManager(new EventEmitter(), null, null);
       const ptyProc = spawn('python3', ['-c', 'import pty; pty.spawn(["/bin/sh", "-i"])'], {
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -554,7 +554,7 @@ async function main() {
         status: 'connected',
         config: {},
         handle: ptyProc,
-        buffer: [],
+        buffer: new RingBuffer(2000),
         seq: 0,
         txBytes: 0,
         rxBytes: 0,
