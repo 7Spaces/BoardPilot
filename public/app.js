@@ -189,22 +189,131 @@
     return Boolean(state.settings.showTimestamps);
   }
 
+  // ===== Shared Hot-Path State (Commit 4) =====
+  const utf8Encoder = new TextEncoder();
+  const JOB_OUTPUT_MAX_CHARS = 200 * 1024;
+  let wsReconnectTimer = null;
+  let wsReconnectDelay = 1000;
+  const dirtyRxSessions = new Set();
+  let rxFlushTimer = null;
+  const pendingTermWrites = new Map();
+  let termWriteRaf = 0;
+  let pendingTimelineRows = [];
+  let timelineFlushRaf = 0;
+  let chatDeltaRaf = 0;
+  let chatDeltaAtBottom = true;
+  let chatDeltaMsgId = null;
+  let fitAllRaf = 0;
+  let mountedLayoutMode = null;
+  let compiledHighlightsCache = [];
+  let compiledHighlightsKey = null;
+  let compiledTimelineQ = '';
+  let compiledTimelineRe = null;
+  let lastTimelineSubscribed = null;
+
+  function wsSend(obj) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function syncTimelineSubscription(force = false) {
+    const active = state.layout === 'timeline';
+    if (!force && lastTimelineSubscribed === active) return;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    lastTimelineSubscribed = active;
+    wsSend({ type: 'timeline_subscribe', active });
+  }
+
+  function scheduleRxFlush(sessionId) {
+    dirtyRxSessions.add(sessionId);
+    if (rxFlushTimer) return;
+    rxFlushTimer = setTimeout(() => {
+      rxFlushTimer = null;
+      for (const sid of dirtyRxSessions) {
+        const s = state.sessions.get(sid);
+        if (!s || s.status === 'disconnected' || s.status === 'paused' || s.status === 'error') continue;
+        const el = document.querySelector(`[data-sid-rx="${CSS.escape ? CSS.escape(sid) : sid}"]`);
+        if (el) el.textContent = ` · RX ${formatBytes(s.rxBytes)}`;
+      }
+      dirtyRxSessions.clear();
+    }, 250);
+  }
+
+  function invalidateHighlightsCache() {
+    compiledHighlightsKey = null;
+  }
+
+  function scheduleFitAllTerminals() {
+    if (fitAllRaf) return;
+    fitAllRaf = requestAnimationFrame(() => {
+      fitAllRaf = 0;
+      fitAllTerminals();
+    });
+  }
+
+  function flushChatDelta() {
+    chatDeltaRaf = 0;
+    const t = getActiveChatThread();
+    if (!t || !chatDeltaMsgId) return;
+    const msg = t.messages.find((m) => m.id === chatDeltaMsgId);
+    if (!msg) return;
+    const bodyEl = document.querySelector(`[data-chat-body="${msg.id}"]`);
+    if (bodyEl) {
+      bodyEl.innerHTML = renderChatMarkdown(msg.text);
+      const box = $('#chat-messages');
+      if (box && chatDeltaAtBottom) box.scrollTop = box.scrollHeight;
+    } else {
+      renderChatMessages();
+    }
+  }
+
+  function queueChatDelta(msgId) {
+    const box = $('#chat-messages');
+    if (box) {
+      chatDeltaAtBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+    }
+    chatDeltaMsgId = msgId;
+    if (!chatDeltaRaf) {
+      chatDeltaRaf = requestAnimationFrame(flushChatDelta);
+    }
+  }
+
   // ===== WebSocket =====
   function connectWs() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const tokenQuery = state.apiToken ? `?token=${encodeURIComponent(state.apiToken)}` : '';
     const ws = new WebSocket(`${proto}//${location.host}/ws${tokenQuery}`);
     state.ws = ws;
 
     ws.onopen = () => {
+      wsReconnectDelay = 1000;
       $('#ws-indicator').classList.add('connected');
       $('#ws-label').textContent = 'Live';
+      syncTimelineSubscription(true);
+      api('/api/health')
+        .then((health) => {
+          const verEl = $('#brand-ver');
+          if (verEl && health?.version) verEl.textContent = `v${health.version}`;
+        })
+        .catch(() => {});
     };
 
     ws.onclose = () => {
+      if (state.ws !== ws) return;
       $('#ws-indicator').classList.remove('connected');
       $('#ws-label').textContent = 'Reconnecting';
-      setTimeout(connectWs, 1800);
+      if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+      const delay = wsReconnectDelay;
+      wsReconnectDelay = Math.min(8000, wsReconnectDelay * 2);
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        connectWs();
+      }, delay);
     };
 
     ws.onmessage = (ev) => {
@@ -222,7 +331,10 @@
     if (type === 'snapshot') {
       state.projects = payload.projects.projects || [];
       state.activeProjectId = payload.projects.activeProjectId;
-      if (payload.settings) state.settings = { ...state.settings, ...payload.settings };
+      if (payload.settings) {
+        state.settings = { ...state.settings, ...payload.settings };
+        invalidateHighlightsCache();
+      }
       state.prompts = payload.prompts || [];
       state.guardApprovals = payload.guardApprovals || [];
       state.jobs = payload.jobs || [];
@@ -312,11 +424,20 @@
     }
 
     if (type === 'settings_updated') {
+      const prevHl = JSON.stringify(state.settings.highlights || []);
+      const prevShowTs = Boolean(state.settings.showTimestamps);
+      const prevTsFmt = state.settings.timestampFormat || '';
       state.settings = { ...state.settings, ...payload };
+      const nextHl = JSON.stringify(state.settings.highlights || []);
+      const nextShowTs = Boolean(state.settings.showTimestamps);
+      const nextTsFmt = state.settings.timestampFormat || '';
+      if (prevHl !== nextHl) invalidateHighlightsCache();
       renderSettingsMeta();
       renderSecurity();
-      for (const id of state.xtermMap.keys()) {
-        renderPaneLog(id);
+      if (prevHl !== nextHl || prevShowTs !== nextShowTs || prevTsFmt !== nextTsFmt) {
+        for (const id of state.xtermMap.keys()) {
+          renderPaneLog(id);
+        }
       }
       return;
     }
@@ -340,6 +461,8 @@
     if (type === 'session_closed') {
       const sid = payload.sessionId;
       disposeXterm(sid);
+      dirtyRxSessions.delete(sid);
+      pendingTermWrites.delete(sid);
       state.sessions.delete(sid);
       state.buffers.delete(sid);
       state.cmdHistory.delete(sid);
@@ -360,6 +483,7 @@
 
     if (type === 'session_cleared') {
       state.buffers.set(payload.sessionId, []);
+      pendingTermWrites.delete(payload.sessionId);
       renderPaneLog(payload.sessionId);
       return;
     }
@@ -376,7 +500,7 @@
       if (s) {
         if (entry.source === 'device') s.rxBytes += entry.text.length;
         else if (entry.source === 'user' || entry.source === 'ai') s.txBytes += entry.text.length;
-        renderSessions();
+        scheduleRxFlush(sessionId);
       }
       return;
     }
@@ -408,7 +532,8 @@
 
     if (type === 'job_output') {
       const box = $('#job-output');
-      box.textContent += payload.text;
+      const next = box.textContent + payload.text;
+      box.textContent = next.length > JOB_OUTPUT_MAX_CHARS ? next.slice(-JOB_OUTPUT_MAX_CHARS) : next;
       box.scrollTop = box.scrollHeight;
       return;
     }
@@ -552,14 +677,7 @@
       if (msg) {
         msg.text += payload.delta;
         if (t.id === state.chat.activeThreadId) {
-          const bodyEl = document.querySelector(`[data-chat-body="${msg.id}"]`);
-          if (bodyEl) {
-            bodyEl.innerHTML = renderChatMarkdown(msg.text);
-            const box = $('#chat-messages');
-            if (box) box.scrollTop = box.scrollHeight;
-          } else {
-            renderChatMessages();
-          }
+          queueChatDelta(msg.id);
         }
       }
       return;
@@ -571,7 +689,9 @@
       if (msg) {
         msg.tools = msg.tools || [];
         msg.tools.push(payload.toolEvent);
-        if (t.id === state.chat.activeThreadId) renderChatMessages();
+        if (t.id === state.chat.activeThreadId) {
+          if (!patchChatMessageTools(msg)) renderChatMessages();
+        }
       }
       return;
     }
@@ -583,7 +703,12 @@
         const idx = t.messages.findIndex((m) => m.id === payload.assistantMsg.id);
         if (idx >= 0) t.messages[idx] = payload.assistantMsg;
         if (t.id === state.chat.activeThreadId) {
-          renderChatMessages();
+          if (chatDeltaMsgId === payload.assistantMsg.id && chatDeltaRaf) {
+            cancelAnimationFrame(chatDeltaRaf);
+            chatDeltaRaf = 0;
+            chatDeltaMsgId = null;
+          }
+          if (!patchChatMessageDone(payload.assistantMsg)) renderChatMessages();
           renderChatSendState();
         }
       }
@@ -986,7 +1111,7 @@
               <span class="s-dot ${escapeHtml(s.status)}"></span>
               <div class="s-meta">
                 <div class="s-name">${escapeHtml(s.name)}</div>
-                <div class="s-sub">${escapeHtml(endpoint)}${escapeHtml(statusSuffix)}</div>
+                <div class="s-sub">${escapeHtml(endpoint)}<span data-sid-rx="${escapeHtml(s.id)}">${escapeHtml(statusSuffix)}</span></div>
               </div>
               <button class="s-action ${isDown ? 'is-connect' : ''}" data-toggle-sid="${escapeHtml(s.id)}" title="${isDown ? 'Reconnect port' : 'Disconnect (release port & keep tab)'}">${isDown ? '▶' : '⏸'}</button>
               <button class="s-close" data-close-sid="${escapeHtml(s.id)}" title="Close session tab">&times;</button>
@@ -1104,6 +1229,8 @@
 
   function getCompiledHighlights() {
     const rules = state.settings.highlights || [];
+    const key = JSON.stringify(rules);
+    if (key === compiledHighlightsKey) return compiledHighlightsCache;
     const out = [];
     for (const r of rules) {
       if (!r || r.enabled === false || !r.pattern) continue;
@@ -1116,6 +1243,8 @@
         // skip invalid user regex gracefully
       }
     }
+    compiledHighlightsKey = key;
+    compiledHighlightsCache = out;
     return out;
   }
 
@@ -1146,7 +1275,7 @@
       }
       return arr;
     }
-    return new TextEncoder().encode(String(entry.text || ''));
+    return utf8Encoder.encode(String(entry.text || ''));
   }
 
   function formatEntryHex(entry, mode, showTs, inst) {
@@ -1727,7 +1856,7 @@
         const pct = Math.min(85, Math.max(15, Math.round(rawPct * 10) / 10));
         onRatioChange(pct);
         syncSplitControls();
-        fitAllTerminals();
+        scheduleFitAllTerminals();
       };
 
       const onUp = () => {
@@ -1745,19 +1874,35 @@
   }
 
   function renderWorkspace() {
-    disposeAllXterms();
     const ws = $('#terminal-workspace');
     ws.className = `terminal-workspace layout-${state.layout}`;
     ws.style.gridTemplateColumns = '';
     ws.style.gridTemplateRows = '';
     syncSplitControls();
+    syncTimelineSubscription();
+
     if (state.layout === 'timeline') {
+      if (mountedLayoutMode !== 'timeline') {
+        pendingTermWrites.clear();
+        disposeAllXterms();
+        mountedLayoutMode = 'timeline';
+      }
       renderTimelineView();
       return;
     }
+
+    if (timelineFlushRaf) {
+      cancelAnimationFrame(timelineFlushRaf);
+      timelineFlushRaf = 0;
+    }
+    pendingTimelineRows = [];
+
     const visible = getVisibleSessions();
 
     if (visible.length === 0) {
+      pendingTermWrites.clear();
+      disposeAllXterms();
+      mountedLayoutMode = 'empty';
       ws.innerHTML = `
         <div class="empty-state">
           <div style="font-size:14px;color:var(--text);">No terminal session open</div>
@@ -1772,6 +1917,55 @@
       $('#empty-open-telnet')?.addEventListener('click', () => openModal('modal-telnet'));
       return;
     }
+
+    if (state.layout === 'tabs') {
+      const active = visible[0];
+      if (mountedLayoutMode !== 'tabs') {
+        pendingTermWrites.clear();
+        disposeAllXterms();
+        ws.innerHTML = '';
+        mountedLayoutMode = 'tabs';
+      }
+      // Remove DOM panes for closed sessions
+      ws.querySelectorAll('.term-pane[data-pane-id]').forEach((paneEl) => {
+        const pid = paneEl.dataset.paneId;
+        if (!state.sessions.has(pid)) {
+          disposeXterm(pid);
+          paneEl.remove();
+        }
+      });
+      // Mount active tab if not yet mounted
+      let activePane = ws.querySelector(`.term-pane[data-pane-id="${active.id}"]`);
+      if (!activePane || !state.xtermMap.has(active.id)) {
+        activePane?.remove();
+        ws.insertAdjacentHTML('beforeend', buildPaneHtml(active));
+        activePane = ws.querySelector(`.term-pane[data-pane-id="${active.id}"]`);
+        const host = activePane?.querySelector(`[data-xterm="${active.id}"]`);
+        if (host) mountXterm(active.id, host);
+        bindPaneEvents(active.id);
+        renderPaneLog(active.id);
+      } else {
+        updatePaneHeaderStatus(active.id);
+      }
+      // Show only the active tab; keep inactive xterm instances alive
+      ws.querySelectorAll('.term-pane[data-pane-id]').forEach((paneEl) => {
+        const isActive = paneEl.dataset.paneId === active.id;
+        paneEl.classList.toggle('hidden', !isActive);
+        paneEl.classList.toggle('focused', isActive);
+      });
+      requestAnimationFrame(() => {
+        try {
+          state.xtermMap.get(active.id)?.fitAddon?.fit();
+        } catch {
+          // ignore
+        }
+      });
+      return;
+    }
+
+    pendingTermWrites.clear();
+    disposeAllXterms();
+    mountedLayoutMode = state.layout;
 
     if (state.layout === 'split' && visible.length === 2) {
       const isVert = state.splitDir === 'vertical';
@@ -2001,6 +2195,7 @@
       ? entries.filter((e) => stripAnsi(e.text).toLowerCase().includes(filter))
       : entries;
 
+    pendingTermWrites.delete(sessionId);
     inst.term.reset();
     inst.atLineStart = true;
     inst.hexOffset = 0;
@@ -2011,13 +2206,31 @@
     if (batch) inst.term.write(batch);
   }
 
+  function flushTermWrites() {
+    termWriteRaf = 0;
+    for (const [sid, chunk] of pendingTermWrites) {
+      const inst = state.xtermMap.get(sid);
+      if (inst && chunk) inst.term.write(chunk);
+    }
+    pendingTermWrites.clear();
+  }
+
+  function queueTermWrite(sessionId, chunk) {
+    if (!chunk) return;
+    const prev = pendingTermWrites.get(sessionId);
+    pendingTermWrites.set(sessionId, prev ? prev + chunk : chunk);
+    if (!termWriteRaf) {
+      termWriteRaf = requestAnimationFrame(flushTermWrites);
+    }
+  }
+
   function appendEntryToPane(sessionId, entry) {
     const inst = state.xtermMap.get(sessionId);
     if (!inst) return;
     const filter = (state.paneFilters.get(sessionId) || '').toLowerCase();
     if (filter && !stripAnsi(entry.text).toLowerCase().includes(filter)) return;
     const showTs = isShowTs(sessionId);
-    inst.term.write(formatEntryForXterm(entry, showTs, inst, sessionId));
+    queueTermWrite(sessionId, formatEntryForXterm(entry, showTs, inst, sessionId));
   }
 
   async function disconnectSession(sessionId) {
@@ -2137,9 +2350,11 @@
     });
 
     const filterInput = pane.querySelector(`[data-filter="${sessionId}"]`);
+    let filterTimer = null;
     filterInput?.addEventListener('input', (e) => {
       state.paneFilters.set(sessionId, e.target.value);
-      renderPaneLog(sessionId);
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(() => renderPaneLog(sessionId), 150);
     });
 
     pane.querySelector(`[data-quote="${sessionId}"]`)?.addEventListener('click', () => {
@@ -2689,21 +2904,37 @@
     const text = String(raw || '');
     if (!text) return '';
 
+    const RE = renderChatMarkdown._re || (renderChatMarkdown._re = {
+      inlineCode: /(`[^`]+`)/g,
+      link: /\[([^\]]+)\]\((https?:\/\/[^\s<>"')]+)\)/g,
+      bold: /\*\*([^*\n]+)\*\*/g,
+      strike: /~~([^~\n]+)~~/g,
+      italic: /(^|[^*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?!\*)/g,
+      trimLeadNl: /^\r?\n/,
+      trimTrailNl: /\r?\n$/,
+      tableSep: /^:?-{2,}:?$/,
+      crlf: /\r?\n/,
+      heading: /^\s*(#{1,4})\s+(.+)$/,
+      hr: /^\s*(?:---+|\*\*\*+|___+)\s*$/,
+      quote: /^\s*>\s?/,
+      ul: /^(\s*)[-*•]\s+(.+)$/,
+      ol: /^(\s*)(\d+)\.\s+(.+)$/,
+      fence: /```([a-zA-Z0-9_+#.-]*)[ \t]*(?:\r?\n)?([\s\S]*?)```/g,
+      openFence: /```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*)$/,
+    });
+
     const formatInline = (rawStr) => {
-      const segments = String(rawStr || '').split(/(`[^`]+`)/g);
+      const segments = String(rawStr || '').split(RE.inlineCode);
       return segments
         .map((seg) => {
           if (seg.length >= 2 && seg.startsWith('`') && seg.endsWith('`')) {
             return `<code class="chat-inline-code">${escapeHtml(seg.slice(1, -1))}</code>`;
           }
           let s = escapeHtml(seg);
-          s = s.replace(
-            /\[([^\]]+)\]\((https?:\/\/[^\s<>"')]+)\)/g,
-            '<a class="chat-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-          );
-          s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-          s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-          s = s.replace(/(^|[^*])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?!\*)/g, '$1<em>$2</em>');
+          s = s.replace(RE.link, '<a class="chat-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+          s = s.replace(RE.bold, '<strong>$1</strong>');
+          s = s.replace(RE.strike, '<del>$1</del>');
+          s = s.replace(RE.italic, '$1<em>$2</em>');
           return s;
         })
         .join('');
@@ -2711,7 +2942,7 @@
 
     const renderCodeBlock = (lang, code) => {
       const cleanLang = String(lang || '').trim();
-      const cleanCode = String(code || '').replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      const cleanCode = String(code || '').replace(RE.trimLeadNl, '').replace(RE.trimTrailNl, '');
       return `<div class="chat-code-wrap"><div class="chat-code-header"><span class="chat-code-lang">${escapeHtml(cleanLang || 'text')}</span><button type="button" class="chat-code-copy" data-copy-code="1" title="Copy code">Copy</button></div><pre class="chat-code"><code>${escapeHtml(cleanCode)}</code></pre></div>`;
     };
 
@@ -2739,11 +2970,11 @@
     const isTableSepLine = (line) => {
       if (!line || !line.includes('|')) return false;
       const cells = splitTableCells(line);
-      return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+      return cells.length > 0 && cells.every((c) => RE.tableSep.test(c));
     };
 
     const renderProse = (chunk) => {
-      const lines = chunk.split(/\r?\n/);
+      const lines = chunk.split(RE.crlf);
       const blocks = [];
       let paraLines = [];
 
@@ -2764,7 +2995,7 @@
           continue;
         }
 
-        const hMatch = line.match(/^\s*(#{1,4})\s+(.+)$/);
+        const hMatch = line.match(RE.heading);
         if (hMatch) {
           flushPara();
           blocks.push(`<div class="chat-heading h${hMatch[1].length}">${formatInline(hMatch[2])}</div>`);
@@ -2772,7 +3003,7 @@
           continue;
         }
 
-        if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        if (RE.hr.test(line)) {
           flushPara();
           blocks.push('<hr class="chat-hr">');
           i++;
@@ -2804,18 +3035,18 @@
           continue;
         }
 
-        if (/^\s*>\s?/.test(line)) {
+        if (RE.quote.test(line)) {
           flushPara();
           const qLines = [];
-          while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-            qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+          while (i < lines.length && RE.quote.test(lines[i])) {
+            qLines.push(lines[i].replace(RE.quote, ''));
             i++;
           }
           blocks.push(`<blockquote class="chat-quote">${qLines.map(formatInline).join('<br>')}</blockquote>`);
           continue;
         }
 
-        const ulMatch = line.match(/^(\s*)[-*•]\s+(.+)$/);
+        const ulMatch = line.match(RE.ul);
         if (ulMatch) {
           flushPara();
           const indentPx = Math.min(36, Math.floor((ulMatch[1] || '').length / 2) * 12);
@@ -2827,7 +3058,7 @@
           continue;
         }
 
-        const olMatch = line.match(/^(\s*)(\d+)\.\s+(.+)$/);
+        const olMatch = line.match(RE.ol);
         if (olMatch) {
           flushPara();
           const indentPx = Math.min(36, Math.floor((olMatch[1] || '').length / 2) * 12);
@@ -2848,7 +3079,8 @@
     };
 
     const parts = [];
-    const fenceRe = /```([a-zA-Z0-9_+#.-]*)[ \t]*(?:\r?\n)?([\s\S]*?)```/g;
+    const fenceRe = RE.fence;
+    fenceRe.lastIndex = 0;
     let lastIdx = 0;
     let m;
 
@@ -2862,7 +3094,7 @@
 
     if (lastIdx < text.length) {
       const tail = text.slice(lastIdx);
-      const openFence = tail.match(/```([a-zA-Z0-9_+#.-]*)[ \t]*\r?\n([\s\S]*)$/);
+      const openFence = tail.match(RE.openFence);
       if (openFence) {
         const beforeOpen = tail.slice(0, openFence.index);
         if (beforeOpen) parts.push(renderProse(beforeOpen));
@@ -3298,6 +3530,137 @@
     }
   }
 
+  function chatProviderLabel(id) {
+    if (id === 'agy') return 'Antigravity';
+    if (id === 'codex') return 'Codex';
+    if (id === 'dsh') return 'DSH';
+    if (id === 'custom') return state.chat.providers?.custom?.name || 'Custom API';
+    return id ? String(id).toUpperCase() : 'AI';
+  }
+
+  function chatShortTime(ts) {
+    try {
+      return new Date(ts).toTimeString().slice(0, 8);
+    } catch {
+      return '';
+    }
+  }
+
+  function buildChatMessageHtml(m) {
+    const isUser = m.role === 'user';
+    const stateCls = m.status === 'error' ? 'error' : m.status === 'stopped' ? 'stopped' : '';
+    const quotesHtml =
+      m.quotes && m.quotes.length > 0
+        ? `<div class="chat-msg-tools">${m.quotes
+            .map((q) => `<span class="quote-chip">@${escapeHtml(q.label)}</span>`)
+            .join('')}</div>`
+        : '';
+    if (isUser) {
+      return `<div class="chat-msg user" data-chat-msg="${escapeHtml(m.id)}"><div class="chat-msg-meta chat-user-meta"><span class="chat-msg-author">You</span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy message">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(chatShortTime(m.ts))}</span></span></div>${quotesHtml}<div class="chat-user-text" data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div></div>`;
+    }
+
+    const toolsHtml = renderToolCallsHtml(m);
+    const author = `${chatProviderLabel(m.provider)}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
+    const statusStr =
+      m.status === 'streaming'
+        ? 'streaming…'
+        : m.status === 'stopped'
+          ? 'stopped'
+          : chatShortTime(m.ts);
+    const dotCls =
+      m.status === 'error'
+        ? 'miss'
+        : m.status === 'streaming'
+          ? 'wsl'
+          : m.status === 'stopped'
+            ? ''
+            : 'ok';
+    const bodyHtml = m.text
+      ? renderChatMarkdown(m.text)
+      : m.status === 'streaming'
+        ? '<span class="chat-thinking"><span>Thinking</span><span class="chat-thinking-dots"><i></i><i></i><i></i></span></span>'
+        : '';
+    const authActionHtml =
+      m.authRequired?.provider === 'agy'
+        ? `<div class="chat-auth-action"><button type="button" class="btn btn-xs btn-primary" data-start-agy-auth="1" data-auth-wsl="${m.authRequired.useWsl ? '1' : '0'}" data-auth-distro="${escapeHtml(m.authRequired.wslDistro || '')}">Sign in to Antigravity${m.authRequired.useWsl ? ' (WSL)' : ''}</button></div>`
+        : '';
+    return `<div class="chat-msg assistant ${stateCls}" data-chat-msg="${escapeHtml(m.id)}"><div class="chat-msg-meta"><span class="chat-msg-author"><span class="chat-status-dot ${dotCls}"></span><span>${escapeHtml(author)}</span></span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span></span></div>${toolsHtml}<div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div>${authActionHtml}</div>`;
+  }
+
+  function bindChatMessageNode(root, t) {
+    root.querySelectorAll('details[data-tools-msg]').forEach((el) => {
+      el.addEventListener('toggle', () => {
+        const msgId = el.dataset.toolsMsg;
+        if (!msgId) return;
+        if (el.open) state.chat.expandedTools.add(msgId);
+        else state.chat.expandedTools.delete(msgId);
+      });
+    });
+
+    root.querySelectorAll('[data-copy-msg]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const msg = t.messages.find((x) => x.id === btn.dataset.copyMsg);
+        if (!msg?.text) return;
+        const ok = await copyToClipboard(msg.text);
+        if (ok) {
+          btn.textContent = 'Copied';
+          btn.classList.add('copied');
+          clearTimeout(btn._copyTimer);
+          btn._copyTimer = setTimeout(() => {
+            btn.textContent = 'Copy';
+            btn.classList.remove('copied');
+          }, 1200);
+          toast(msg.role === 'user' ? 'Copied message' : 'Copied reply');
+        } else {
+          toast('Copy failed', true);
+        }
+      });
+    });
+  }
+
+  function patchChatMessageTools(msg) {
+    const box = $('#chat-messages');
+    if (!box) return false;
+    const escId = CSS.escape ? CSS.escape(msg.id) : msg.id;
+    const msgEl = box.querySelector(`[data-chat-msg="${escId}"]`);
+    if (!msgEl) return false;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+    const toolsHtml = renderToolCallsHtml(msg);
+    const existing = msgEl.querySelector(`details[data-tools-msg="${escId}"]`);
+    const bodyEl = msgEl.querySelector(`[data-chat-body="${escId}"]`);
+    const tmp = document.createElement('div');
+    tmp.innerHTML = toolsHtml;
+    const nextDetails = tmp.firstElementChild;
+    if (!nextDetails) return false;
+    if (existing) existing.replaceWith(nextDetails);
+    else if (bodyEl) msgEl.insertBefore(nextDetails, bodyEl);
+    else msgEl.appendChild(nextDetails);
+    nextDetails.addEventListener('toggle', () => {
+      if (nextDetails.open) state.chat.expandedTools.add(msg.id);
+      else state.chat.expandedTools.delete(msg.id);
+    });
+    if (atBottom) box.scrollTop = box.scrollHeight;
+    return true;
+  }
+
+  function patchChatMessageDone(msg) {
+    const box = $('#chat-messages');
+    const t = getActiveChatThread();
+    if (!box || !t) return false;
+    const escId = CSS.escape ? CSS.escape(msg.id) : msg.id;
+    const msgEl = box.querySelector(`[data-chat-msg="${escId}"]`);
+    if (!msgEl) return false;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = buildChatMessageHtml(msg);
+    const nextEl = tmp.firstElementChild;
+    if (!nextEl) return false;
+    msgEl.replaceWith(nextEl);
+    bindChatMessageNode(nextEl, t);
+    if (atBottom) box.scrollTop = box.scrollHeight;
+    return true;
+  }
+
   function renderChatMessages() {
     const box = $('#chat-messages');
     const t = getActiveChatThread();
@@ -3326,94 +3689,8 @@
       return;
     }
 
-    const providerLabel = (id) => {
-      if (id === 'agy') return 'Antigravity';
-      if (id === 'codex') return 'Codex';
-      if (id === 'dsh') return 'DSH';
-      if (id === 'custom') return state.chat.providers?.custom?.name || 'Custom API';
-      return id ? String(id).toUpperCase() : 'AI';
-    };
-
-    const shortTime = (ts) => {
-      try {
-        return new Date(ts).toTimeString().slice(0, 8);
-      } catch {
-        return '';
-      }
-    };
-
-    box.innerHTML = t.messages
-      .map((m) => {
-        const isUser = m.role === 'user';
-        const stateCls = m.status === 'error' ? 'error' : m.status === 'stopped' ? 'stopped' : '';
-        const quotesHtml =
-          m.quotes && m.quotes.length > 0
-            ? `<div class="chat-msg-tools">${m.quotes
-                .map((q) => `<span class="quote-chip">@${escapeHtml(q.label)}</span>`)
-                .join('')}</div>`
-            : '';
-        if (isUser) {
-          return `<div class="chat-msg user"><div class="chat-msg-meta chat-user-meta"><span class="chat-msg-author">You</span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy message">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(shortTime(m.ts))}</span></span></div>${quotesHtml}<div class="chat-user-text" data-chat-body="${escapeHtml(m.id)}">${escapeHtml(m.text || '')}</div></div>`;
-        }
-
-        const toolsHtml = renderToolCallsHtml(m);
-        const author = `${providerLabel(m.provider)}${m.model && m.model !== 'auto' ? ` · ${m.model}` : ''}`;
-        const statusStr =
-          m.status === 'streaming'
-            ? 'streaming…'
-            : m.status === 'stopped'
-              ? 'stopped'
-              : shortTime(m.ts);
-        const dotCls =
-          m.status === 'error'
-            ? 'miss'
-            : m.status === 'streaming'
-              ? 'wsl'
-              : m.status === 'stopped'
-                ? ''
-                : 'ok';
-        const bodyHtml = m.text
-          ? renderChatMarkdown(m.text)
-          : m.status === 'streaming'
-            ? '<span class="chat-thinking"><span>Thinking</span><span class="chat-thinking-dots"><i></i><i></i><i></i></span></span>'
-            : '';
-        const authActionHtml =
-          m.authRequired?.provider === 'agy'
-            ? `<div class="chat-auth-action"><button type="button" class="btn btn-xs btn-primary" data-start-agy-auth="1" data-auth-wsl="${m.authRequired.useWsl ? '1' : '0'}" data-auth-distro="${escapeHtml(m.authRequired.wslDistro || '')}">Sign in to Antigravity${m.authRequired.useWsl ? ' (WSL)' : ''}</button></div>`
-            : '';
-        return `<div class="chat-msg assistant ${stateCls}"><div class="chat-msg-meta"><span class="chat-msg-author"><span class="chat-status-dot ${dotCls}"></span><span>${escapeHtml(author)}</span></span><span class="chat-msg-meta-right"><button type="button" class="chat-copy-btn" data-copy-msg="${escapeHtml(m.id)}" title="Copy reply">Copy</button><span title="${escapeHtml(formatTimeMs(m.ts))}">${escapeHtml(statusStr)}</span></span></div>${toolsHtml}<div class="chat-body" data-chat-body="${escapeHtml(m.id)}">${bodyHtml}</div>${authActionHtml}</div>`;
-      })
-      .join('');
-
-    box.querySelectorAll('details[data-tools-msg]').forEach((el) => {
-      el.addEventListener('toggle', () => {
-        const msgId = el.dataset.toolsMsg;
-        if (!msgId) return;
-        if (el.open) state.chat.expandedTools.add(msgId);
-        else state.chat.expandedTools.delete(msgId);
-      });
-    });
-
-    box.querySelectorAll('[data-copy-msg]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const msg = t.messages.find((x) => x.id === btn.dataset.copyMsg);
-        if (!msg?.text) return;
-        const ok = await copyToClipboard(msg.text);
-        if (ok) {
-          btn.textContent = 'Copied';
-          btn.classList.add('copied');
-          clearTimeout(btn._copyTimer);
-          btn._copyTimer = setTimeout(() => {
-            btn.textContent = 'Copy';
-            btn.classList.remove('copied');
-          }, 1200);
-          toast(msg.role === 'user' ? 'Copied message' : 'Copied reply');
-        } else {
-          toast('Copy failed', true);
-        }
-      });
-    });
-
+    box.innerHTML = t.messages.map((m) => buildChatMessageHtml(m)).join('');
+    bindChatMessageNode(box, t);
     box.scrollTop = box.scrollHeight;
   }
 
@@ -3828,7 +4105,7 @@
           const delta = mv.clientX - startX;
           const nextW = Math.min(maxW, Math.max(minW, side === 'left' ? startW + delta : startW - delta));
           target.style.width = `${Math.round(nextW)}px`;
-          fitAllTerminals();
+          scheduleFitAllTerminals();
         };
 
         const onUp = () => {
@@ -4381,6 +4658,23 @@
   }
 
   // ===== v0.5.0: Multi-Core Unified Timeline =====
+  function getCompiledTimelineFilterRe() {
+    const q = (state.timeline.q || '').trim();
+    if (q !== compiledTimelineQ) {
+      compiledTimelineQ = q;
+      if (!q) {
+        compiledTimelineRe = null;
+      } else {
+        try {
+          compiledTimelineRe = new RegExp(q, 'i');
+        } catch {
+          compiledTimelineRe = false;
+        }
+      }
+    }
+    return compiledTimelineRe;
+  }
+
   function matchesTimelineFilter(ev) {
     const lvl = state.timeline.level || 'all';
     if (lvl !== 'all') {
@@ -4388,14 +4682,12 @@
       if (lvl === 'warn' && ev.level !== 'warn' && ev.level !== 'error' && ev.level !== 'critical') return false;
       if (lvl !== 'error' && lvl !== 'warn' && ev.level !== lvl) return false;
     }
-    const q = (state.timeline.q || '').trim();
-    if (q) {
-      try {
-        const re = new RegExp(q, 'i');
-        if (!re.test(ev.text || '') && !re.test(ev.coreName || '')) return false;
-      } catch {
-        if (!String(ev.text || '').toLowerCase().includes(q.toLowerCase())) return false;
-      }
+    const re = getCompiledTimelineFilterRe();
+    if (re === false) {
+      const needle = compiledTimelineQ.toLowerCase();
+      if (!String(ev.text || '').toLowerCase().includes(needle)) return false;
+    } else if (re) {
+      if (!re.test(ev.text || '') && !re.test(ev.coreName || '')) return false;
     }
     return true;
   }
@@ -4410,18 +4702,36 @@
     </div>`;
   }
 
-  function appendTimelineEventRow(ev) {
+  function flushTimelineRows() {
+    timelineFlushRaf = 0;
     const stream = $('#timeline-stream');
-    if (!stream || !matchesTimelineFilter(ev)) return;
+    const batch = pendingTimelineRows;
+    pendingTimelineRows = [];
+    if (!stream || batch.length === 0) return;
     const atBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
-    stream.insertAdjacentHTML('beforeend', buildTimelineRowHtml(ev));
+    const tpl = document.createElement('template');
+    tpl.innerHTML = batch.map(buildTimelineRowHtml).join('');
+    stream.appendChild(tpl.content);
     while (stream.childElementCount > 1500) {
       stream.removeChild(stream.firstElementChild);
     }
     if (atBottom) stream.scrollTop = stream.scrollHeight;
   }
 
+  function appendTimelineEventRow(ev) {
+    if (!$('#timeline-stream') || !matchesTimelineFilter(ev)) return;
+    pendingTimelineRows.push(ev);
+    if (!timelineFlushRaf) {
+      timelineFlushRaf = requestAnimationFrame(flushTimelineRows);
+    }
+  }
+
   function renderTimelineEvents() {
+    if (timelineFlushRaf) {
+      cancelAnimationFrame(timelineFlushRaf);
+      timelineFlushRaf = 0;
+    }
+    pendingTimelineRows = [];
     const stream = $('#timeline-stream');
     if (!stream) return;
     const list = state.timeline.events.filter(matchesTimelineFilter).slice(-800);
@@ -4549,9 +4859,11 @@
       state.timeline.level = e.target.value;
       renderTimelineEvents();
     });
+    let tlSearchTimer = null;
     $('#tl-search-input')?.addEventListener('input', (e) => {
       state.timeline.q = e.target.value;
-      renderTimelineEvents();
+      clearTimeout(tlSearchTimer);
+      tlSearchTimer = setTimeout(renderTimelineEvents, 150);
     });
     $('#btn-tl-refresh')?.addEventListener('click', hydrateTimeline);
     $('#btn-tl-clear')?.addEventListener('click', async () => {
