@@ -11,12 +11,13 @@
  */
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
-
-const ROOT = path.resolve(__dirname, '..');
-const MCP_ENTRY = path.join(ROOT, 'mcp', 'server.js');
-const SKILL_SRC = path.join(ROOT, 'skills', 'boardpilot-debug', 'SKILL.md');
+const {
+  MCP_ENTRY,
+  linkAntigravityMcp,
+  linkCodexMcp,
+  linkDeepSeekHarness,
+} = require('../server/mcp-config');
 
 const args = process.argv.slice(2);
 const target = (args[0] || 'antigravity').toLowerCase();
@@ -33,37 +34,17 @@ function isWsl() {
 }
 
 function setupAntigravity() {
-  const cfgDir = path.join(os.homedir(), '.gemini', 'config');
-  const cfgFile = path.join(cfgDir, 'mcp_config.json');
-  fs.mkdirSync(cfgDir, { recursive: true });
+  const result = linkAntigravityMcp({
+    serverUrl: boardpilotUrl,
+    mcpEntry: MCP_ENTRY,
+    nodeBin: process.execPath,
+    overwrite: true,
+  });
 
-  let cfg = {};
-  try {
-    cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-  } catch {
-    cfg = {};
+  if (result.skillPath) {
+    console.log(`[BoardPilot] Installed Antigravity skill -> ${result.skillPath}`);
   }
-
-  cfg.mcpServers = cfg.mcpServers || {};
-  cfg.mcpServers.boardpilot = {
-    command: process.execPath,
-    args: [MCP_ENTRY],
-    env: {
-      BOARDPILOT_URL: boardpilotUrl,
-    },
-  };
-
-  fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-
-  // Also install the boardpilot-debug skill globally for Antigravity
-  if (fs.existsSync(SKILL_SRC)) {
-    const skillDestDir = path.join(cfgDir, 'skills', 'boardpilot-debug');
-    fs.mkdirSync(skillDestDir, { recursive: true });
-    fs.copyFileSync(SKILL_SRC, path.join(skillDestDir, 'SKILL.md'));
-    console.log(`[BoardPilot] Installed Antigravity skill -> ${path.join(skillDestDir, 'SKILL.md')}`);
-  }
-
-  console.log(`[BoardPilot] Configured Antigravity MCP -> ${cfgFile}`);
+  console.log(`[BoardPilot] Configured Antigravity MCP -> ${result.filePath}`);
   console.log(`  node  : ${process.execPath}`);
   console.log(`  entry : ${MCP_ENTRY}`);
   console.log(`  url   : ${boardpilotUrl}`);
@@ -74,36 +55,17 @@ function setupAntigravity() {
 }
 
 function setupCodex() {
-  const codexDir = path.join(os.homedir(), '.codex');
-  const cfgFile = path.join(codexDir, 'config.toml');
-  fs.mkdirSync(codexDir, { recursive: true });
-
-  let content = '';
-  if (fs.existsSync(cfgFile)) {
-    content = fs.readFileSync(cfgFile, 'utf8');
-  }
-
-  const block = [
-    '[mcp_servers.boardpilot]',
-    `command = ${JSON.stringify(process.execPath)}`,
-    `args = [${JSON.stringify(MCP_ENTRY)}]`,
-    `env = { BOARDPILOT_URL = ${JSON.stringify(boardpilotUrl)} }`,
-  ].join('\n');
-
-  const sectionRe = /\[mcp_servers\.boardpilot\][\s\S]*?(?=\n\[|$)/;
-  if (sectionRe.test(content)) {
-    content = content.replace(sectionRe, block);
-  } else {
-    content = (content.trimEnd() ? content.trimEnd() + '\n\n' : '') + block + '\n';
-  }
-
-  fs.writeFileSync(cfgFile, content, 'utf8');
-  console.log(`[BoardPilot] Configured Codex MCP -> ${cfgFile}`);
+  const result = linkCodexMcp({
+    serverUrl: boardpilotUrl,
+    mcpEntry: MCP_ENTRY,
+    nodeBin: process.execPath,
+    overwrite: true,
+  });
+  console.log(`[BoardPilot] Configured Codex MCP -> ${result.filePath}`);
   console.log(`  url   : ${boardpilotUrl}`);
 }
 
 function setupDeepSeekHarness() {
-  const { linkDeepSeekHarness } = require('../server/chat');
   const useHttp = args.includes('--http') || args.includes('--streamable-http');
   const transport = useHttp ? 'streamable-http' : 'stdio';
   const result = linkDeepSeekHarness({

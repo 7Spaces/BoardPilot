@@ -825,7 +825,35 @@ async function main() {
     assert.strictEqual(batchRes.status, 200);
     const batchBody = await batchRes.json();
     assert.ok(Array.isArray(batchBody) && batchBody.length === 2);
-    assert.ok(batchBody[1].result.tools.length >= 60);
+    const defaultToolCount = batchBody[1].result.tools.length;
+    assert.ok(
+      defaultToolCount >= 18 && defaultToolCount <= 28,
+      `Expected slim default tools/list (18-28), got ${defaultToolCount}`
+    );
+    assert.ok(
+      batchBody[1].result.tools.some((t) => t.name === 'boardpilot_open_workbench'),
+      'Expected boardpilot_open_workbench in slim default tools/list'
+    );
+    const legacyAliasRes = await fetch(`${BASE_URL}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3204, method: 'tools/call', params: { name: 'boardpilot_list_sessions', arguments: {} } }),
+    });
+    const legacyAliasBody = await legacyAliasRes.json();
+    assert.strictEqual(legacyAliasBody.result?.isError, false, 'Legacy alias boardpilot_list_sessions must stay callable');
+
+    const prevFullEnv = process.env.BOARDPILOT_MCP_FULL_TOOLS;
+    try {
+      const { EventEmitter } = require('events');
+      const { McpDispatcher } = require('../server/mcp-handler');
+      const disp = new McpDispatcher({ eventBus: new EventEmitter() });
+      process.env.BOARDPILOT_MCP_FULL_TOOLS = '1';
+      const fullBody = await disp.handleJsonRpc({ jsonrpc: '2.0', id: 3205, method: 'tools/list' });
+      assert.ok(fullBody.result.tools.length >= 60, `Expected >=60 tools with BOARDPILOT_MCP_FULL_TOOLS=1, got ${fullBody.result.tools.length}`);
+    } finally {
+      if (prevFullEnv === undefined) delete process.env.BOARDPILOT_MCP_FULL_TOOLS;
+      else process.env.BOARDPILOT_MCP_FULL_TOOLS = prevFullEnv;
+    }
 
     const delMcpRes = await fetch(`${BASE_URL}/mcp`, {
       method: 'DELETE',

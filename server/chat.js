@@ -8,35 +8,39 @@ const { spawn, execFile, execFileSync, spawnSync } = require('child_process');
 const { promisify } = require('util');
 const { StringDecoder } = require('string_decoder');
 const execFileAsync = promisify(execFile);
-const { buildDshPatchYaml, MCP_TOOLS } = require('./mcp-handler');
+const { MCP_TOOLS } = require('./mcp-handler');
+const { getDshHome, upsertDshCordisPatch, linkDeepSeekHarness, autoLinkMcpConfigs } = require('./mcp-config');
 const { maskSecret } = require('./settings');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const CHATS_FILE = path.join(DATA_DIR, 'chats.json');
-const MCP_ENTRY = path.join(ROOT_DIR, 'mcp', 'server.js');
-const SKILL_SRC = path.join(ROOT_DIR, 'skills', 'boardpilot-debug', 'SKILL.md');
 const VALID_PROVIDERS = new Set(['agy', 'codex', 'dsh', 'custom']);
 
 const CUSTOM_API_TOOL_NAMES = new Set([
   'boardpilot_snapshot',
-  'boardpilot_list_sessions',
-  'boardpilot_list_ports',
+  'boardpilot_status',
+  'boardpilot_connect',
+  'boardpilot_disconnect',
   'boardpilot_read',
   'boardpilot_send',
   'boardpilot_exec',
-  'boardpilot_wait_for',
-  'boardpilot_enter_uboot',
+  'boardpilot_wait',
+  'boardpilot_control',
+  'boardpilot_trigger',
   'boardpilot_analyze_logs',
   'boardpilot_symbolize_crash',
-  'boardpilot_search_saved_logs',
+  'boardpilot_transfer_file',
+  'boardpilot_timeline_read',
+  'boardpilot_workflow',
+  'boardpilot_run_tests',
+  'boardpilot_security_status',
+  'boardpilot_request_user_action',
   'boardpilot_list_files',
   'boardpilot_read_file',
   'boardpilot_write_file',
   'boardpilot_run_command',
   'boardpilot_build_flash_verify',
-  'boardpilot_disconnect',
-  'boardpilot_request_user_action',
 ]);
 
 function buildCustomEndpointUrl(baseUrl, protocol = 'openai') {
@@ -816,10 +820,6 @@ function probeModelsForCodex(codexBin, codexHome, { useWsl = false, wslDistro = 
   return [{ id: '', label: autoLabel }, ...DEFAULT_MODELS.codex.slice(1)];
 }
 
-function getDshHome(customHome) {
-  return customHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
-}
-
 function probeModelsForDsh(dshHome) {
   const home = getDshHome(dshHome);
   const candidateFiles = [
@@ -890,175 +890,6 @@ function probeModelsForDsh(dshHome) {
     : 'Auto (DSH default)';
 
   return [{ id: '', label: autoLabel }, ...DEFAULT_MODELS.dsh.slice(1), ...extraModels];
-}
-
-function upsertDshCordisPatch(filePath, yamlBlock, { overwrite = false } = {}) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const normalizedBlock = String(yamlBlock || '').trim();
-  const existedFile = fs.existsSync(filePath);
-  const existing = existedFile ? fs.readFileSync(filePath, 'utf8') : '';
-
-  if (!existing.trim()) {
-    fs.writeFileSync(filePath, normalizedBlock + '\n', 'utf8');
-    return { filePath, updated: true, existed: false };
-  }
-
-  const lines = existing.split(/\r?\n/);
-  const blocks = [];
-  let current = [];
-  let seenListItem = false;
-
-  for (const line of lines) {
-    if (/^-\s+/.test(line)) {
-      if (current.length > 0) blocks.push(current.join('\n'));
-      current = [line];
-      seenListItem = true;
-    } else {
-      current.push(line);
-    }
-  }
-  if (current.length > 0) blocks.push(current.join('\n'));
-
-  const bpRe = /^\s+id:\s*['"]?mcp-boardpilot['"]?\s*$/m;
-  const matchIdx = blocks.findIndex((b) => /^-\s+/.test(b) && bpRe.test(b));
-
-  if (matchIdx >= 0) {
-    if (!overwrite) {
-      return { filePath, updated: false, existed: true };
-    }
-    blocks[matchIdx] = normalizedBlock;
-    const out = blocks.map((b) => b.trimEnd()).filter(Boolean).join('\n\n') + '\n';
-    fs.writeFileSync(filePath, out, 'utf8');
-    return { filePath, updated: true, existed: true };
-  }
-
-  const prefix = seenListItem ? existing.trimEnd() + '\n\n' : existing.trimEnd() + '\n';
-  fs.writeFileSync(filePath, prefix + normalizedBlock + '\n', 'utf8');
-  return { filePath, updated: true, existed: false };
-}
-
-function linkDeepSeekHarness({
-  serverUrl = 'http://127.0.0.1:3456',
-  transport = 'stdio',
-  dshHome,
-  profiles = ['web', 'headless', 'desktop'],
-  overwrite = true,
-  nodeBin = process.execPath,
-} = {}) {
-  const homeDir = getDshHome(dshHome);
-  const yamlBlock = buildDshPatchYaml({
-    transport,
-    serverUrl,
-    mcpEntry: MCP_ENTRY,
-    nodeBin,
-  });
-
-  const results = [];
-  for (const prof of profiles) {
-    const patchFile = path.join(homeDir, 'profiles', prof, 'cordis.patch.yml');
-    results.push({
-      profile: prof,
-      ...upsertDshCordisPatch(patchFile, yamlBlock, { overwrite }),
-    });
-  }
-
-  let skillInstalled = null;
-  if (fs.existsSync(SKILL_SRC)) {
-    const skillDir = path.join(homeDir, 'skills', 'boardpilot-debug');
-    fs.mkdirSync(skillDir, { recursive: true });
-    const dest = path.join(skillDir, 'SKILL.md');
-    fs.copyFileSync(SKILL_SRC, dest);
-    skillInstalled = dest;
-  }
-
-  return {
-    ok: true,
-    dshHome: homeDir,
-    transport: transport === 'http' || transport === 'streamable-http' ? 'streamable-http' : 'stdio',
-    serverUrl,
-    profiles: results,
-    skillPath: skillInstalled,
-  };
-}
-
-function autoLinkMcpConfigs(serverUrl, providers) {
-  const linked = { agy: false, codex: false, dsh: false };
-
-  // Auto-link Antigravity MCP + Skill if ~/.gemini exists or agy is installed
-  try {
-    const geminiDir = path.join(os.homedir(), '.gemini', 'config');
-    if (providers.agy.available || fs.existsSync(path.join(os.homedir(), '.gemini'))) {
-      fs.mkdirSync(geminiDir, { recursive: true });
-      const cfgFile = path.join(geminiDir, 'mcp_config.json');
-      let cfg = {};
-      try {
-        cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-      } catch {
-        cfg = {};
-      }
-      cfg.mcpServers = cfg.mcpServers || {};
-      if (!cfg.mcpServers.boardpilot) {
-        cfg.mcpServers.boardpilot = {
-          command: process.execPath,
-          args: [MCP_ENTRY],
-          env: { BOARDPILOT_URL: serverUrl },
-        };
-        fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-      }
-      if (fs.existsSync(SKILL_SRC)) {
-        const skillDir = path.join(geminiDir, 'skills', 'boardpilot-debug');
-        fs.mkdirSync(skillDir, { recursive: true });
-        fs.copyFileSync(SKILL_SRC, path.join(skillDir, 'SKILL.md'));
-      }
-      linked.agy = true;
-    }
-  } catch {
-    // non-fatal
-  }
-
-  // Auto-link Codex MCP if ~/.codex exists or codex is installed
-  try {
-    const codexDir = path.join(os.homedir(), '.codex');
-    if (providers.codex.available || fs.existsSync(codexDir)) {
-      fs.mkdirSync(codexDir, { recursive: true });
-      const cfgFile = path.join(codexDir, 'config.toml');
-      let content = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, 'utf8') : '';
-      if (!content.includes('[mcp_servers.boardpilot]')) {
-        const block = [
-          '[mcp_servers.boardpilot]',
-          `command = ${JSON.stringify(process.execPath)}`,
-          `args = [${JSON.stringify(MCP_ENTRY)}]`,
-          `env = { BOARDPILOT_URL = ${JSON.stringify(serverUrl)} }`,
-        ].join('\n');
-        content = (content.trimEnd() ? content.trimEnd() + '\n\n' : '') + block + '\n';
-        fs.writeFileSync(cfgFile, content, 'utf8');
-      }
-      linked.codex = true;
-    }
-  } catch {
-    // non-fatal
-  }
-
-  // Auto-link DeepSeek Harness (dsh) MCP + Skill if ~/.dsh exists or dsh is installed
-  try {
-    const dshHome = getDshHome();
-    if (providers.dsh?.available || fs.existsSync(dshHome)) {
-      linkDeepSeekHarness({
-        serverUrl,
-        transport: 'stdio',
-        dshHome,
-        profiles: ['web', 'headless', 'desktop'],
-        overwrite: false,
-        nodeBin: process.execPath,
-      });
-      linked.dsh = true;
-    }
-  } catch {
-    // non-fatal
-  }
-
-  return linked;
 }
 
 /**
