@@ -1458,9 +1458,9 @@ process.stdin.on('end', () => {
         }
       }
 
-      const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-      const userBranchMatch = appJsSrc.match(/if\s*\(isUser\)\s*\{([\s\S]*?)\n\s*\}/);
-      assert.ok(userBranchMatch, 'Could not locate user message rendering branch in public/app.js');
+      const chatJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'chat.js'), 'utf8');
+      const userBranchMatch = chatJsSrc.match(/if\s*\(isUser\)\s*\{([\s\S]*?)\n\s*\}/);
+      assert.ok(userBranchMatch, 'Could not locate user message rendering branch in public/js/chat.js');
       assert.ok(userBranchMatch[1].includes('chat-user-meta'), 'User message bubble must include chat-user-meta');
       assert.ok(userBranchMatch[1].includes('data-copy-msg='), 'User message bubble must include data-copy-msg button');
 
@@ -1685,80 +1685,18 @@ process.stdin.on('end', () => {
 
     // 39. Collapsible tool-call formatter & upgraded AI Chat Markdown renderer
     {
-      const vm = require('vm');
-      const appJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-      const stylesCssSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+      const { pathToFileURL } = require('url');
+      const stateJsSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'state.js'), 'utf8');
+      const chatCssSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'chat.css'), 'utf8');
 
       for (const token of ['.chat-tools-collapse', '.chat-table', '.chat-code-header', '.chat-ol-item']) {
-        assert.ok(stylesCssSrc.includes(token), `Missing ${token} in public/styles.css`);
+        assert.ok(chatCssSrc.includes(token), `Missing ${token} in public/css/chat.css`);
       }
-      assert.ok(appJsSrc.includes('expandedTools'), 'Missing expandedTools state in public/app.js');
+      assert.ok(stateJsSrc.includes('expandedTools'), 'Missing expandedTools state in public/js/state.js');
 
-      const extractFn = (src, name) => {
-        const marker = `function ${name}(`;
-        const start = src.indexOf(marker);
-        assert.ok(start >= 0, `Could not find ${marker} in public/app.js`);
-        const openBrace = src.indexOf('{', src.indexOf(')', start));
-        assert.ok(openBrace >= 0, `Could not find opening brace for ${name}`);
-        let depth = 0;
-        let lastNonWs = '{';
-        for (let i = openBrace; i < src.length; i++) {
-          const ch = src[i];
-          if (ch === "'" || ch === '"' || ch === '`') {
-            const q = ch;
-            i++;
-            while (i < src.length) {
-              if (src[i] === '\\') { i += 2; continue; }
-              if (src[i] === q) break;
-              i++;
-            }
-            lastNonWs = q;
-            continue;
-          }
-          if (ch === '/' && src[i + 1] === '/') {
-            while (i < src.length && src[i] !== '\n') i++;
-            lastNonWs = '\n';
-            continue;
-          }
-          if (ch === '/' && src[i + 1] === '*') {
-            i += 2;
-            while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++;
-            i++;
-            continue;
-          }
-          if (ch === '/' && /[(,=:[!&|?{};\n]/.test(lastNonWs)) {
-            let inClass = false;
-            i++;
-            while (i < src.length) {
-              if (src[i] === '\\') { i += 2; continue; }
-              if (src[i] === '[') { inClass = true; i++; continue; }
-              if (src[i] === ']') { inClass = false; i++; continue; }
-              if (src[i] === '/' && !inClass) break;
-              i++;
-            }
-            lastNonWs = '/';
-            continue;
-          }
-          if (ch === '{') {
-            depth++;
-          } else if (ch === '}') {
-            depth--;
-            if (depth === 0) return src.slice(start, i + 1);
-          }
-          if (!/\s/.test(ch)) lastNonWs = ch;
-        }
-        throw new Error(`Unbalanced braces while extracting ${name}`);
-      };
-
-      const snippet = [
-        extractFn(appJsSrc, 'escapeHtml'),
-        extractFn(appJsSrc, 'formatToolCallEntry'),
-        extractFn(appJsSrc, 'renderChatMarkdown'),
-        'module.exports = { formatToolCallEntry, renderChatMarkdown };',
-      ].join('\n');
-      const sandbox = { module: { exports: {} } };
-      vm.runInNewContext(snippet, sandbox);
-      const { formatToolCallEntry, renderChatMarkdown } = sandbox.module.exports;
+      const { formatToolCallEntry, renderChatMarkdown } = await import(
+        pathToFileURL(path.join(__dirname, '..', 'public', 'js', 'chat-markdown.js')).href
+      );
 
       // PowerShell wrapper stripping + MCP formatting
       const rawPs = 'cmd: "C:\\\\Windows\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\powershell.exe" -Command \'Get-ChildItem -Name\'';
